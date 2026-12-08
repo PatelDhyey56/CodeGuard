@@ -1,0 +1,16 @@
+{
+  "name": "code-checker-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AI-Powered Code Checker & Production Risk Management Dashboard",
+  "scripts": {
+    "dev": "concurrently -n API,WEB -c cyan,magenta \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
+    "build": "npm --prefix server run build && npm --prefix client run build",
+    "start": "npm --prefix server run start",
+    "test": "npm --prefix server run test",
+    "install:all": "npm install && npm --prefix server install && npm --prefix client install"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

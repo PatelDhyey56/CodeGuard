@@ -1,0 +1,1194 @@
+import {
+  AiProviderType,
+  AppliedCodingStandard,
+  CodingStandardRecord,
+  CommitComparisonData,
+  DiffFile,
+  FindingCategory,
+  MajorProductionChange,
+  ProductionVerdict,
+  RiskScoreBreakdown,
+  RiskScoreFactor,
+  RiskScoringPolicy,
+  SeverityLevel,
+  StandardSelectionMode,
+} from '../types/index.js';
+import { DEFAULT_RISK_SCORING_POLICY, getRuntimeSettings } from '../db/database.js';
+import { decryptSecret } from '../utils/crypto.js';
+import logger from '../utils/logger.js';
+import {
+  evaluateMarkdownStandardsOnComparison,
+  formatMarkdownStandardsForLlm,
+} from './markdownStandardParser.js';
+
+export interface AnalyzedFinding {
+  severity: SeverityLevel;
+  category: FindingCategory;
+  title: string;
+  description: string;
+  productionImpact: string;
+  recommendation: string;
+  filePath: string;
+  lineNumber: number | null;
+  codeSnippet: string | null;
+  ruleId: string;
+  source: 'static_engine' | 'ai_llm';
+}
+
+export interface AnalysisResult {
+  engineUsed: AiProviderType;
+  riskScore: number;
+  productionVerdict: ProductionVerdict;
+  riskBreakdown: RiskScoreBreakdown;
+  summary: string;
+  findings: AnalyzedFinding[];
+  majorChanges: MajorProductionChange[];
+  appliedStandards: AppliedCodingStandard[];
+  criticalCount: number;
+  highCount: number;
+  mediumCount: number;
+  lowCount: number;
+}
+
+interface DiffRule {
+  id: string;
+  severity: SeverityLevel;
+  category: FindingCategory;
+  title: string;
+  description: string;
+  productionImpact: string;
+  recommendation: string;
+  matchOn: 'add' | 'del';
+  pattern: RegExp;
+  fileFilter?: RegExp;
+  skipTestFiles?: boolean;
+}
+
+const TEST_FILE_PATTERN = /(^|\/)(__tests__|tests?|spec|mocks?|fixtures?)(\/|\.)|\.(test|spec)\.[jt]sx?$/i;
+
+const DIFF_RULES: DiffRule[] = [
+  {
+    id: 'SEC-SECRET-KEY',
+    severity: 'critical',
+    category: 'config_secrets',
+    title: 'Hardcoded Secret or API Credential Detected',
+    description: 'A credential, private key, or API token appears hardcoded directly in committed source code.',
+    productionImpact: 'Exposes production credentials in Git history, enabling unauthorized access and account takeover.',
+    recommendation: 'Revoke and rotate the exposed credential immediately, then load it via environment variables or a secrets manager.',
+    matchOn: 'add',
+    pattern: /(AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9\-_]{16,}|sk_live_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|(?:api_?key|secret_?key|jwt_?secret|db_?password|auth_?token)\s*[:=]\s*['"`][A-Za-z0-9_\-/+=]{12,}['"`])/i,
+  },
+  {
+    id: 'SEC-TLS-DISABLED',
+    severity: 'critical',
+    category: 'security',
+    title: 'TLS Certificate Verification Disabled',
+    description: 'SSL/TLS certificate validation is explicitly disabled in network or client configuration.',
+    productionImpact: 'Allows Man-in-the-Middle (MitM) interception of production API calls and database traffic.',
+    recommendation: 'Remove rejectUnauthorized: false / verify=False / NODE_TLS_REJECT_UNAUTHORIZED=0 and install valid CA certificates.',
+    matchOn: 'add',
+    pattern: /(rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]0['"]|verify\s*=\s*False|InsecureSkipVerify\s*:\s*true)/i,
+    skipTestFiles: true,
+  },
+  {
+    id: 'SEC-SQL-INJECTION',
+    severity: 'critical',
+    category: 'security',
+    title: 'Potential SQL Injection via Unparameterized Query Interpolation',
+    description: 'Dynamic string interpolation or concatenation is used inside an SQL statement.',
+    productionImpact: 'Attackers can read, corrupt, or delete entire production database tables via crafted inputs.',
+    recommendation: 'Use parameterized prepared statements or ORM query bindings instead of template interpolation.',
+    matchOn: 'add',
+    pattern: /((SELECT|INSERT|UPDATE|DELETE)\b[^;\n]*(\$\{[^}]+\}|'\s*\+\s*[a-zA-Z_$]|\+\s*[a-zA-Z_$][a-zA-Z0-9_.]*\s*\+\s*')|f["']\s*(SELECT|INSERT|UPDATE|DELETE)\b[^"']*\{[^}]+\})/i,
+    skipTestFiles: true,
+  },
+  {
+    id: 'SEC-RCE-EVAL',
+    severity: 'critical',
+    category: 'security',
+    title: 'Arbitrary Code or Shell Execution Risk',
+    description: 'Use of eval(), new Function(), shell=True, or unescaped shell execution was introduced.',
+    productionImpact: 'Can lead to Remote Code Execution (RCE) on production servers if user-controlled values reach this path.',
+    recommendation: 'Replace eval/shell execution with safe structured parsers or execFile/spawn with shell: false and allowlisted arguments.',
+    matchOn: 'add',
+    pattern: /(\beval\s*\(|new\s+Function\s*\(|shell\s*:\s*true|shell\s*=\s*True|yaml\.load\s*\([^)]*\)(?!.*SafeLoader))/,
+    skipTestFiles: true,
+  },
+  {
+    id: 'DB-DESTRUCTIVE-SQL',
+    severity: 'critical',
+    category: 'database',
+    title: 'Destructive Database Schema or Data Operation',
+    description: 'A destructive SQL operation (DROP TABLE/COLUMN, TRUNCATE, or unqualified DELETE/UPDATE) was added.',
+    productionImpact: 'Running this migration or query in production can cause irreversible data loss or immediate application outages.',
+    recommendation: 'Verify backup/rollback plans, add explicit WHERE clauses, or use zero-downtime multi-step expand/contract migrations.',
+    matchOn: 'add',
+    pattern: /\b(DROP\s+TABLE|DROP\s+COLUMN|TRUNCATE\s+TABLE|ALTER\s+TABLE\s+\S+\s+DROP|DELETE\s+FROM\s+[a-zA-Z0-9_."`]+\s*;)/i,
+    skipTestFiles: true,
+  },
+  {
+    id: 'PROD-AUTH-REMOVED',
+    severity: 'critical',
+    category: 'production_breaking',
+    title: 'Authentication or Authorization Guard Removed',
+    description: 'An authentication, permission check, or middleware verification line was removed compared to the parent commit.',
+    productionImpact: 'May expose sensitive production endpoints or administrative actions to unauthenticated users.',
+    recommendation: 'Confirm whether this guard removal is intentional and ensure equivalent authorization middleware remains enforced.',
+    matchOn: 'del',
+    pattern: /(requireAuth|authenticate|isAuthenticated|verifyToken|verifyJwt|checkPermission|authorize\(|@UseGuards|jwt\.verify)/,
+    skipTestFiles: true,
+  },
+  {
+    id: 'PROD-PROCESS-EXIT',
+    severity: 'high',
+    category: 'production_breaking',
+    title: 'Hard Process Termination in Application Code',
+    description: 'process.exit() or sys.exit() added in application code can abruptly crash the worker/container.',
+    productionImpact: 'Drops in-flight production requests, corrupts transactions, and triggers CrashLoopBackOff restarts.',
+    recommendation: 'Throw a structured error or trigger graceful shutdown handlers instead of abrupt process termination.',
+    matchOn: 'add',
+    pattern: /(process\.exit\s*\(|sys\.exit\s*\(|os\.Exit\s*\()/,
+    fileFilter: /\.(ts|tsx|js|jsx|py|go)$/i,
+    skipTestFiles: true,
+  },
+  {
+    id: 'SEC-XSS-HTML',
+    severity: 'high',
+    category: 'security',
+    title: 'Unsafe Raw HTML Injection (XSS Risk)',
+    description: 'Direct DOM HTML insertion (dangerouslySetInnerHTML, innerHTML, document.write) was added.',
+    productionImpact: 'Allows Cross-Site Scripting (XSS) attacks if unsanitized user data is rendered in client browsers.',
+    recommendation: 'Use safe framework text bindings or sanitize HTML strictly with DOMPurify before rendering.',
+    matchOn: 'add',
+    pattern: /(dangerouslySetInnerHTML|\.innerHTML\s*=|document\.write\s*\()/,
+    skipTestFiles: true,
+  },
+  {
+    id: 'SEC-CORS-WILDCARD',
+    severity: 'high',
+    category: 'security',
+    title: 'Permissive Wildcard CORS or Disabled JWT Expiration',
+    description: 'Wildcard CORS origin or disabled JWT expiration check detected.',
+    productionImpact: 'Weakens session/origin boundaries and allows expired tokens or arbitrary origins in production.',
+    recommendation: 'Restrict CORS origins to explicit allowlisted domains and enforce token expiration.',
+    matchOn: 'add',
+    pattern: /(origin\s*:\s*['"]\*['"]|ignoreExpiration\s*:\s*true|ALLOW_ALL_ORIGINS\s*=\s*True)/,
+    skipTestFiles: true,
+  },
+  {
+    id: 'REL-ERROR-SWALLOWED',
+    severity: 'high',
+    category: 'reliability',
+    title: 'Empty Catch Block Swallowing Runtime Errors',
+    description: 'An exception handler catches errors without logging, rethrowing, or executing fallback recovery.',
+    productionImpact: 'Silently hides production failures, making outages and data inconsistencies nearly impossible to diagnose.',
+    recommendation: 'Log the error with structured context or propagate a typed error response.',
+    matchOn: 'add',
+    pattern: /catch\s*(\([^)]*\))?\s*\{\s*(\/\/.*)?\}|except(\s+Exception)?(\s+as\s+\w+)?:\s*pass\b/,
+    skipTestFiles: true,
+  },
+  {
+    id: 'REL-ERROR-HANDLER-REMOVED',
+    severity: 'high',
+    category: 'reliability',
+    title: 'Error Handling / Try-Catch Guard Removed',
+    description: 'A try/catch or promise .catch error handler from the parent commit was removed.',
+    productionImpact: 'Uncaught exceptions or unhandled promise rejections can crash the Node/Python runtime in production.',
+    recommendation: 'Ensure callers or global error middleware handle exceptions safely for this code path.',
+    matchOn: 'del',
+    pattern: /(\.catch\s*\(|try\s*\{|catch\s*\([^)]*\)\s*\{)/,
+    skipTestFiles: true,
+  },
+  {
+    id: 'PROD-LOCALHOST-HARDCODED',
+    severity: 'high',
+    category: 'config_secrets',
+    title: 'Hardcoded Localhost / Loopback Endpoint in Code',
+    description: 'A localhost or 127.0.0.1 URL was committed directly in code or deployment configuration.',
+    productionImpact: 'Service calls will fail in production containers/cloud environments where services reside on separate hosts.',
+    recommendation: 'Parameterize service URLs via environment variables with safe production defaults.',
+    matchOn: 'add',
+    pattern: /(https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?)/i,
+    skipTestFiles: true,
+  },
+  {
+    id: 'PERF-SYNC-IO',
+    severity: 'high',
+    category: 'performance',
+    title: 'Synchronous Blocking File/Process I/O Added',
+    description: 'Synchronous filesystem or command execution (readFileSync, writeFileSync, execSync) blocks the event loop.',
+    productionImpact: 'Under production concurrency, blocking calls freeze all other incoming HTTP/WebSocket requests.',
+    recommendation: 'Use async non-blocking equivalents (fs.promises.readFile, execFile async) in request or runtime paths.',
+    matchOn: 'add',
+    pattern: /\b(readFileSync|writeFileSync|appendFileSync|existsSync|execSync|spawnSync)\s*\(/,
+    skipTestFiles: true,
+  },
+  {
+    id: 'PERF-INFINITE-LOOP',
+    severity: 'high',
+    category: 'bug_logic',
+    title: 'Potential Unbounded Loop (while true)',
+    description: 'An explicit while(true) / while True loop was introduced in changed code.',
+    productionImpact: 'If exit conditions are missed under edge-case data, CPU spikes to 100% and hangs the service.',
+    recommendation: 'Add a bounded iteration limit, timeout guard, or event-driven termination condition.',
+    matchOn: 'add',
+    pattern: /\b(while\s*\(\s*true\s*\)|while\s+True\s*:|for\s*\(\s*;\s*;\s*\))/,
+    skipTestFiles: true,
+  },
+  {
+    id: 'DB-UNBOUNDED-QUERY',
+    severity: 'medium',
+    category: 'performance',
+    title: 'Unbounded Query or SELECT * Without Limit',
+    description: 'A database query fetches all columns (SELECT *) or calls .find() / .findMany() without pagination/limit.',
+    productionImpact: 'Large production tables can exhaust server memory (OOM) and degrade database latency.',
+    recommendation: 'Select only required columns and enforce explicit LIMIT / take / pagination bounds.',
+    matchOn: 'add',
+    pattern: /(SELECT\s+\*\s+FROM\s+(?!.*LIMIT)|\.(findAll|findMany)\s*\(\s*\)|\.find\s*\(\s*\{\s*\}\s*\))/i,
+    skipTestFiles: true,
+  },
+  {
+    id: 'PERF-AWAIT-IN-LOOP',
+    severity: 'medium',
+    category: 'performance',
+    title: 'Sequential Await Inside Loop (N+1 Latency Risk)',
+    description: 'Asynchronous network or DB awaits appear inside a loop body.',
+    productionImpact: 'Serializes I/O operations linearly, causing request timeouts when collection sizes grow in production.',
+    recommendation: 'Batch queries or run bounded concurrent promises via Promise.all / p-limit.',
+    matchOn: 'add',
+    pattern: /(for\s*\([^)]*\)\s*\{[^}]*\bawait\b|\.forEach\s*\(\s*async\b)/,
+    skipTestFiles: true,
+  },
+  {
+    id: 'BUG-UNSAFE-JSON-PARSE',
+    severity: 'medium',
+    category: 'bug_logic',
+    title: 'JSON.parse Without Visible Guard',
+    description: 'JSON.parse() added on potentially untrusted or external payload data.',
+    productionImpact: 'Malformed input throws a SyntaxError that can crash request processing if not wrapped in try/catch.',
+    recommendation: 'Wrap JSON.parse() in try/catch with schema validation or return a safe fallback.',
+    matchOn: 'add',
+    pattern: /\bJSON\.parse\s*\(/,
+    skipTestFiles: true,
+  },
+  {
+    id: 'PROD-ENV-REMOVED',
+    severity: 'medium',
+    category: 'production_breaking',
+    title: 'Environment Configuration Key Removed',
+    description: 'An environment variable entry or process.env reference was removed from configuration.',
+    productionImpact: 'If production deployment scripts or services still expect this variable, startup or runtime calls may fail.',
+    recommendation: 'Verify all deployment manifests and dependent services no longer require the removed environment variable.',
+    matchOn: 'del',
+    pattern: /(process\.env\.[A-Z0-9_]+|os\.environ\[|^[A-Z][A-Z0-9_]{2,}=)/,
+    skipTestFiles: true,
+  },
+  {
+    id: 'PROD-DOCKER-LATEST',
+    severity: 'medium',
+    category: 'config_secrets',
+    title: 'Unpinned :latest Container Base Image',
+    description: 'Dockerfile uses an unpinned :latest base image tag.',
+    productionImpact: 'Upstream image updates can silently introduce breaking OS/runtime changes into production builds.',
+    recommendation: 'Pin container base images to an explicit version tag or SHA256 digest.',
+    matchOn: 'add',
+    pattern: /^FROM\s+[^\s:]+(?::latest)?\s*$/i,
+    fileFilter: /Dockerfile/i,
+  },
+  {
+    id: 'QUAL-DEBUG-LEFTOVER',
+    severity: 'low',
+    category: 'code_quality',
+    title: 'Debug Statement Left in Production Code',
+    description: 'Debug output or breakpoint statement (debugger, console.log, pdb.set_trace) found in commit diff.',
+    productionImpact: 'Clutters production logs, leaks internal payloads, or pauses execution if debugger statements trigger.',
+    recommendation: 'Remove temporary debug statements or replace with a structured application logger.',
+    matchOn: 'add',
+    pattern: /(\bdebugger\b|pdb\.set_trace\s*\(|console\.log\s*\()/,
+    skipTestFiles: true,
+  },
+  {
+    id: 'QUAL-TS-ANY-BYPASS',
+    severity: 'low',
+    category: 'code_quality',
+    title: 'Type Safety Bypass (@ts-ignore / : any)',
+    description: 'TypeScript type safety check was suppressed or bypassed using any / @ts-ignore.',
+    productionImpact: 'Masks potential null/undefined property errors that would otherwise be caught at compile time.',
+    recommendation: 'Define explicit domain interfaces instead of using any or @ts-ignore.',
+    matchOn: 'add',
+    pattern: /(@ts-ignore|@ts-nocheck|:\s*any\b|\bas\s+any\b)/,
+    fileFilter: /\.tsx?$/i,
+    skipTestFiles: true,
+  },
+];
+
+function analyzeDiffStatics(comparison: CommitComparisonData): AnalyzedFinding[] {
+  const findings: AnalyzedFinding[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const file of comparison.files) {
+    const isTestFile = TEST_FILE_PATTERN.test(file.filename);
+
+    // Check critical manifest / dependency / CI deletions or edits
+    if (file.filename === 'package.json' && file.status === 'modified') {
+      const removedStartScript = file.hunks.some((h) =>
+        h.lines.some(
+          (l) => l.type === 'del' && /"(start|build|main)"\s*:/.test(l.content)
+        )
+      );
+      if (removedStartScript) {
+        findings.push({
+          severity: 'high',
+          category: 'production_breaking',
+          title: 'Core Entrypoint or Start Script Modified/Removed in package.json',
+          description: 'A critical package.json script ("start", "build", or "main") was removed or altered compared to the parent commit.',
+          productionImpact: 'Production containers and CI/CD pipelines may fail to boot or build the service.',
+          recommendation: 'Verify deployment Dockerfiles and CI pipelines match the updated package.json scripts.',
+          filePath: file.filename,
+          lineNumber: 1,
+          codeSnippet: 'package.json script modification',
+          ruleId: 'PROD-PKG-SCRIPT',
+          source: 'static_engine',
+        });
+      }
+    }
+
+    if (file.status === 'removed' && /\.(sql|prisma|env\.example|ya?ml|json)$/i.test(file.filename) && !isTestFile) {
+      findings.push({
+        severity: 'medium',
+        category: 'production_breaking',
+        title: `Configuration or Schema File Deleted (${file.filename})`,
+        description: `The file "${file.filename}" existed in the parent commit and was deleted in this commit.`,
+        productionImpact: 'Production boot scripts, migrations, or config loaders referencing this file may crash.',
+        recommendation: 'Confirm no runtime startup scripts or deployment steps depend on this deleted file.',
+        filePath: file.filename,
+        lineNumber: null,
+        codeSnippet: `Deleted file: ${file.filename}`,
+        ruleId: 'PROD-FILE-DELETED',
+        source: 'static_engine',
+      });
+    }
+
+    for (const hunk of file.hunks) {
+      for (const line of hunk.lines) {
+        if (line.type === 'context') continue;
+
+        for (const rule of DIFF_RULES) {
+          if (rule.matchOn !== line.type) continue;
+          if (rule.skipTestFiles && isTestFile) continue;
+          if (rule.fileFilter && !rule.fileFilter.test(file.filename)) continue;
+
+          if (rule.pattern.test(line.content)) {
+            const lineNum = line.type === 'add' ? line.newLineNumber : line.oldLineNumber;
+            const dedupeKey = `${rule.id}:${file.filename}:${lineNum ?? 0}`;
+            if (seenKeys.has(dedupeKey)) continue;
+            seenKeys.add(dedupeKey);
+
+            // Avoid excessive noise per rule per file (max 3 per rule per file)
+            const sameRuleCount = findings.filter(
+              (f) => f.ruleId === rule.id && f.filePath === file.filename
+            ).length;
+            if (sameRuleCount >= 3) continue;
+
+            findings.push({
+              severity: rule.severity,
+              category: rule.category,
+              title: rule.title,
+              description: rule.description,
+              productionImpact: rule.productionImpact,
+              recommendation: rule.recommendation,
+              filePath: file.filename,
+              lineNumber: lineNum,
+              codeSnippet: line.content.trim().slice(0, 220),
+              ruleId: rule.id,
+              source: 'static_engine',
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return findings;
+}
+
+const DB_FILE_PATTERN = /(^|\/)(migrations?|prisma|drizzle|alembic|db|schema)[^/]*\/|\.(sql|prisma)$/i;
+const INFRA_FILE_PATTERN =
+  /(^|\/)(Dockerfile[^/]*|docker-compose[^/]*\.ya?ml|\.gitlab-ci\.ya?ml|Procfile|vercel\.json|render\.ya?ml|fly\.toml|nginx[^/]*\.conf)$|(^|\/)(\.github\/workflows|k8s|kubernetes|helm|terraform|infra)\/|\.tf$/i;
+const DEP_FILE_PATTERN =
+  /(^|\/)(package\.json|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|requirements[^/]*\.txt|pyproject\.toml|go\.mod|Cargo\.toml|Gemfile(\.lock)?|pom\.xml|\.nvmrc|\.node-version)$/i;
+const AUTH_SEC_FILE_PATTERN =
+  /(^|\/)[^/]*(auth|jwt|oauth|rbac|permission|guard|middleware|security|cors|webhook|token)[^/]*\.(ts|tsx|js|jsx|py|go|java|rb|cs)$/i;
+const CONFIG_FILE_PATTERN =
+  /(^|\/)(\.env[^/]*|tsconfig\.json|next\.config\.[^/]+|vite\.config\.[^/]+|webpack\.config\.[^/]+)$|(^|\/)config\/[^/]+/i;
+const API_ROUTE_FILE_PATTERN =
+  /(^|\/)(routes?|controllers?|endpoints?|api|graphql)[^/]*\/|\.(graphql|gql|proto)$|openapi[^/]*\.(ya?ml|json)$/i;
+
+export function detectMajorProductionChanges(
+  comparison: CommitComparisonData,
+  findings: AnalyzedFinding[]
+): MajorProductionChange[] {
+  const majorChanges: MajorProductionChange[] = [];
+  const nonTestFiles = comparison.files.filter((f) => !TEST_FILE_PATTERN.test(f.filename));
+
+  // 1. Database Schema & Migration Changes
+  const dbFiles = nonTestFiles.filter((f) => DB_FILE_PATTERN.test(f.filename));
+  const dbFindings = findings.filter((f) => f.category === 'database');
+  if (dbFiles.length > 0 || dbFindings.length > 0) {
+    const affectedFiles = Array.from(
+      new Set([...dbFiles.map((f) => f.filename), ...dbFindings.map((f) => f.filePath)])
+    );
+    const hasDestructive =
+      dbFindings.some((f) => f.severity === 'critical') ||
+      dbFiles.some(
+        (f) =>
+          f.status === 'removed' ||
+          /\b(DROP|TRUNCATE|ALTER\s+TABLE)/i.test(f.patch)
+      );
+    majorChanges.push({
+      id: 'MAJOR-DATABASE',
+      area: 'database',
+      impactLevel: hasDestructive ? 'critical' : 'high',
+      title: `Database Schema or Migration Changes (${affectedFiles.length} file${affectedFiles.length === 1 ? '' : 's'})`,
+      summary: hasDestructive
+        ? 'Destructive or schema-altering SQL/ORM changes detected across branch diff.'
+        : 'Database schema, migration, or query structure files were modified.',
+      productionImpact:
+        'Schema changes or table locks in production can cause downtime, failed queries on older app replicas, or irreversible data loss if rollback is needed.',
+      rolloutChecklist: [
+        'Take a verified snapshot/backup of the production database before deployment.',
+        'Test migration forward and rollback steps on staging with production-like volume.',
+        'Ensure backward compatibility for zero-downtime rolling deploys (expand-and-contract).',
+      ],
+      affectedFiles: affectedFiles.slice(0, 10),
+      metrics: `${dbFiles.length} schema/migration file(s), ${dbFindings.length} DB finding(s)`,
+    });
+  }
+
+  // 2. Infrastructure, Containers & CI/CD
+  const infraFiles = nonTestFiles.filter((f) => INFRA_FILE_PATTERN.test(f.filename));
+  if (infraFiles.length > 0) {
+    const hasCriticalInfra = findings.some(
+      (f) => f.severity === 'critical' && infraFiles.some((inf) => inf.filename === f.filePath)
+    );
+    majorChanges.push({
+      id: 'MAJOR-INFRASTRUCTURE',
+      area: 'infrastructure',
+      impactLevel: hasCriticalInfra ? 'critical' : 'high',
+      title: `Infrastructure, Container, or CI/CD Pipeline Modified (${infraFiles.length} file${infraFiles.length === 1 ? '' : 's'})`,
+      summary:
+        'Deployment manifests, Dockerfiles, Terraform, or CI/CD workflow definitions differ between branches.',
+      productionImpact:
+        'Misconfigured ports, entrypoints, base images, or pipeline steps can prevent containers from booting or break automated production deployments.',
+      rolloutChecklist: [
+        'Validate container build and startup locally/in staging before merging.',
+        'Verify exposed ports, healthcheck endpoints, and memory/CPU limits.',
+        'Confirm CI/CD environment secrets and deploy branch triggers are intact.',
+      ],
+      affectedFiles: infraFiles.map((f) => f.filename).slice(0, 10),
+      metrics: `${infraFiles.length} infra/pipeline file(s)`,
+    });
+  }
+
+  // 3. Dependencies & Runtime Versions
+  const depFiles = nonTestFiles.filter((f) => DEP_FILE_PATTERN.test(f.filename));
+  if (depFiles.length > 0) {
+    const pkgModified = depFiles.find((f) => f.filename.endsWith('package.json'));
+    const scriptsOrEnginesChanged = pkgModified
+      ? /"(scripts|engines|main|dependencies)"\s*:/.test(pkgModified.patch)
+      : false;
+    const totalDepChurn = depFiles.reduce((s, f) => s + f.additions + f.deletions, 0);
+    majorChanges.push({
+      id: 'MAJOR-DEPENDENCIES',
+      area: 'dependencies',
+      impactLevel: scriptsOrEnginesChanged || totalDepChurn > 120 ? 'high' : 'medium',
+      title: `Dependencies or Runtime Manifests Updated (${depFiles.length} file${depFiles.length === 1 ? '' : 's'})`,
+      summary:
+        'Package manifests, lockfiles, or runtime version constraints changed between branches.',
+      productionImpact:
+        'Upgraded or removed libraries can introduce breaking runtime APIs, native build failures, or altered transitive dependencies in production.',
+      rolloutChecklist: [
+        'Run a clean install (npm ci / lockfile-frozen install) and full production build.',
+        'Verify Node/Python/Go runtime version compatibility in production images.',
+        'Smoke-test critical flows that rely on upgraded packages.',
+      ],
+      affectedFiles: depFiles.map((f) => f.filename).slice(0, 10),
+      metrics: `+${depFiles.reduce((s, f) => s + f.additions, 0)}/-${depFiles.reduce(
+        (s, f) => s + f.deletions,
+        0
+      )} lines`,
+    });
+  }
+
+  // 4. Security, Auth & Permission Boundaries
+  const authFiles = nonTestFiles.filter((f) => AUTH_SEC_FILE_PATTERN.test(f.filename));
+  const secFindings = findings.filter(
+    (f) =>
+      f.category === 'security' ||
+      f.category === 'config_secrets' ||
+      f.ruleId === 'PROD-AUTH-REMOVED'
+  );
+  if (authFiles.length > 0 || secFindings.length > 0) {
+    const affectedFiles = Array.from(
+      new Set([...authFiles.map((f) => f.filename), ...secFindings.map((f) => f.filePath)])
+    );
+    const hasCriticalSec = secFindings.some((f) => f.severity === 'critical');
+    majorChanges.push({
+      id: 'MAJOR-SECURITY-AUTH',
+      area: 'security_auth',
+      impactLevel: hasCriticalSec ? 'critical' : 'high',
+      title: `Authentication, Authorization, or Security Controls Impacted (${affectedFiles.length} file${affectedFiles.length === 1 ? '' : 's'})`,
+      summary: hasCriticalSec
+        ? 'Critical security risks or auth guard removals detected in the branch diff.'
+        : 'Files handling authentication, tokens, CORS, or security middleware were modified.',
+      productionImpact:
+        'Changes to auth guards, token verification, or secrets handling can expose protected production endpoints or lock out legitimate users.',
+      rolloutChecklist: [
+        'Audit every removed or modified auth middleware/guard line.',
+        'Verify JWT/OAuth validation, CORS allowlists, and webhook signature checks.',
+        'Rotate any credentials flagged by secret detection before release.',
+      ],
+      affectedFiles: affectedFiles.slice(0, 10),
+      metrics: `${secFindings.length} security/secret finding(s)`,
+    });
+  }
+
+  // 5. Environment & Runtime Configuration
+  const configFiles = nonTestFiles.filter((f) => CONFIG_FILE_PATTERN.test(f.filename));
+  const envFindings = findings.filter((f) => f.ruleId === 'PROD-ENV-REMOVED');
+  if (configFiles.length > 0 || envFindings.length > 0) {
+    const affectedFiles = Array.from(
+      new Set([...configFiles.map((f) => f.filename), ...envFindings.map((f) => f.filePath)])
+    );
+    majorChanges.push({
+      id: 'MAJOR-CONFIGURATION',
+      area: 'configuration',
+      impactLevel: envFindings.length > 0 ? 'high' : 'medium',
+      title: `Runtime Configuration or Environment Variables Changed (${affectedFiles.length} file${affectedFiles.length === 1 ? '' : 's'})`,
+      summary:
+        'Application config files, build settings, or environment variable references differ from the base branch.',
+      productionImpact:
+        'Missing or renamed environment variables in production secrets managers can cause startup crashes or silent misconfiguration.',
+      rolloutChecklist: [
+        'Compare .env.example / config schemas against production secret stores.',
+        'Provision any newly required env keys in production before rollout.',
+      ],
+      affectedFiles: affectedFiles.slice(0, 10),
+      metrics: `${affectedFiles.length} config file(s)`,
+    });
+  }
+
+  // 6. API Routes & Contracts
+  const apiFiles = nonTestFiles.filter((f) => API_ROUTE_FILE_PATTERN.test(f.filename));
+  if (apiFiles.length > 0) {
+    const apiDeletions = apiFiles.reduce((s, f) => s + f.deletions, 0);
+    const hasRemovedApiFile = apiFiles.some((f) => f.status === 'removed');
+    const hasHighApiFinding = findings.some(
+      (f) =>
+        (f.severity === 'critical' || f.severity === 'high') &&
+        apiFiles.some((af) => af.filename === f.filePath)
+    );
+    if (hasRemovedApiFile || hasHighApiFinding || apiDeletions >= 15 || apiFiles.length >= 2) {
+      majorChanges.push({
+        id: 'MAJOR-API-CONTRACTS',
+        area: 'api_contracts',
+        impactLevel: hasRemovedApiFile || hasHighApiFinding ? 'high' : 'medium',
+        title: `API Endpoints or Service Contracts Modified (${apiFiles.length} file${apiFiles.length === 1 ? '' : 's'})`,
+        summary:
+          'Backend route handlers, controllers, or API schemas were added, removed, or substantially altered.',
+        productionImpact:
+          'Breaking request/response contract changes or removed endpoints can break frontend clients, mobile apps, or external webhooks in production.',
+        rolloutChecklist: [
+          'Verify API payload backward compatibility for existing production clients.',
+          'Check HTTP status codes, validation rules, and error payloads.',
+        ],
+        affectedFiles: apiFiles.map((f) => f.filename).slice(0, 10),
+        metrics: `+${apiFiles.reduce((s, f) => s + f.additions, 0)}/-${apiDeletions} lines`,
+      });
+    }
+  }
+
+  // 7. Large Blast Radius / Core File Deletions
+  const deletedCodeFiles = nonTestFiles.filter(
+    (f) => f.status === 'removed' && /\.(ts|tsx|js|jsx|py|go|java|rb|cs|sql|ya?ml|json)$/i.test(f.filename)
+  );
+  const heavyChurnFiles = nonTestFiles.filter((f) => f.additions + f.deletions >= 150);
+  const totalChurn = comparison.totalAdditions + comparison.totalDeletions;
+  const isLargeBlastRadius =
+    comparison.files.length >= 15 || totalChurn >= 500 || deletedCodeFiles.length > 0 || heavyChurnFiles.length >= 2;
+
+  if (isLargeBlastRadius) {
+    const impacted = Array.from(
+      new Set([
+        ...deletedCodeFiles.map((f) => f.filename),
+        ...heavyChurnFiles.map((f) => f.filename),
+      ])
+    );
+    const highImpact =
+      deletedCodeFiles.length > 0 || comparison.files.length >= 25 || totalChurn >= 1000;
+    majorChanges.push({
+      id: 'MAJOR-BLAST-RADIUS',
+      area: 'core_architecture',
+      impactLevel: highImpact ? 'high' : 'medium',
+      title:
+        deletedCodeFiles.length > 0
+          ? `Deleted Source/Config Files & Large Diff Blast Radius (${comparison.files.length} files)`
+          : `Large Change Blast Radius Across ${comparison.files.length} Files (+${comparison.totalAdditions}/-${comparison.totalDeletions})`,
+      summary:
+        deletedCodeFiles.length > 0
+          ? `${deletedCodeFiles.length} non-test file(s) removed and ${heavyChurnFiles.length} high-churn file(s) modified.`
+          : `Substantial multi-file changes (${totalChurn} total changed lines) increase regression surface area.`,
+      productionImpact:
+        'Large cross-cutting diffs and deleted modules heighten the chance of runtime import errors, edge-case regressions, and partial-deploy mismatches.',
+      rolloutChecklist: [
+        'Verify no remaining runtime imports or cron/startup scripts reference deleted files.',
+        'Run end-to-end smoke tests and monitor production error rates/latency post-deploy.',
+        'Consider staged or canary rollout if traffic volume is high.',
+      ],
+      affectedFiles: (impacted.length > 0 ? impacted : nonTestFiles.map((f) => f.filename)).slice(0, 10),
+      metrics: `${comparison.files.length} files, +${comparison.totalAdditions}/-${comparison.totalDeletions}`,
+    });
+  }
+
+  const rank: Record<MajorProductionChange['impactLevel'], number> = {
+    critical: 1,
+    high: 2,
+    medium: 3,
+  };
+  return majorChanges.sort((a, b) => rank[a.impactLevel] - rank[b.impactLevel]);
+}
+
+function formatCompactDiffForPrompt(files: DiffFile[], maxChars = 22000): string {
+  const chunks: string[] = [];
+  let total = 0;
+
+  for (const f of files) {
+    const header = `\n=== FILE: ${f.filename} (${f.status}, +${f.additions}/-${f.deletions}) ===\n`;
+    const body = f.patch || '(binary or empty diff)';
+    const entry = header + body;
+    if (total + entry.length > maxChars) {
+      const remaining = maxChars - total;
+      if (remaining > 200) {
+        chunks.push(entry.slice(0, remaining) + '\n... [diff truncated]');
+      }
+      break;
+    }
+    chunks.push(entry);
+    total += entry.length;
+  }
+
+  return chunks.join('\n');
+}
+
+interface LlmJsonOutput {
+  summary?: string;
+  riskAdjustment?: number;
+  findings?: Array<{
+    severity?: string;
+    category?: string;
+    title?: string;
+    description?: string;
+    productionImpact?: string;
+    recommendation?: string;
+    filePath?: string;
+    lineNumber?: number | null;
+    codeSnippet?: string | null;
+  }>;
+}
+
+function normalizeSeverity(val?: string): SeverityLevel {
+  const s = (val || '').toLowerCase();
+  if (s === 'critical' || s === 'high' || s === 'medium' || s === 'low') return s;
+  return 'medium';
+}
+
+function normalizeCategory(val?: string): FindingCategory {
+  const c = (val || '').toLowerCase();
+  const valid: FindingCategory[] = [
+    'production_breaking',
+    'security',
+    'performance',
+    'bug_logic',
+    'database',
+    'reliability',
+    'config_secrets',
+    'code_quality',
+  ];
+  return valid.includes(c as FindingCategory) ? (c as FindingCategory) : 'bug_logic';
+}
+
+async function runLlmAnalysis(
+  comparison: CommitComparisonData,
+  provider: AiProviderType,
+  apiKey: string,
+  model: string,
+  baseUrl: string,
+  standardsPromptText = ''
+): Promise<{
+  summary: string;
+  riskAdjustment: number;
+  findings: AnalyzedFinding[];
+} | null> {
+  const diffText = formatCompactDiffForPrompt(comparison.files);
+  if (!diffText.trim()) return null;
+
+  const isBranchDiff = comparison.comparisonType === 'branch_diff';
+
+  const standardsDirective = standardsPromptText
+    ? ' Also strictly check the diff against the provided Team Coding Standards (.md) guidelines and report any violations with the standard title.'
+    : '';
+
+  const systemPrompt = isBranchDiff
+    ? `You are a Principal Production Reliability & Application Security Engineer. Analyze the git branch-to-branch diff comparing the base branch (typically production/main) against the target branch. Identify ONLY genuine production-breaking changes, major architectural/schema/config/dependency risks, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks that could affect production if merged/deployed.${standardsDirective} Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-4 sentence executive assessment highlighting the major changes that could affect production","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title","description":"what changed and why it is risky","productionImpact":"how it can break production","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"offending line"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual severity.`
+    : `You are a Principal Production Reliability & Application Security Engineer. Analyze the git commit diff comparing the latest commit against its parent commit. Identify ONLY genuine production-breaking changes, bugs, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks.${standardsDirective} Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-3 sentence executive risk assessment","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title","description":"what changed and why it is risky","productionImpact":"how it can break production","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"offending line"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual severity.`;
+
+  const standardsBlock = standardsPromptText
+    ? `\nTeam Coding Standards (.md) to Enforce:\n${standardsPromptText}\n`
+    : '';
+
+  const userPrompt = isBranchDiff
+    ? `Branch Comparison: ${comparison.baseBranch} -> ${comparison.targetBranch}
+Commits Ahead: ${comparison.commitsCount ?? comparison.commits?.length ?? 0}
+Changed Files: ${comparison.files.length} (+${comparison.totalAdditions}/-${comparison.totalDeletions})
+${
+  comparison.commits && comparison.commits.length > 0
+    ? `Recent Commits:\n${comparison.commits
+        .slice(-15)
+        .map((c) => `- ${c.sha.slice(0, 7)} (${c.author}): ${c.message.split('\n')[0]}`)
+        .join('\n')}`
+    : ''
+}
+${standardsBlock}
+Diff:
+${diffText}`
+    : `Commit: ${comparison.commitSha} (Parent: ${
+        comparison.parentCommitSha || 'initial'
+      })
+Branch: ${comparison.branch}
+Author: ${comparison.commitAuthor}
+Message: ${comparison.commitMessage}
+Stats: ${comparison.files.length} files changed (+${comparison.totalAdditions}/-${comparison.totalDeletions})
+${standardsBlock}
+Diff:
+${diffText}`;
+
+  let rawText = '';
+
+  if (provider === 'openai' || provider === 'custom') {
+    const endpoint =
+      provider === 'custom' && baseUrl
+        ? `${baseUrl.replace(/\/+$/, '')}/chat/completions`
+        : 'https://api.openai.com/v1/chat/completions';
+
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: model || 'gpt-4o-mini',
+        temperature: 0.1,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+      }),
+    });
+
+    if (!res.ok) {
+      throw new Error(`AI provider returned HTTP ${res.status}`);
+    }
+    const json = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    rawText = json.choices?.[0]?.message?.content || '';
+  } else if (provider === 'anthropic') {
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model: model || 'claude-3-5-sonnet-latest',
+        max_tokens: 2048,
+        system: systemPrompt,
+        messages: [{ role: 'user', content: userPrompt }],
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`Anthropic API returned HTTP ${res.status}`);
+    }
+    const json = (await res.json()) as {
+      content?: Array<{ text?: string }>;
+    };
+    rawText = json.content?.[0]?.text || '';
+  } else if (provider === 'gemini') {
+    const geminiModel = model || 'gemini-2.0-flash';
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        geminiModel
+      )}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          generationConfig: {
+            temperature: 0.1,
+            responseMimeType: 'application/json',
+          },
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: `${systemPrompt}\n\n${userPrompt}` }],
+            },
+          ],
+        }),
+      }
+    );
+    if (!res.ok) {
+      throw new Error(`Gemini API returned HTTP ${res.status}`);
+    }
+    const json = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    rawText = json.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  }
+
+  if (!rawText) return null;
+
+  const cleaned = rawText
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+
+  const parsed = JSON.parse(cleaned) as LlmJsonOutput;
+  const aiFindings: AnalyzedFinding[] = (parsed.findings || []).map((f, idx) => ({
+    severity: normalizeSeverity(f.severity),
+    category: normalizeCategory(f.category),
+    title: f.title || `AI Detected Risk #${idx + 1}`,
+    description: f.description || 'Potential issue detected by AI review.',
+    productionImpact:
+      f.productionImpact || 'May cause unexpected failures or instability in production.',
+    recommendation: f.recommendation || 'Review the highlighted diff carefully before deploying.',
+    filePath: f.filePath || comparison.files[0]?.filename || 'unknown',
+    lineNumber: typeof f.lineNumber === 'number' ? f.lineNumber : null,
+    codeSnippet: f.codeSnippet || null,
+    ruleId: `AI-${normalizeCategory(f.category).toUpperCase()}`,
+    source: 'ai_llm',
+  }));
+
+  const rawAdj =
+    typeof parsed.riskAdjustment === 'number' && Number.isFinite(parsed.riskAdjustment)
+      ? Math.round(parsed.riskAdjustment)
+      : 0;
+  const riskAdjustment = Math.max(-10, Math.min(20, rawAdj));
+
+  return {
+    summary: parsed.summary || '',
+    riskAdjustment,
+    findings: aiFindings,
+  };
+}
+
+export function calculateProductionRiskScore(input: {
+  criticalCount: number;
+  highCount: number;
+  mediumCount: number;
+  lowCount: number;
+  majorChanges: MajorProductionChange[];
+  files: DiffFile[];
+  totalAdditions: number;
+  totalDeletions: number;
+  aiAdjustment?: number;
+  policy?: RiskScoringPolicy;
+}): {
+  riskScore: number;
+  productionVerdict: ProductionVerdict;
+  riskBreakdown: RiskScoreBreakdown;
+} {
+  const policy = input.policy || DEFAULT_RISK_SCORING_POLICY;
+  const factors: RiskScoreFactor[] = [];
+
+  const findingsScore =
+    input.criticalCount * policy.criticalWeight +
+    input.highCount * policy.highWeight +
+    input.mediumCount * policy.mediumWeight +
+    input.lowCount * policy.lowWeight;
+
+  if (findingsScore > 0) {
+    const parts: string[] = [];
+    if (input.criticalCount > 0) {
+      parts.push(`${input.criticalCount} critical × ${policy.criticalWeight}`);
+    }
+    if (input.highCount > 0) {
+      parts.push(`${input.highCount} high × ${policy.highWeight}`);
+    }
+    if (input.mediumCount > 0) {
+      parts.push(`${input.mediumCount} medium × ${policy.mediumWeight}`);
+    }
+    if (input.lowCount > 0) {
+      parts.push(`${input.lowCount} low × ${policy.lowWeight}`);
+    }
+    factors.push({
+      label: 'Line-Level Risk Findings',
+      points: findingsScore,
+      detail: parts.join(', '),
+    });
+  }
+
+  const majorChangesScore = input.majorChanges.reduce(
+    (sum, mc) =>
+      sum + (mc.impactLevel === 'critical' ? 20 : mc.impactLevel === 'high' ? 10 : 4),
+    0
+  );
+  if (majorChangesScore > 0) {
+    factors.push({
+      label: 'Major Production Areas',
+      points: majorChangesScore,
+      detail: `${input.majorChanges.length} area(s): ${input.majorChanges
+        .map((m) => `${m.area} (${m.impactLevel})`)
+        .join(', ')}`,
+    });
+  }
+
+  const fileCount = input.files.length;
+  const totalChurn = input.totalAdditions + input.totalDeletions;
+  const deletedNonTestFiles = input.files.filter(
+    (f) => f.status === 'removed' && !TEST_FILE_PATTERN.test(f.filename)
+  ).length;
+
+  let blastRadiusRaw = 0;
+  const blastDetails: string[] = [];
+  if (fileCount >= 25) {
+    blastRadiusRaw += 8;
+    blastDetails.push(`${fileCount} files (+8)`);
+  } else if (fileCount >= 10) {
+    blastRadiusRaw += 4;
+    blastDetails.push(`${fileCount} files (+4)`);
+  }
+  if (totalChurn >= 1000) {
+    blastRadiusRaw += 8;
+    blastDetails.push(`${totalChurn} lines churn (+8)`);
+  } else if (totalChurn >= 400) {
+    blastRadiusRaw += 4;
+    blastDetails.push(`${totalChurn} lines churn (+4)`);
+  }
+  if (deletedNonTestFiles > 0) {
+    blastRadiusRaw += 4;
+    blastDetails.push(`${deletedNonTestFiles} deleted file(s) (+4)`);
+  }
+
+  const blastRadiusScore = Math.min(15, blastRadiusRaw);
+  if (blastRadiusScore > 0) {
+    factors.push({
+      label: 'Change Blast Radius',
+      points: blastRadiusScore,
+      detail: blastDetails.join(', '),
+    });
+  }
+
+  const aiAdjustmentScore = Math.max(-10, Math.min(20, Math.round(input.aiAdjustment || 0)));
+  if (aiAdjustmentScore !== 0) {
+    factors.push({
+      label: 'AI Contextual Adjustment',
+      points: aiAdjustmentScore,
+      detail:
+        aiAdjustmentScore > 0
+          ? 'LLM escalated contextual production risk'
+          : 'LLM mitigated contextual production risk',
+    });
+  }
+
+  const rawTotal = Math.max(
+    0,
+    findingsScore + majorChangesScore + blastRadiusScore + aiAdjustmentScore
+  );
+  let finalScore = Math.min(100, rawTotal);
+
+  const hasCriticalMajor = input.majorChanges.some((mc) => mc.impactLevel === 'critical');
+  const hasHighMajor = input.majorChanges.some((mc) => mc.impactLevel === 'high');
+
+  let floorApplied = false;
+  if (input.criticalCount > 0) {
+    const criticalFloor = Math.max(policy.blockThreshold, 75);
+    if (finalScore < criticalFloor) {
+      finalScore = criticalFloor;
+      floorApplied = true;
+      factors.push({
+        label: 'Critical Severity Floor',
+        points: criticalFloor - Math.min(100, rawTotal),
+        detail: `Minimum score ${criticalFloor} enforced due to ${input.criticalCount} critical finding(s)`,
+      });
+    }
+  } else if ((input.highCount > 0 || hasCriticalMajor || hasHighMajor) && finalScore < policy.reviewThreshold) {
+    finalScore = policy.reviewThreshold;
+    floorApplied = true;
+    factors.push({
+      label: 'Review Policy Floor',
+      points: policy.reviewThreshold - Math.min(100, rawTotal),
+      detail: `Minimum score ${policy.reviewThreshold} enforced due to high-impact production changes`,
+    });
+  }
+
+  let productionVerdict: ProductionVerdict = 'SAFE_TO_DEPLOY';
+  if (input.criticalCount > 0 || finalScore >= policy.blockThreshold) {
+    productionVerdict = 'BLOCK_PRODUCTION';
+  } else if (
+    input.highCount > 0 ||
+    hasCriticalMajor ||
+    hasHighMajor ||
+    finalScore >= policy.reviewThreshold
+  ) {
+    productionVerdict = 'NEEDS_REVIEW';
+  }
+
+  return {
+    riskScore: finalScore,
+    productionVerdict,
+    riskBreakdown: {
+      findingsScore,
+      majorChangesScore,
+      blastRadiusScore,
+      aiAdjustmentScore,
+      floorApplied,
+      rawTotal,
+      finalScore,
+      blockThreshold: policy.blockThreshold,
+      reviewThreshold: policy.reviewThreshold,
+      factors,
+    },
+  };
+}
+
+export async function analyzeCommitComparison(
+  comparison: CommitComparisonData,
+  options?: {
+    standards?: CodingStandardRecord[];
+    standardMode?: StandardSelectionMode;
+  }
+): Promise<AnalysisResult> {
+  const settings = getRuntimeSettings();
+  const activeStandards = options?.standards || [];
+  const standardMode: StandardSelectionMode = options?.standardMode || 'default';
+  const appliedStandards: AppliedCodingStandard[] = activeStandards.map((s) => ({
+    id: s.id,
+    title: s.title,
+    fileName: s.fileName,
+    language: s.language,
+    mode: standardMode,
+  }));
+
+  const staticFindings = analyzeDiffStatics(comparison);
+  const mdFindings = evaluateMarkdownStandardsOnComparison(comparison, activeStandards);
+  let mergedFindings: AnalyzedFinding[] = [...staticFindings, ...mdFindings];
+  let engineUsed: AiProviderType = 'builtin';
+  let aiSummary = '';
+  let aiAdjustment = 0;
+
+  const standardsPromptText = formatMarkdownStandardsForLlm(activeStandards);
+  const aiKey = decryptSecret(settings.aiApiKeyEncrypted);
+  if (settings.aiProvider !== 'builtin' && aiKey) {
+    try {
+      const llmResult = await runLlmAnalysis(
+        comparison,
+        settings.aiProvider,
+        aiKey,
+        settings.aiModel,
+        settings.aiBaseUrl,
+        standardsPromptText
+      );
+      if (llmResult) {
+        engineUsed = settings.aiProvider;
+        aiSummary = llmResult.summary;
+        aiAdjustment = llmResult.riskAdjustment;
+        const existingSignatures = new Set(
+          mergedFindings.map((f) => `${f.filePath}:${f.lineNumber ?? 0}:${f.category}`)
+        );
+        for (const af of llmResult.findings) {
+          const sig = `${af.filePath}:${af.lineNumber ?? 0}:${af.category}`;
+          if (!existingSignatures.has(sig)) {
+            mergedFindings.push(af);
+          }
+        }
+      }
+    } catch (err) {
+      logger.warn('External AI LLM analysis failed, falling back to built-in engine', {
+        provider: settings.aiProvider,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // Sort by severity
+  const order: Record<SeverityLevel, number> = {
+    critical: 1,
+    high: 2,
+    medium: 3,
+    low: 4,
+  };
+  mergedFindings = mergedFindings.sort((a, b) => order[a.severity] - order[b.severity]);
+
+  const criticalCount = mergedFindings.filter((f) => f.severity === 'critical').length;
+  const highCount = mergedFindings.filter((f) => f.severity === 'high').length;
+  const mediumCount = mergedFindings.filter((f) => f.severity === 'medium').length;
+  const lowCount = mergedFindings.filter((f) => f.severity === 'low').length;
+
+  const majorChanges = detectMajorProductionChanges(comparison, mergedFindings);
+  const { riskScore, productionVerdict, riskBreakdown } = calculateProductionRiskScore({
+    criticalCount,
+    highCount,
+    mediumCount,
+    lowCount,
+    majorChanges,
+    files: comparison.files,
+    totalAdditions: comparison.totalAdditions,
+    totalDeletions: comparison.totalDeletions,
+    aiAdjustment,
+    policy: settings.riskScoringPolicy,
+  });
+
+  const shortSha = comparison.commitSha.slice(0, 7);
+  const parentShort = comparison.parentCommitSha
+    ? comparison.parentCommitSha.slice(0, 7)
+    : 'root';
+
+  let summary = aiSummary;
+  if (!summary) {
+    if (comparison.comparisonType === 'branch_diff') {
+      const commitsLen = comparison.commitsCount ?? comparison.commits?.length ?? 0;
+      const baseName = comparison.baseBranch || 'base';
+      const targetName = comparison.targetBranch || 'target';
+      if (comparison.files.length === 0 && commitsLen === 0) {
+        summary = `Branches "${baseName}" and "${targetName}" have no file differences.`;
+      } else if (mergedFindings.length === 0 && majorChanges.length === 0) {
+        summary = `Branch diff "${baseName}" → "${targetName}" (${commitsLen} commit(s), ${comparison.files.length} file(s), +${comparison.totalAdditions}/-${comparison.totalDeletions}) revealed no major production-affecting changes or security regressions.`;
+      } else {
+        summary = `Branch diff "${baseName}" → "${targetName}" (${commitsLen} commit(s), ${comparison.files.length} file(s), +${comparison.totalAdditions}/-${comparison.totalDeletions}) detected ${majorChanges.length} major production-impacting area(s) and ${mergedFindings.length} finding(s) (${criticalCount} critical, ${highCount} high, ${mediumCount} medium, ${lowCount} low). Risk Score: ${riskScore}/100. Verdict: ${productionVerdict.replace(/_/g, ' ')}.`;
+      }
+    } else if (mergedFindings.length === 0) {
+      summary = `Commit ${shortSha} (vs parent ${parentShort}) modified ${comparison.files.length} file(s) (+${comparison.totalAdditions}/-${comparison.totalDeletions}). No production-breaking patterns, security flaws, or high-risk regressions were detected.`;
+    } else {
+      summary = `Commit ${shortSha} (vs parent ${parentShort}) modified ${comparison.files.length} file(s) (+${comparison.totalAdditions}/-${comparison.totalDeletions}) and triggered ${mergedFindings.length} finding(s): ${criticalCount} critical, ${highCount} high, ${mediumCount} medium, ${lowCount} low. Risk Score: ${riskScore}/100. Verdict: ${productionVerdict.replace(/_/g, ' ')}.`;
+    }
+  }
+
+  return {
+    engineUsed,
+    riskScore,
+    productionVerdict,
+    riskBreakdown,
+    summary,
+    findings: mergedFindings,
+    majorChanges,
+    appliedStandards,
+    criticalCount,
+    highCount,
+    mediumCount,
+    lowCount,
+  };
+}

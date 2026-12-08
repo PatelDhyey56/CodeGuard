@@ -1,0 +1,309 @@
+import {
+  AiProviderType,
+  AuthMethod,
+  CodeReviewDetail,
+  CodeReviewListItem,
+  CodingStandard,
+  ConnectionTestResult,
+  DashboardAnalytics,
+  DateRangePreset,
+  GitProvider,
+  MdRecommendationItem,
+  PublicSettings,
+  RepoVisibility,
+  Repository,
+  ReviewType,
+  RiskScoringPolicy,
+  SeverityLevel,
+  SlackLog,
+  StandardSelectionMode,
+} from '../types';
+
+async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options?.headers || {}),
+    },
+    ...options,
+  });
+
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed with HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export const api = {
+  getAnalytics(range: DateRangePreset, from?: string, to?: string) {
+    const params = new URLSearchParams({ range });
+    if (from) params.set('from', from);
+    if (to) params.set('to', to);
+    return request<DashboardAnalytics>(`/api/dashboard/analytics?${params.toString()}`);
+  },
+
+  listRepositories() {
+    return request<{ repositories: Repository[] }>('/api/repositories');
+  },
+
+  testConnection(payload: { url: string; provider?: GitProvider; token?: string }) {
+    return request<ConnectionTestResult>('/api/repositories/test-connection', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  createRepository(payload: {
+    name: string;
+    provider: GitProvider;
+    url: string;
+    visibility: RepoVisibility;
+    defaultBranch: string;
+    selectedBranch: string | null;
+    authMethod: AuthMethod;
+    token?: string | null;
+    tokenScopeSummary?: string | null;
+    autoReviewEnabled: boolean;
+    slackEnabled: boolean;
+    slackChannelOverride?: string | null;
+    runInitialAnalysis: boolean;
+  }) {
+    return request<{ repository: Repository; initialReview: CodeReviewDetail | null }>(
+      '/api/repositories',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  updateRepository(
+    id: string,
+    payload: Partial<{
+      name: string;
+      defaultBranch: string;
+      selectedBranch: string | null;
+      autoReviewEnabled: boolean;
+      slackEnabled: boolean;
+      slackChannelOverride: string | null;
+      token: string | null;
+      authMethod: AuthMethod;
+    }>
+  ) {
+    return request<{ repository: Repository }>(`/api/repositories/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteRepository(id: string) {
+    return request<{ deleted: boolean }>(`/api/repositories/${id}`, {
+      method: 'DELETE',
+    });
+  },
+
+  fetchBranches(id: string) {
+    return request<{ branches: string[] }>(`/api/repositories/${id}/branches`);
+  },
+
+  analyzeRepository(id: string, branch?: string) {
+    return request<{ review: CodeReviewDetail }>(`/api/repositories/${id}/analyze`, {
+      method: 'POST',
+      body: JSON.stringify({ branch }),
+    });
+  },
+
+  compareBranches(
+    id: string,
+    payload: {
+      baseBranch: string;
+      targetBranch: string;
+      sendSlack?: boolean;
+      sendSlackIfHighRisk?: boolean;
+      standardMode?: StandardSelectionMode;
+      standardIds?: string[];
+    }
+  ) {
+    return request<{ review: CodeReviewDetail }>(
+      `/api/repositories/${id}/compare-branches`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  listStandards(language?: string) {
+    const params = new URLSearchParams();
+    if (language && language !== 'all') params.set('language', language);
+    return request<{
+      standards: CodingStandard[];
+      languages: Array<{ value: string; label: string }>;
+    }>(`/api/standards?${params.toString()}`);
+  },
+
+  getStandardDetail(id: string) {
+    return request<{
+      standard: CodingStandard;
+      extractedRules: Array<{
+        id: string;
+        title: string;
+        description: string;
+        severity: SeverityLevel;
+        category: string;
+        token: string;
+      }>;
+    }>(`/api/standards/${id}`);
+  },
+
+  createStandard(payload: {
+    title: string;
+    fileName: string;
+    language: string;
+    description?: string;
+    content: string;
+    isDefault: boolean;
+  }) {
+    return request<{ standard: CodingStandard; extractedRulesCount: number }>(
+      '/api/standards',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  updateStandard(
+    id: string,
+    payload: Partial<{
+      title: string;
+      fileName: string;
+      language: string;
+      description: string;
+      content: string;
+      isDefault: boolean;
+    }>
+  ) {
+    return request<{ standard: CodingStandard; extractedRulesCount: number }>(
+      `/api/standards/${id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  deleteStandard(id: string) {
+    return request<{ deleted: boolean }>(`/api/standards/${id}`, {
+      method: 'DELETE',
+    });
+  },
+
+  listReviews(filters?: {
+    repositoryId?: string;
+    reviewType?: ReviewType | 'all';
+    status?: string;
+    severity?: string;
+  }) {
+    const params = new URLSearchParams();
+    if (filters?.repositoryId) params.set('repositoryId', filters.repositoryId);
+    if (filters?.reviewType) params.set('reviewType', filters.reviewType);
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.severity) params.set('severity', filters.severity);
+    return request<{ reviews: CodeReviewListItem[] }>(
+      `/api/reviews?${params.toString()}`
+    );
+  },
+
+  getReviewDetail(id: string) {
+    return request<{ review: CodeReviewDetail }>(`/api/reviews/${id}`);
+  },
+
+  sendReviewToSlack(id: string) {
+    return request<{ slackLog: SlackLog }>(`/api/reviews/${id}/send-slack`, {
+      method: 'POST',
+    });
+  },
+
+  rerunReview(id: string) {
+    return request<{ review: CodeReviewDetail }>(`/api/reviews/${id}/rerun`, {
+      method: 'POST',
+    });
+  },
+
+  recalculateRiskScores() {
+    return request<{ updatedCount: number }>('/api/reviews/recalculate-scores', {
+      method: 'POST',
+    });
+  },
+
+  listSlackLogs() {
+    return request<{ logs: SlackLog[] }>('/api/slack/logs');
+  },
+
+  testSlack(channel?: string) {
+    return request<{ log: SlackLog }>('/api/slack/test', {
+      method: 'POST',
+      body: JSON.stringify({ channel }),
+    });
+  },
+
+  retrySlackLog(id: string) {
+    return request<{ log: SlackLog }>(`/api/slack/logs/${id}/retry`, {
+      method: 'POST',
+    });
+  },
+
+  getSettings() {
+    return request<{ settings: PublicSettings }>('/api/settings');
+  },
+
+  updateSettings(
+    payload: Partial<{
+      aiProvider: AiProviderType;
+      aiApiKey: string;
+      aiModel: string;
+      aiBaseUrl: string;
+      slackWebhookUrl: string;
+      slackBotToken: string;
+      slackChannelName: string;
+      slackMinSeverity: SeverityLevel;
+      slackEnabledGlobal: boolean;
+      githubClientId: string;
+      githubClientSecret: string;
+      gitlabClientId: string;
+      gitlabClientSecret: string;
+      gitlabBaseUrl: string;
+      pollIntervalSeconds: number;
+      riskScoringPolicy: Partial<RiskScoringPolicy>;
+      customRecommendations: MdRecommendationItem[];
+    }>
+  ) {
+    return request<{ settings: PublicSettings }>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  seedSampleData() {
+    return request<{ seeded: boolean; repositoriesCreated: number }>(
+      '/api/settings/seed-sample',
+      { method: 'POST' }
+    );
+  },
+
+  startOAuth(provider: GitProvider, gitlabBaseUrl?: string) {
+    const params = new URLSearchParams();
+    if (gitlabBaseUrl) params.set('gitlabBaseUrl', gitlabBaseUrl);
+    return request<{ authorizeUrl: string; state: string }>(
+      `/api/oauth/${provider}/start?${params.toString()}`
+    );
+  },
+
+  consumeOAuthSession(key: string) {
+    return request<{ provider: GitProvider; token: string; scopeSummary: string }>(
+      `/api/oauth/session/${key}`
+    );
+  },
+};

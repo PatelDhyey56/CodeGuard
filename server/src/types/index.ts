@@ -1,0 +1,329 @@
+export type GitProvider = 'github' | 'gitlab';
+export type RepoVisibility = 'public' | 'private';
+export type AuthMethod = 'none' | 'pat' | 'oauth';
+export type ReviewStatus = 'queued' | 'running' | 'completed' | 'failed';
+export type ReviewType = 'commit' | 'branch_diff';
+export type TriggerType = 'manual' | 'auto_poll' | 'webhook';
+export type SeverityLevel = 'critical' | 'high' | 'medium' | 'low';
+export type ProductionVerdict = 'SAFE_TO_DEPLOY' | 'NEEDS_REVIEW' | 'BLOCK_PRODUCTION';
+export type AiProviderType = 'builtin' | 'openai' | 'gemini' | 'anthropic' | 'custom';
+export type SlackDeliveryStatus = 'delivered' | 'failed' | 'pending' | 'skipped';
+export type StandardSelectionMode = 'default' | 'selected' | 'auto' | 'none';
+
+export interface CodingStandardRecord {
+  id: string;
+  title: string;
+  fileName: string;
+  language: string;
+  description: string;
+  content: string;
+  isDefault: boolean;
+  extractedRulesCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AppliedCodingStandard {
+  id: string;
+  title: string;
+  fileName: string;
+  language: string;
+  mode: StandardSelectionMode;
+}
+
+export type MajorChangeArea =
+  | 'database'
+  | 'dependencies'
+  | 'infrastructure'
+  | 'security_auth'
+  | 'configuration'
+  | 'api_contracts'
+  | 'core_architecture';
+
+export interface MajorProductionChange {
+  id: string;
+  area: MajorChangeArea;
+  impactLevel: 'critical' | 'high' | 'medium';
+  title: string;
+  summary: string;
+  productionImpact: string;
+  rolloutChecklist: string[];
+  affectedFiles: string[];
+  metrics?: string;
+}
+
+export interface BranchCommitSummary {
+  sha: string;
+  message: string;
+  author: string;
+  committedAt: string;
+}
+
+export interface RiskScoringPolicy {
+  criticalWeight: number;
+  highWeight: number;
+  mediumWeight: number;
+  lowWeight: number;
+  blockThreshold: number;
+  reviewThreshold: number;
+}
+
+export interface RiskScoreFactor {
+  label: string;
+  points: number;
+  detail: string;
+}
+
+export interface RiskScoreBreakdown {
+  findingsScore: number;
+  majorChangesScore: number;
+  blastRadiusScore: number;
+  aiAdjustmentScore: number;
+  floorApplied: boolean;
+  rawTotal: number;
+  finalScore: number;
+  blockThreshold: number;
+  reviewThreshold: number;
+  factors: RiskScoreFactor[];
+}
+
+export type FindingCategory =
+  | 'production_breaking'
+  | 'security'
+  | 'performance'
+  | 'bug_logic'
+  | 'database'
+  | 'reliability'
+  | 'config_secrets'
+  | 'code_quality';
+
+export interface DiffLine {
+  type: 'add' | 'del' | 'context';
+  oldLineNumber: number | null;
+  newLineNumber: number | null;
+  content: string;
+}
+
+export interface DiffHunk {
+  header: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: DiffLine[];
+}
+
+export interface DiffFile {
+  filename: string;
+  previousFilename?: string;
+  status: 'added' | 'modified' | 'removed' | 'renamed';
+  additions: number;
+  deletions: number;
+  patch: string;
+  hunks: DiffHunk[];
+}
+
+export interface RepositoryRecord {
+  id: string;
+  name: string;
+  provider: GitProvider;
+  url: string;
+  owner: string;
+  repoName: string;
+  visibility: RepoVisibility;
+  defaultBranch: string;
+  selectedBranch: string | null;
+  authMethod: AuthMethod;
+  encryptedToken: string | null;
+  tokenScopeSummary: string | null;
+  autoReviewEnabled: boolean;
+  slackEnabled: boolean;
+  slackChannelOverride: string | null;
+  webhookSecret: string;
+  lastCheckedCommitSha: string | null;
+  lastReviewStatus: 'never' | 'completed' | 'failed' | 'running';
+  lastReviewAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RepositoryPublicDto extends Omit<RepositoryRecord, 'encryptedToken' | 'webhookSecret'> {
+  hasToken: boolean;
+  activeBranch: string;
+  webhookUrl: string;
+  totalReviews: number;
+  openCriticalCount: number;
+  openHighCount: number;
+}
+
+export interface FindingRecord {
+  id: string;
+  reviewId: string;
+  repositoryId: string;
+  severity: SeverityLevel;
+  category: FindingCategory;
+  title: string;
+  description: string;
+  productionImpact: string;
+  recommendation: string;
+  filePath: string;
+  lineNumber: number | null;
+  codeSnippet: string | null;
+  ruleId: string;
+  source: 'static_engine' | 'ai_llm';
+  createdAt: string;
+}
+
+export interface CodeReviewRecord {
+  id: string;
+  repositoryId: string;
+  reviewType: ReviewType;
+  branch: string;
+  baseBranch: string | null;
+  targetBranch: string | null;
+  commitsCount: number;
+  commitSha: string;
+  parentCommitSha: string | null;
+  commitMessage: string;
+  commitAuthor: string;
+  commitAuthorEmail: string | null;
+  committedAt: string;
+  compareUrl: string | null;
+  status: ReviewStatus;
+  triggerType: TriggerType;
+  analyzerEngine: AiProviderType;
+  riskScore: number;
+  productionVerdict: ProductionVerdict;
+  summary: string;
+  filesChangedCount: number;
+  additions: number;
+  deletions: number;
+  criticalCount: number;
+  highCount: number;
+  mediumCount: number;
+  lowCount: number;
+  diffFilesJson: string;
+  commitsJson: string;
+  majorChangesJson: string;
+  riskBreakdownJson: string;
+  appliedStandardsJson: string;
+  errorMessage: string | null;
+  durationMs: number | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface CodeReviewListDto
+  extends Omit<
+    CodeReviewRecord,
+    | 'diffFilesJson'
+    | 'commitsJson'
+    | 'majorChangesJson'
+    | 'riskBreakdownJson'
+    | 'appliedStandardsJson'
+  > {
+  repositoryName: string;
+  provider: GitProvider;
+  slackStatus: SlackDeliveryStatus | null;
+  majorChangesCount: number;
+  appliedStandardsCount: number;
+}
+
+export interface CodeReviewDetailDto extends CodeReviewListDto {
+  diffFiles: DiffFile[];
+  commits: BranchCommitSummary[];
+  majorChanges: MajorProductionChange[];
+  riskBreakdown: RiskScoreBreakdown | null;
+  appliedStandards: AppliedCodingStandard[];
+  findings: FindingRecord[];
+  slackLogs: SlackNotificationLogRecord[];
+}
+
+export interface SlackNotificationLogRecord {
+  id: string;
+  reviewId: string | null;
+  repositoryId: string | null;
+  repositoryName?: string | null;
+  commitSha?: string | null;
+  channel: string;
+  deliveryMethod: 'webhook' | 'bot_api';
+  status: SlackDeliveryStatus;
+  httpStatus: number | null;
+  responseBody: string | null;
+  payloadJson: string;
+  errorMessage: string | null;
+  sentAt: string;
+}
+
+export interface CommitComparisonData {
+  comparisonType?: ReviewType;
+  branch: string;
+  baseBranch?: string | null;
+  targetBranch?: string | null;
+  commitsCount?: number;
+  commits?: BranchCommitSummary[];
+  diffStatus?: 'ahead' | 'behind' | 'diverged' | 'identical';
+  aheadBy?: number;
+  behindBy?: number;
+  commitSha: string;
+  parentCommitSha: string | null;
+  commitMessage: string;
+  commitAuthor: string;
+  commitAuthorEmail: string | null;
+  committedAt: string;
+  compareUrl: string | null;
+  files: DiffFile[];
+  totalAdditions: number;
+  totalDeletions: number;
+}
+
+export interface MdRecommendationItem {
+  id: string;
+  title: string;
+  language: string;
+  severity: SeverityLevel;
+  forbiddenPattern: string;
+  recommendation: string;
+  createdAt: string;
+}
+
+export interface RuntimeSettings {
+  aiProvider: AiProviderType;
+  aiApiKeyEncrypted: string;
+  aiModel: string;
+  aiBaseUrl: string;
+  slackWebhookUrlEncrypted: string;
+  slackBotTokenEncrypted: string;
+  slackChannelName: string;
+  slackMinSeverity: SeverityLevel;
+  slackEnabledGlobal: boolean;
+  githubClientId: string;
+  githubClientSecretEncrypted: string;
+  gitlabClientId: string;
+  gitlabClientSecretEncrypted: string;
+  gitlabBaseUrl: string;
+  pollIntervalSeconds: number;
+  riskScoringPolicy: RiskScoringPolicy;
+  customRecommendations: MdRecommendationItem[];
+}
+
+export interface PublicSettingsDto {
+  aiProvider: AiProviderType;
+  aiModel: string;
+  aiBaseUrl: string;
+  hasAiApiKey: boolean;
+  slackChannelName: string;
+  slackMinSeverity: SeverityLevel;
+  slackEnabledGlobal: boolean;
+  hasSlackWebhook: boolean;
+  slackWebhookMasked: string;
+  hasSlackBotToken: boolean;
+  githubClientId: string;
+  githubOAuthConfigured: boolean;
+  gitlabClientId: string;
+  gitlabOAuthConfigured: boolean;
+  gitlabBaseUrl: string;
+  pollIntervalSeconds: number;
+  riskScoringPolicy: RiskScoringPolicy;
+  customRecommendations: MdRecommendationItem[];
+}
