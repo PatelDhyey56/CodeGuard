@@ -3,6 +3,7 @@ import { Bell, CheckCircle2, Eye, RefreshCw, Send, XCircle } from 'lucide-react'
 import { api } from '../api/client';
 import { PublicSettings, SeverityLevel, SlackLog } from '../types';
 import { SlackStatusBadge, formatRelativeTime } from './Badges';
+import { ModalFrame } from './ModalFrame';
 
 interface SlackViewProps {
   logs: SlackLog[];
@@ -265,7 +266,7 @@ export function SlackView({
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400 bg-slate-950/60">
+              <tr className="border-b border-slate-700 text-[11px] uppercase tracking-wider text-slate-200 bg-slate-950/80">
                 <th className="py-3 px-4">Status</th>
                 <th className="py-3 px-4">Channel</th>
                 <th className="py-3 px-4">Repository / Commit</th>
@@ -306,10 +307,10 @@ export function SlackView({
                       <span className="uppercase">{log.deliveryMethod}</span>
                       {log.httpStatus ? ` • HTTP ${log.httpStatus}` : ''}
                     </td>
-                    <td className="py-3 px-4 max-w-xs truncate text-slate-400">
+                    <td className="py-3 px-4 max-w-xs truncate text-slate-200">
                       {log.errorMessage || log.responseBody || 'Delivered'}
                     </td>
-                    <td className="py-3 px-4 text-slate-400">
+                    <td className="py-3 px-4 text-slate-300">
                       {formatRelativeTime(log.sentAt)}
                     </td>
                     <td className="py-3 px-4 text-right space-x-2">
@@ -343,24 +344,16 @@ export function SlackView({
       </div>
 
       {/* Payload Preview Modal */}
-      {previewPayload && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-xl w-full max-w-2xl max-h-[80vh] flex flex-col">
-            <div className="px-5 py-3 border-b border-slate-800 flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-white">Slack Block Kit Payload</h3>
-              <button
-                onClick={() => setPreviewPayload(null)}
-                className="text-xs text-slate-400 hover:text-white"
-              >
-                Close
-              </button>
-            </div>
-            <pre className="p-4 text-xs font-mono text-slate-200 overflow-auto">
-              {previewPayload}
-            </pre>
-          </div>
-        </div>
-      )}
+      <ModalFrame
+        open={Boolean(previewPayload)}
+        onClose={() => setPreviewPayload(null)}
+        maxWidthClass="max-w-2xl"
+        title="Slack Block Kit Payload"
+      >
+        <pre className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-slate-200 overflow-auto max-h-[65vh] whitespace-pre-wrap">
+          {previewPayload}
+        </pre>
+      </ModalFrame>
     </div>
   );
 }

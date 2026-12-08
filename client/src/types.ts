@@ -1,4 +1,4 @@
-export type GitProvider = 'github' | 'gitlab';
+export type GitProvider = 'github' | 'gitlab' | 'local';
 export type RepoVisibility = 'public' | 'private';
 export type AuthMethod = 'none' | 'pat' | 'oauth';
 export type ReviewStatus = 'queued' | 'running' | 'completed' | 'failed';
@@ -9,7 +9,7 @@ export type ProductionVerdict = 'SAFE_TO_DEPLOY' | 'NEEDS_REVIEW' | 'BLOCK_PRODU
 export type AiProviderType = 'builtin' | 'openai' | 'gemini' | 'anthropic' | 'custom';
 export type SlackDeliveryStatus = 'delivered' | 'failed' | 'pending' | 'skipped';
 export type DateRangePreset = 'today' | '7d' | '30d' | '90d' | 'custom';
-export type StandardSelectionMode = 'default' | 'selected' | 'auto' | 'none';
+export type StandardSelectionMode = 'default' | 'selected' | 'auto' | 'folder' | 'none';
 
 export interface CodingStandard {
   id: string;
@@ -135,11 +135,46 @@ export interface Repository {
   lastCheckedCommitSha: string | null;
   lastReviewStatus: 'never' | 'completed' | 'failed' | 'running';
   lastReviewAt: string | null;
+  localHasGit: boolean;
   totalReviews: number;
   openCriticalCount: number;
   openHighCount: number;
+  activeOpenIssuesCount?: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface RepoIssueTopic {
+  id: string;
+  repositoryId: string;
+  scopeKey: string;
+  topicKey: string;
+  ruleId: string;
+  title: string;
+  severity: SeverityLevel;
+  category: string;
+  filePath: string;
+  lineNumber: number | null;
+  recommendation: string;
+  firstCommitSha: string;
+  lastCommitSha: string;
+  resolvedCommitSha: string | null;
+  status: 'open' | 'resolved';
+  occurrencesCount: number;
+  createdAt: string;
+  updatedAt: string;
+  resolvedAt: string | null;
+}
+
+export interface IssueLifecycleSummary {
+  status: 'new_issues' | 'already_raised' | 'resolved' | 'clean';
+  deduplicated: boolean;
+  scopeKey: string;
+  message: string;
+  newTopics: RepoIssueTopic[];
+  alreadyRaisedTopics: RepoIssueTopic[];
+  resolvedTopics: RepoIssueTopic[];
+  activeOpenCount: number;
 }
 
 export interface Finding {
@@ -195,6 +230,7 @@ export interface CodeReviewListItem {
   errorMessage: string | null;
   durationMs: number | null;
   slackStatus: SlackDeliveryStatus | null;
+  issueLifecycle?: IssueLifecycleSummary | null;
   createdAt: string;
   completedAt: string | null;
 }
@@ -304,11 +340,18 @@ export interface MdRecommendationItem {
   createdAt: string;
 }
 
+export interface AiModelOption {
+  id: string;
+  label: string;
+  isDefault?: boolean;
+}
+
 export interface PublicSettings {
   aiProvider: AiProviderType;
   aiModel: string;
   aiBaseUrl: string;
   hasAiApiKey: boolean;
+  modelCatalog?: Record<AiProviderType, AiModelOption[]>;
   slackChannelName: string;
   slackMinSeverity: SeverityLevel;
   slackEnabledGlobal: boolean;
@@ -323,6 +366,7 @@ export interface PublicSettings {
   pollIntervalSeconds: number;
   riskScoringPolicy: RiskScoringPolicy;
   customRecommendations: MdRecommendationItem[];
+  defaultMdFolderPath: string;
 }
 
 export interface ConnectionTestResult {
@@ -334,5 +378,6 @@ export interface ConnectionTestResult {
   branches?: string[];
   scopeSummary?: string;
   hasExcessiveWriteScopes?: boolean;
+  hasGit?: boolean;
   warnings?: string[];
 }

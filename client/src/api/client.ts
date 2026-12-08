@@ -78,10 +78,52 @@ export const api = {
     );
   },
 
+  uploadLocalRepository(payload: {
+    name?: string;
+    folderLabel?: string;
+    files: Array<{ relativePath: string; content: string }>;
+    autoReviewEnabled?: boolean;
+    slackEnabled?: boolean;
+    slackChannelOverride?: string | null;
+    runInitialAnalysis?: boolean;
+  }) {
+    return request<{
+      repository: Repository;
+      initialReview: CodeReviewDetail | null;
+      writtenCount: number;
+    }>('/api/repositories/upload-local', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateLocalRepositoryUpload(
+    id: string,
+    payload: {
+      name?: string;
+      files: Array<{ relativePath: string; content: string }>;
+      resetSnapshot?: boolean;
+      runInitialAnalysis?: boolean;
+      autoReviewEnabled?: boolean;
+      slackEnabled?: boolean;
+      slackChannelOverride?: string | null;
+    }
+  ) {
+    return request<{
+      repository: Repository;
+      review: CodeReviewDetail | null;
+      writtenCount: number;
+    }>(`/api/repositories/${id}/upload-local`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   updateRepository(
     id: string,
     payload: Partial<{
       name: string;
+      url: string;
       defaultBranch: string;
       selectedBranch: string | null;
       autoReviewEnabled: boolean;
@@ -89,6 +131,7 @@ export const api = {
       slackChannelOverride: string | null;
       token: string | null;
       authMethod: AuthMethod;
+      resetSnapshot: boolean;
     }>
   ) {
     return request<{ repository: Repository }>(`/api/repositories/${id}`, {
@@ -107,10 +150,20 @@ export const api = {
     return request<{ branches: string[] }>(`/api/repositories/${id}/branches`);
   },
 
-  analyzeRepository(id: string, branch?: string) {
+  analyzeRepository(
+    id: string,
+    options?: {
+      branch?: string;
+      standardMode?: StandardSelectionMode;
+      standardIds?: string[];
+      mdFolderPath?: string;
+      aiProvider?: AiProviderType;
+      aiModel?: string;
+    }
+  ) {
     return request<{ review: CodeReviewDetail }>(`/api/repositories/${id}/analyze`, {
       method: 'POST',
-      body: JSON.stringify({ branch }),
+      body: JSON.stringify(options || {}),
     });
   },
 
@@ -123,6 +176,9 @@ export const api = {
       sendSlackIfHighRisk?: boolean;
       standardMode?: StandardSelectionMode;
       standardIds?: string[];
+      mdFolderPath?: string;
+      aiProvider?: AiProviderType;
+      aiModel?: string;
     }
   ) {
     return request<{ review: CodeReviewDetail }>(
@@ -132,6 +188,75 @@ export const api = {
         body: JSON.stringify(payload),
       }
     );
+  },
+
+  scanMarkdownFolder(folderPath: string) {
+    return request<{
+      resolvedPath: string;
+      standards: CodingStandard[];
+      bundledFolderStandard?: CodingStandard;
+    }>('/api/standards/scan-folder', {
+      method: 'POST',
+      body: JSON.stringify({ folderPath }),
+    });
+  },
+
+  importMarkdownFolder(folderPath: string, isDefault = true) {
+    return request<{
+      resolvedPath: string;
+      importedCount: number;
+      fileCountInFolder?: number;
+      standards: CodingStandard[];
+    }>('/api/standards/import-folder', {
+      method: 'POST',
+      body: JSON.stringify({ folderPath, isDefault }),
+    });
+  },
+
+  uploadMarkdownFiles(payload: {
+    files: Array<{ fileName: string; relativePath?: string; content: string }>;
+    isDefault?: boolean;
+    folderLabel?: string;
+    bundleAsFolder?: boolean;
+  }) {
+    return request<{
+      uploadedCount: number;
+      createdCount: number;
+      updatedCount: number;
+      skippedCount: number;
+      bundledFolder?: boolean;
+      fileCountInFolder?: number;
+      standards: CodingStandard[];
+    }>('/api/standards/upload-files', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  reviewAllReposWithStandards(payload: {
+    standardMode: StandardSelectionMode;
+    standardIds?: string[];
+    mdFolderPath?: string;
+    aiProvider?: AiProviderType;
+    aiModel?: string;
+  }) {
+    return request<{
+      totalRepos: number;
+      reviewedCount: number;
+      failedCount: number;
+      results: Array<{
+        repositoryId: string;
+        repositoryName: string;
+        ok: boolean;
+        reviewId?: string;
+        riskScore?: number;
+        productionVerdict?: string;
+        error?: string;
+      }>;
+    }>('/api/standards/review-all-repos', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 
   listStandards(language?: string) {
@@ -200,6 +325,40 @@ export const api = {
     });
   },
 
+  listSuggestedProfiles() {
+    return request<{
+      profiles: Array<{
+        key: string;
+        language: string;
+        title: string;
+        fileName: string;
+        tagline: string;
+        focusAreas: string[];
+      }>;
+    }>('/api/standards/suggested-profiles');
+  },
+
+  generateAiStandard(payload: {
+    language: string;
+    title?: string;
+    fileName?: string;
+    focus?: string;
+    saveImmediately?: boolean;
+    targetStandardId?: string;
+  }) {
+    return request<{
+      standard: CodingStandard | null;
+      generatedContent: string;
+      engineUsed: string;
+      extractedRulesCount: number;
+      revisionId: string;
+      generatedAt: string;
+    }>('/api/standards/generate-ai', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   listReviews(filters?: {
     repositoryId?: string;
     reviewType?: ReviewType | 'all';
@@ -226,9 +385,19 @@ export const api = {
     });
   },
 
-  rerunReview(id: string) {
+  rerunReview(
+    id: string,
+    options?: {
+      standardMode?: StandardSelectionMode;
+      standardIds?: string[];
+      mdFolderPath?: string;
+      aiProvider?: AiProviderType;
+      aiModel?: string;
+    }
+  ) {
     return request<{ review: CodeReviewDetail }>(`/api/reviews/${id}/rerun`, {
       method: 'POST',
+      body: JSON.stringify(options || {}),
     });
   },
 
@@ -278,6 +447,7 @@ export const api = {
       pollIntervalSeconds: number;
       riskScoringPolicy: Partial<RiskScoringPolicy>;
       customRecommendations: MdRecommendationItem[];
+      defaultMdFolderPath: string;
     }>
   ) {
     return request<{ settings: PublicSettings }>('/api/settings', {

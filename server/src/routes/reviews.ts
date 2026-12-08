@@ -6,7 +6,7 @@ import {
   runRepositoryReview,
 } from '../services/reviewOrchestrator.js';
 import { sendReviewToSlack } from '../services/slackService.js';
-import { ReviewType } from '../types/index.js';
+import { AiProviderType, ReviewType, StandardSelectionMode } from '../types/index.js';
 
 const router = Router();
 
@@ -79,15 +79,42 @@ router.post('/:id/rerun', async (req: Request, res: Response) => {
       res.status(404).json({ error: 'Code review not found.' });
       return;
     }
+
+    const body = (req.body || {}) as {
+      standardMode?: StandardSelectionMode;
+      standardId?: string;
+      standardIds?: string[];
+      mdFolderPath?: string;
+      aiProvider?: AiProviderType;
+      aiModel?: string;
+    };
+    const resolvedIds = Array.isArray(body.standardIds)
+      ? body.standardIds
+      : body.standardId
+        ? [body.standardId]
+        : undefined;
+
     const review =
       existing.reviewType === 'branch_diff' && existing.baseBranch && existing.targetBranch
         ? await runBranchComparisonReview(
             existing.repositoryId,
             existing.baseBranch,
-            existing.targetBranch
+            existing.targetBranch,
+            {
+              standardMode: body.standardMode,
+              standardIds: resolvedIds,
+              mdFolderPath: body.mdFolderPath,
+              aiProvider: body.aiProvider,
+              aiModel: body.aiModel,
+            }
           )
         : await runRepositoryReview(existing.repositoryId, 'manual', {
             branchOverride: existing.branch,
+            standardMode: body.standardMode,
+            standardIds: resolvedIds,
+            mdFolderPath: body.mdFolderPath,
+            aiProvider: body.aiProvider,
+            aiModel: body.aiModel,
           });
     res.json({ review });
   } catch (err) {

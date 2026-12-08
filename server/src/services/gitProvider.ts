@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import envConfig from '../config/env.js';
 import {
   BranchCommitSummary,
@@ -11,6 +12,11 @@ import {
 } from '../types/index.js';
 import { decryptSecret } from '../utils/crypto.js';
 import { getRuntimeSettings } from '../db/database.js';
+import {
+  fetchLocalBranchComparison,
+  fetchLocalBranches,
+  testLocalFolderConnection,
+} from './localFolderProvider.js';
 
 export interface ParsedGitUrl {
   provider: GitProvider;
@@ -29,6 +35,7 @@ export interface ConnectionTestResult {
   branches: string[];
   scopeSummary: string;
   hasExcessiveWriteScopes: boolean;
+  hasGit?: boolean;
   warnings: string[];
 }
 
@@ -36,22 +43,47 @@ export function parseGitRepositoryUrl(
   rawUrl: string,
   explicitProvider?: GitProvider
 ): ParsedGitUrl {
-  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  const trimmed = rawUrl.trim();
   if (!trimmed) {
-    throw new Error('Repository URL is required.');
+    throw new Error('Repository URL or local folder path is required.');
   }
+
+  const looksLikeLocalPath =
+    explicitProvider === 'local' ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('./') ||
+    trimmed.startsWith('../') ||
+    /^[a-zA-Z]:[\\/]/.test(trimmed);
+
+  if (looksLikeLocalPath) {
+    const resolved = path.resolve(trimmed);
+    const repoName = path.basename(resolved) || 'local-folder';
+    const owner = path.dirname(resolved);
+    return {
+      provider: 'local',
+      owner,
+      repoName,
+      fullPath: resolved,
+      apiBaseUrl: '',
+      normalizedUrl: resolved,
+    };
+  }
+
+  const cleanRemote = trimmed.replace(/\/+$/, '');
 
   let host = '';
   let pathPart = '';
 
-  const sshMatch = trimmed.match(/^git@([^:]+):(.+?)(?:\.git)?$/i);
+  const sshMatch = cleanRemote.match(/^git@([^:]+):(.+?)(?:\.git)?$/i);
   if (sshMatch) {
     host = sshMatch[1].toLowerCase();
     pathPart = sshMatch[2].replace(/^\/+/, '');
   } else {
     let parsed: URL;
     try {
-      parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
+      parsed = new URL(
+        cleanRemote.startsWith('http') ? cleanRemote : `https://${cleanRemote}`
+      );
     } catch {
       throw new Error('Invalid Git repository URL format.');
     }
@@ -64,10 +96,20 @@ export function parseGitRepositoryUrl(
     throw new Error('Repository URL must include owner/namespace and repository name.');
   }
 
+  const invalidSegment = segments.some((s) => /[\s?#]/.test(s) || s === '.' || s === '..');
+  if (invalidSegment) {
+    throw new Error('Invalid characters in Git repository owner or name.');
+  }
+
   const provider: GitProvider =
     explicitProvider || (host.includes('gitlab') ? 'gitlab' : 'github');
 
   if (provider === 'github') {
+    if (host !== 'github.com' && !host.endsWith('.github.com')) {
+      throw new Error(
+        `Invalid GitHub repository host "${host}". Expected a github.com repository URL.`
+      );
+    }
     const owner = segments[0];
     const repoName = segments[1];
     return {
@@ -78,6 +120,15 @@ export function parseGitRepositoryUrl(
       apiBaseUrl: 'https://api.github.com',
       normalizedUrl: `https://github.com/${owner}/${repoName}`,
     };
+  }
+
+  if (host === 'github.com' || host.endsWith('.github.com')) {
+    throw new Error(
+      `Host "${host}" is a GitHub URL. Select GitHub as the provider or provide a valid GitLab URL.`
+    );
+  }
+  if (!host.includes('.')) {
+    throw new Error(`Invalid GitLab hostname "${host}".`);
   }
 
   const repoName = segments[segments.length - 1];
@@ -234,6 +285,27 @@ export async function testRepositoryConnection(params: {
   const token = params.token?.trim() || null;
   const warnings: string[] = [];
 
+  if (parsed.provider === 'local') {
+    const info = await testLocalFolderConnection(parsed.normalizedUrl);
+    return {
+      ok: true,
+      message: info.hasGit
+        ? `Connected to local Git folder "${info.resolvedPath}"`
+        : `Connected to local non-Git folder "${info.resolvedPath}" (${info.fileCount} files)`,
+      visibility: 'private',
+      defaultBranch: info.defaultBranch,
+      branches: info.branches,
+      scopeSummary: info.scopeSummary,
+      hasExcessiveWriteScopes: false,
+      hasGit: info.hasGit,
+      warnings: info.hasGit
+        ? []
+        : [
+            'No .git directory detected. CodeGuard AI will use filesystem snapshot diffs to track changes across scans.',
+          ],
+    };
+  }
+
   if (parsed.provider === 'github') {
     const headers = buildGithubHeaders(token);
     const repoResp = await fetchJsonWithTimeout<{
@@ -343,6 +415,9 @@ export async function testRepositoryConnection(params: {
 }
 
 export async function fetchRepositoryBranches(repo: RepositoryRecord): Promise<string[]> {
+  if (repo.provider === 'local') {
+    return fetchLocalBranches(repo);
+  }
   const token = decryptSecret(repo.encryptedToken);
   const parsed = parseGitRepositoryUrl(repo.url, repo.provider);
 
@@ -582,6 +657,9 @@ export async function fetchBranchComparison(
   baseBranch: string,
   targetBranch: string
 ): Promise<CommitComparisonData> {
+  if (repo.provider === 'local') {
+    return fetchLocalBranchComparison(repo, baseBranch, targetBranch);
+  }
   const base = baseBranch.trim();
   const target = targetBranch.trim();
   if (!base || !target) {

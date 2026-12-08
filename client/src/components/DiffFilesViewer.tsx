@@ -51,7 +51,7 @@ export function DiffFilesViewer({
                   <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
                 )}
                 <span className="truncate">{file.filename}</span>
-                <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] uppercase text-slate-400 shrink-0">
+                <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-semibold uppercase text-slate-200 border border-slate-700 shrink-0">
                   {file.status}
                 </span>
               </div>
@@ -84,10 +84,10 @@ export function DiffFilesViewer({
                               : 'text-slate-300'
                           }`}
                         >
-                          <span className="w-10 text-right pr-2 text-slate-500 select-none shrink-0">
+                          <span className="w-10 text-right pr-2 text-slate-400 select-none shrink-0">
                             {line.oldLineNumber ?? ''}
                           </span>
-                          <span className="w-10 text-right pr-2 text-slate-500 select-none shrink-0">
+                          <span className="w-10 text-right pr-2 text-slate-400 select-none shrink-0">
                             {line.newLineNumber ?? ''}
                           </span>
                           <span className="w-4 select-none shrink-0">

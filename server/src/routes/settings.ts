@@ -11,7 +11,7 @@ import {
   updateRepository,
   updateSettings,
 } from '../db/database.js';
-import { analyzeCommitComparison } from '../services/codeAnalyzer.js';
+import { analyzeCommitComparison, PROVIDER_MODEL_CATALOG } from '../services/codeAnalyzer.js';
 import { parseUnifiedPatch } from '../services/gitProvider.js';
 import { buildSlackReviewPayload } from '../services/slackService.js';
 import { startAutoReviewScheduler } from '../services/scheduler.js';
@@ -27,7 +27,12 @@ const router = Router();
 
 router.get('/', (_req: Request, res: Response) => {
   try {
-    res.json({ settings: getPublicSettings() });
+    res.json({
+      settings: {
+        ...getPublicSettings(),
+        modelCatalog: PROVIDER_MODEL_CATALOG,
+      },
+    });
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Failed to load settings.',
@@ -55,11 +60,17 @@ router.put('/', (req: Request, res: Response) => {
       pollIntervalSeconds?: number;
       riskScoringPolicy?: Partial<RiskScoringPolicy>;
       customRecommendations?: MdRecommendationItem[];
+      defaultMdFolderPath?: string;
     };
 
     const updated = updateSettings(body);
     startAutoReviewScheduler();
-    res.json({ settings: updated });
+    res.json({
+      settings: {
+        ...updated,
+        modelCatalog: PROVIDER_MODEL_CATALOG,
+      },
+    });
   } catch (err) {
     res.status(400).json({
       error: err instanceof Error ? err.message : 'Failed to update settings.',

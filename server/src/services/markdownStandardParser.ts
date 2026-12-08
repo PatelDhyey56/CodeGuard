@@ -1,3 +1,5 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import {
   CodingStandardRecord,
   CommitComparisonData,
@@ -55,6 +57,7 @@ export interface ExtractedMarkdownRule {
   severity: SeverityLevel;
   category: FindingCategory;
   token: string;
+  targetLanguage?: string;
   checkLine: (content: string) => boolean;
 }
 
@@ -205,6 +208,7 @@ export function extractMarkdownRules(
 
   let inCodeFence = false;
   let idxCounter = 0;
+  let currentSectionLanguage = language || 'general';
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
@@ -214,39 +218,58 @@ export function extractMarkdownRules(
     }
     if (inCodeFence || !trimmed) continue;
 
+    // Track per-file language sections inside bundled .md folder standards
+    const sectionMetaMatch = trimmed.match(
+      /^<!--\s*@md-file:\s*[^|>]+\|\s*lang:\s*([a-z0-9_+#.-]+)\s*-->$/i
+    );
+    if (sectionMetaMatch) {
+      currentSectionLanguage = sectionMetaMatch[1].trim().toLowerCase() || 'general';
+      continue;
+    }
+
+    const activeLangTag =
+      (currentSectionLanguage || 'GEN')
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '')
+        .slice(0, 6) || langTag;
+
     // 1. Line length directive (e.g., "Line length <= 160 chars" or "max line length 120")
     const lineLengthMatch = trimmed.match(/line\s+length\s*(?:<=|≤|<|max(?:\s+of)?|:)?\s*(\d{2,3})/i);
-    if (lineLengthMatch && !seenTokens.has('__LINE_LENGTH__')) {
+    const lineLenKey = `${currentSectionLanguage}:__LINE_LENGTH__`;
+    if (lineLengthMatch && !seenTokens.has(lineLenKey)) {
       const maxLen = Number(lineLengthMatch[1]);
       if (maxLen >= 60 && maxLen <= 300) {
-        seenTokens.add('__LINE_LENGTH__');
+        seenTokens.add(lineLenKey);
         idxCounter += 1;
         rules.push({
-          id: `MD-${langTag}-${idxCounter}`,
+          id: `MD-${activeLangTag}-${idxCounter}`,
           title: `[${standardTitle}] Line Length Exceeds ${maxLen} Characters`,
           description: `Guideline "${standardTitle}" enforces maximum line length ≤ ${maxLen} characters.`,
           severity: 'low',
           category: 'code_quality',
           token: `line>${maxLen}`,
+          targetLanguage: currentSectionLanguage,
           checkLine: (c) => c.length > maxLen,
         });
       }
     }
 
     // 2. Relative imports prohibition (e.g., "No deep relative imports", "Path aliases only")
+    const relKey = `${currentSectionLanguage}:__RELATIVE_IMPORT__`;
     if (
       /(no\s+(deep\s+)?relative\s+imports|path\s+aliases\s+only)/i.test(trimmed) &&
-      !seenTokens.has('__RELATIVE_IMPORT__')
+      !seenTokens.has(relKey)
     ) {
-      seenTokens.add('__RELATIVE_IMPORT__');
+      seenTokens.add(relKey);
       idxCounter += 1;
       rules.push({
-        id: `MD-${langTag}-${idxCounter}`,
+        id: `MD-${activeLangTag}-${idxCounter}`,
         title: `[${standardTitle}] Relative Parent Import Violates Path Alias Rule`,
         description: `Guideline "${standardTitle}" requires path aliases instead of parent relative imports (../).`,
         severity: 'low',
         category: 'code_quality',
         token: '../',
+        targetLanguage: currentSectionLanguage,
         checkLine: (c) => /\bfrom\s+['"]\.\.\//.test(c),
       });
     }
@@ -256,7 +279,7 @@ export function extractMarkdownRules(
       const backtickMatches = Array.from(trimmed.matchAll(/`([^`]+)`/g));
       for (const m of backtickMatches) {
         const token = m[1].trim();
-        const key = token.toLowerCase();
+        const key = `${currentSectionLanguage}:${token.toLowerCase()}`;
         if (seenTokens.has(key)) continue;
 
         // Avoid treating positive alternatives ("prefer X", "always use Y") as forbidden
@@ -273,12 +296,13 @@ export function extractMarkdownRules(
         idxCounter += 1;
         const cleanDesc = trimmed.replace(/^[-*•\d.)\s]+/, '').slice(0, 220);
         rules.push({
-          id: `MD-${langTag}-${idxCounter}`,
+          id: `MD-${activeLangTag}-${idxCounter}`,
           title: `[${standardTitle}] Forbidden Pattern "${token}"`,
           description: `Violates ${standardTitle}: "${cleanDesc}"`,
           severity: inferSeverityFromLine(trimmed, token),
           category: inferCategoryFromLine(trimmed, token),
           token,
+          targetLanguage: currentSectionLanguage,
           checkLine: matcher,
         });
       }
@@ -335,6 +359,9 @@ export function evaluateMarkdownStandardsOnComparison(
           if (line.type !== 'add') continue;
 
           for (const rule of rules) {
+            if (!languageMatchesFile(rule.targetLanguage || std.language, file.filename)) {
+              continue;
+            }
             if (!rule.checkLine(line.content)) continue;
 
             const dedupeKey = `${rule.id}:${file.filename}:${line.newLineNumber ?? 0}`;
@@ -371,7 +398,7 @@ export function evaluateMarkdownStandardsOnComparison(
 
 export function formatMarkdownStandardsForLlm(
   standards: CodingStandardRecord[],
-  maxChars = 10000
+  maxChars = 16000
 ): string {
   if (standards.length === 0) return '';
   const parts: string[] = [];
@@ -392,4 +419,177 @@ export function formatMarkdownStandardsForLlm(
   }
 
   return parts.join('\n');
+}
+
+const MD_IGNORED_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'coverage']);
+
+export function guessLanguageFromMarkdown(fileName: string, content = ''): string {
+  const lower = `${fileName} ${content.slice(0, 600)}`.toLowerCase();
+  if (/(react|jsx|hooks|component)/.test(lower)) return 'react';
+  if (/(typescript|\.ts\.md|\.ts\b|tsx|tsconfig|ts[-_])/.test(lower)) return 'typescript';
+  if (/(nodejs|node\.js|node[-_]|express|bull|socket\.io)/.test(lower)) return 'nodejs';
+  if (/(javascript|\.js\.md|\.js\b|es6|js[-_])/.test(lower)) return 'javascript';
+  if (/(python|django|fastapi|flask|pytest|\.py\b)/.test(lower)) return 'python';
+  if (/(golang|\bgo[-_.]|\bgo\b|goroutine|go\.mod)/.test(lower)) return 'go';
+  if (/(csharp|c#|unity|monobehaviour|\.cs\b)/.test(lower)) return 'csharp';
+  if (/\bjava\b|spring|maven|gradle/.test(lower)) return 'java';
+  if (/\brust\b|cargo|\.rs\b/.test(lower)) return 'rust';
+  if (/\bsql\b|postgres|mysql|prisma|migration/.test(lower)) return 'sql';
+  if (/docker|kubernetes|helm|terraform|ci\/cd|k8s|devops/.test(lower)) return 'docker';
+  return 'general';
+}
+
+export function isIgnoredMarkdownRelativePath(relPath: string): boolean {
+  const segments = relPath.split(/[\\/]+/).map((s) => s.toLowerCase());
+  return segments.some((seg) => MD_IGNORED_DIRS.has(seg));
+}
+
+export async function loadSingleMarkdownFileFromPath(
+  filePath: string,
+  baseFolder?: string
+): Promise<CodingStandardRecord> {
+  const resolved = path.resolve(filePath.trim());
+  const st = await fs.stat(resolved);
+  if (!st.isFile()) {
+    throw new Error(`Not a valid .md file: "${resolved}"`);
+  }
+  const content = await fs.readFile(resolved, 'utf8');
+  const fileName = baseFolder
+    ? path.relative(baseFolder, resolved).split(path.sep).join('/')
+    : path.basename(resolved);
+  const title = path.basename(resolved).replace(/\.(md|markdown|txt)$/i, '');
+  const language = guessLanguageFromMarkdown(fileName, content);
+  const rules = extractMarkdownRules(content, language, title);
+  const ts = st.mtime.toISOString();
+
+  return {
+    id: `folder-file:${resolved}`,
+    title,
+    fileName,
+    language,
+    description: `Loaded from ${resolved}`,
+    content,
+    isDefault: false,
+    extractedRulesCount: rules.length,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+}
+
+export async function scanMarkdownFolder(folderPath: string): Promise<{
+  resolvedPath: string;
+  standards: CodingStandardRecord[];
+}> {
+  const trimmed = folderPath.trim();
+  if (!trimmed) {
+    throw new Error('Markdown folder path is required.');
+  }
+  const resolvedPath = path.resolve(trimmed);
+  let st;
+  try {
+    st = await fs.stat(resolvedPath);
+  } catch {
+    throw new Error(`Markdown folder does not exist: "${resolvedPath}"`);
+  }
+  if (!st.isDirectory()) {
+    throw new Error(`Path is not a directory: "${resolvedPath}"`);
+  }
+
+  const standards: CodingStandardRecord[] = [];
+  const maxFiles = 50;
+
+  async function walk(dir: string): Promise<void> {
+    if (standards.length >= maxFiles) return;
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const entry of entries) {
+      if (standards.length >= maxFiles) break;
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (MD_IGNORED_DIRS.has(entry.name)) continue;
+        await walk(fullPath);
+      } else if (entry.isFile() && /\.(md|markdown)$/i.test(entry.name)) {
+        try {
+          const fileStat = await fs.stat(fullPath);
+          if (fileStat.size > 150 * 1024) continue;
+          const record = await loadSingleMarkdownFileFromPath(fullPath, resolvedPath);
+          standards.push(record);
+        } catch {
+          // ignore unreadable md file
+        }
+      }
+    }
+  }
+
+  await walk(resolvedPath);
+  return { resolvedPath, standards };
+}
+
+export function bundleMarkdownFolderStandard(params: {
+  folderName: string;
+  files: Array<{ relativePath: string; content: string }>;
+}): {
+  title: string;
+  fileName: string;
+  language: string;
+  description: string;
+  content: string;
+  extractedRulesCount: number;
+  fileCount: number;
+} {
+  const cleanFolderName =
+    params.folderName
+      .trim()
+      .replace(/[\\/]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'md-folder';
+
+  const sorted = [...params.files].sort((a, b) =>
+    a.relativePath.localeCompare(b.relativePath)
+  );
+  const subLangs = new Set<string>();
+  const sections: string[] = [];
+
+  for (const item of sorted) {
+    const lang = guessLanguageFromMarkdown(item.relativePath, item.content);
+    subLangs.add(lang);
+    sections.push(
+      [
+        `<!-- @md-file: ${item.relativePath} | lang: ${lang} -->`,
+        `## File: ${item.relativePath} (\`${lang}\`)`,
+        item.content.trim(),
+      ].join('\n\n')
+    );
+  }
+
+  const unifiedLanguage = subLangs.size === 1 ? Array.from(subLangs)[0] : 'general';
+  const title = `${cleanFolderName} (.md Folder • ${sorted.length} files)`;
+  const fileName = `${cleanFolderName}/`;
+  const filePreview = sorted
+    .slice(0, 5)
+    .map((f) => f.relativePath)
+    .join(', ');
+  const description = `Bundled .md folder "${cleanFolderName}" (${sorted.length} files: ${filePreview}${sorted.length > 5 ? ', ...' : ''})`;
+
+  const content = [
+    `# Folder: ${cleanFolderName} (${sorted.length} .md files)`,
+    ``,
+    `> Bundled coding-standard folder attached as one unit. Includes: ${sorted.map((f) => `\`${f.relativePath}\``).join(', ')}`,
+    ``,
+    ...sections,
+    ``,
+  ].join('\n');
+
+  const rules = extractMarkdownRules(content, unifiedLanguage, title);
+
+  return {
+    title,
+    fileName,
+    language: unifiedLanguage,
+    description,
+    content,
+    extractedRulesCount: rules.length,
+    fileCount: sorted.length,
+  };
 }

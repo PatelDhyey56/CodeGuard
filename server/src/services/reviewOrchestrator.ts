@@ -10,10 +10,12 @@ import {
   listCodeReviews,
   listCodingStandards,
   listDefaultCodingStandards,
+  listRepositories,
   updateRepository,
   updateReviewScoreAndVerdict,
 } from '../db/database.js';
 import {
+  AiProviderType,
   CodeReviewDetailDto,
   CodingStandardRecord,
   DiffFile,
@@ -22,43 +24,161 @@ import {
 } from '../types/index.js';
 import logger from '../utils/logger.js';
 import {
+  AnalysisResult,
   analyzeCommitComparison,
   AnalyzedFinding,
   calculateProductionRiskScore,
   detectMajorProductionChanges,
 } from './codeAnalyzer.js';
-import { detectStandardsMatchingDiff } from './markdownStandardParser.js';
+import {
+  buildScopeKey,
+  checkDuplicateCommitAttempt,
+  reconcileCommitIssueTopics,
+} from './issueLifecycle.js';
+import {
+  detectStandardsMatchingDiff,
+  loadSingleMarkdownFileFromPath,
+  scanMarkdownFolder,
+} from './markdownStandardParser.js';
 import {
   fetchBranchComparison,
   fetchLatestCommitComparison,
 } from './gitProvider.js';
+import { fetchLocalLatestComparison } from './localFolderProvider.js';
 import { sendReviewToSlack } from './slackService.js';
 
 const activeRepoJobs = new Set<string>();
 const activeBranchCompareJobs = new Set<string>();
 
-function resolveStandardsForReview(
+function summarizeAnalysisWithLifecycle(params: {
+  repositoryId: string;
+  reviewType: 'commit' | 'branch_diff';
+  scopeKey: string;
+  commitSha: string;
+  comparison: {
+    files: DiffFile[];
+    totalAdditions: number;
+    totalDeletions: number;
+  };
+  analysis: AnalysisResult;
+}) {
+  const settings = getRuntimeSettings();
+  const { newFindings, lifecycle } = reconcileCommitIssueTopics({
+    repositoryId: params.repositoryId,
+    reviewType: params.reviewType,
+    scopeKey: params.scopeKey,
+    commitSha: params.commitSha,
+    touchedFiles: params.comparison.files,
+    analyzedFindings: params.analysis.findings,
+  });
+
+  const criticalCount = newFindings.filter((f) => f.severity === 'critical').length;
+  const highCount = newFindings.filter((f) => f.severity === 'high').length;
+  const mediumCount = newFindings.filter((f) => f.severity === 'medium').length;
+  const lowCount = newFindings.filter((f) => f.severity === 'low').length;
+
+  const scoreEval = calculateProductionRiskScore({
+    criticalCount,
+    highCount,
+    mediumCount,
+    lowCount,
+    majorChanges: newFindings.length > 0 ? params.analysis.majorChanges : [],
+    files: params.comparison.files,
+    totalAdditions: params.comparison.totalAdditions,
+    totalDeletions: params.comparison.totalDeletions,
+    policy: settings.riskScoringPolicy,
+  });
+
+  const summary =
+    lifecycle.status === 'resolved' || lifecycle.status === 'already_raised'
+      ? `${lifecycle.message} ${params.analysis.summary}`.trim()
+      : lifecycle.alreadyRaisedTopics.length > 0
+      ? `${lifecycle.message} ${params.analysis.summary}`.trim()
+      : params.analysis.summary;
+
+  return {
+    newFindings,
+    lifecycle,
+    criticalCount,
+    highCount,
+    mediumCount,
+    lowCount,
+    riskScore: scoreEval.riskScore,
+    productionVerdict: scoreEval.productionVerdict,
+    riskBreakdown: scoreEval.riskBreakdown,
+    summary,
+  };
+}
+
+async function resolveStandardsForReview(
   files: DiffFile[],
   standardMode: StandardSelectionMode = 'default',
-  standardIds?: string[]
-): CodingStandardRecord[] {
+  standardIds?: string[],
+  mdFolderPath?: string
+): Promise<CodingStandardRecord[]> {
   if (standardMode === 'none') {
     return [];
   }
+
+  const settings = getRuntimeSettings();
+  const folderPath = (mdFolderPath || settings.defaultMdFolderPath || '').trim();
+
+  if (standardMode === 'folder') {
+    if (!folderPath) {
+      throw new Error('Please provide or configure a Markdown (.md) folder path.');
+    }
+    const { standards } = await scanMarkdownFolder(folderPath);
+    return standards;
+  }
+
   if (standardMode === 'selected') {
     const ids = (standardIds || []).filter(Boolean);
     const resolved: CodingStandardRecord[] = [];
     for (const id of ids) {
-      const found = getCodingStandardById(id);
-      if (found) resolved.push(found);
+      if (id.startsWith('folder-file:')) {
+        try {
+          const loaded = await loadSingleMarkdownFileFromPath(
+            id.slice('folder-file:'.length),
+            folderPath || undefined
+          );
+          resolved.push(loaded);
+        } catch {
+          // skip unreadable folder file
+        }
+      } else {
+        const found = getCodingStandardById(id);
+        if (found) resolved.push(found);
+      }
     }
     return resolved;
   }
-  if (standardMode === 'auto') {
-    return detectStandardsMatchingDiff(listCodingStandards(), files);
+
+  let folderStandards: CodingStandardRecord[] = [];
+  if (folderPath) {
+    try {
+      const scanned = await scanMarkdownFolder(folderPath);
+      folderStandards = scanned.standards;
+    } catch {
+      // ignore invalid saved folder fallback unless explicitly in 'folder' mode
+    }
   }
-  // 'default' mode
-  return listDefaultCodingStandards();
+
+  if (standardMode === 'auto') {
+    const combined = [...listCodingStandards(), ...folderStandards];
+    return detectStandardsMatchingDiff(combined, files);
+  }
+
+  // 'default' mode: default DB standards + configured default .md folder (if set)
+  const dbDefaults = listDefaultCodingStandards();
+  const seen = new Set(dbDefaults.map((s) => s.fileName.toLowerCase()));
+  const merged = [...dbDefaults];
+  for (const fsStd of folderStandards) {
+    if (!seen.has(fsStd.fileName.toLowerCase())) {
+      merged.push(fsStd);
+      seen.add(fsStd.fileName.toLowerCase());
+    }
+  }
+  return merged;
 }
 
 export async function runRepositoryReview(
@@ -69,6 +189,9 @@ export async function runRepositoryReview(
     skipIfAlreadyReviewedSha?: boolean;
     standardMode?: StandardSelectionMode;
     standardIds?: string[];
+    mdFolderPath?: string;
+    aiProvider?: AiProviderType;
+    aiModel?: string;
   }
 ): Promise<CodeReviewDetailDto | null> {
   if (activeRepoJobs.has(repositoryId)) {
@@ -90,7 +213,18 @@ export async function runRepositoryReview(
 
     updateRepository(repo.id, { lastReviewStatus: 'running' });
 
-    const comparison = await fetchLatestCommitComparison(repo, branch);
+    let comparison;
+    let nextSnapshotJson: string | undefined;
+    let detectedHasGit: boolean | undefined;
+
+    if (repo.provider === 'local') {
+      const localRes = await fetchLocalLatestComparison(repo, branch);
+      comparison = localRes.comparison;
+      nextSnapshotJson = localRes.nextSnapshotJson;
+      detectedHasGit = localRes.detectedHasGit;
+    } else {
+      comparison = await fetchLatestCommitComparison(repo, branch);
+    }
 
     if (
       options?.skipIfAlreadyReviewedSha &&
@@ -98,6 +232,27 @@ export async function runRepositoryReview(
     ) {
       updateRepository(repo.id, { lastReviewStatus: 'completed' });
       return null;
+    }
+
+    const scopeKey = buildScopeKey('commit', comparison.branch);
+    const duplicateReview = checkDuplicateCommitAttempt({
+      repositoryId: repo.id,
+      reviewType: 'commit',
+      branch: comparison.branch,
+      commitSha: comparison.commitSha,
+    });
+    if (duplicateReview) {
+      updateRepository(repo.id, {
+        lastCheckedCommitSha: comparison.commitSha,
+        lastReviewStatus: 'completed',
+      });
+      logger.info('Deduplicated repository review: issues already raised for this commit', {
+        repositoryId: repo.id,
+        reviewId: duplicateReview.id,
+        commitSha: comparison.commitSha.slice(0, 7),
+        openTopics: duplicateReview.issueLifecycle?.activeOpenCount ?? 0,
+      });
+      return duplicateReview;
     }
 
     const reviewRecord = createCodeReview({
@@ -112,40 +267,54 @@ export async function runRepositoryReview(
       compareUrl: comparison.compareUrl,
       status: 'running',
       triggerType,
-      analyzerEngine: settings.aiProvider,
+      analyzerEngine: options?.aiProvider || settings.aiProvider,
     });
     reviewId = reviewRecord.id;
 
     const standardMode = options?.standardMode || 'default';
-    const standards = resolveStandardsForReview(
+    const standards = await resolveStandardsForReview(
       comparison.files,
       standardMode,
-      options?.standardIds
+      options?.standardIds,
+      options?.mdFolderPath
     );
     const analysis = await analyzeCommitComparison(comparison, {
       standards,
       standardMode,
+      aiProvider: options?.aiProvider,
+      aiModel: options?.aiModel,
     });
-    insertFindings(reviewId, repo.id, analysis.findings);
+
+    const finalized = summarizeAnalysisWithLifecycle({
+      repositoryId: repo.id,
+      reviewType: 'commit',
+      scopeKey,
+      commitSha: comparison.commitSha,
+      comparison,
+      analysis,
+    });
+
+    insertFindings(reviewId, repo.id, finalized.newFindings);
 
     const durationMs = Date.now() - startedAt;
     completeCodeReview(reviewId, {
       status: 'completed',
       analyzerEngine: analysis.engineUsed,
-      riskScore: analysis.riskScore,
-      productionVerdict: analysis.productionVerdict,
-      summary: analysis.summary,
+      riskScore: finalized.riskScore,
+      productionVerdict: finalized.productionVerdict,
+      summary: finalized.summary,
       filesChangedCount: comparison.files.length,
       additions: comparison.totalAdditions,
       deletions: comparison.totalDeletions,
-      criticalCount: analysis.criticalCount,
-      highCount: analysis.highCount,
-      mediumCount: analysis.mediumCount,
-      lowCount: analysis.lowCount,
+      criticalCount: finalized.criticalCount,
+      highCount: finalized.highCount,
+      mediumCount: finalized.mediumCount,
+      lowCount: finalized.lowCount,
       diffFiles: comparison.files,
       majorChanges: analysis.majorChanges,
-      riskBreakdown: analysis.riskBreakdown,
+      riskBreakdown: finalized.riskBreakdown,
       appliedStandards: analysis.appliedStandards,
+      issueLifecycle: finalized.lifecycle,
       durationMs,
     });
 
@@ -153,6 +322,8 @@ export async function runRepositoryReview(
       lastCheckedCommitSha: comparison.commitSha,
       lastReviewStatus: 'completed',
       lastReviewAt: new Date().toISOString(),
+      ...(detectedHasGit !== undefined ? { localHasGit: detectedHasGit } : {}),
+      ...(nextSnapshotJson !== undefined ? { localSnapshotJson: nextSnapshotJson } : {}),
     });
 
     // Automatically deliver report to configured Slack channel if enabled
@@ -249,6 +420,9 @@ export async function runBranchComparisonReview(
     sendSlackIfHighRisk?: boolean;
     standardMode?: StandardSelectionMode;
     standardIds?: string[];
+    mdFolderPath?: string;
+    aiProvider?: AiProviderType;
+    aiModel?: string;
   }
 ): Promise<CodeReviewDetailDto> {
   const base = baseBranch.trim();
@@ -278,6 +452,27 @@ export async function runBranchComparisonReview(
     const settings = getRuntimeSettings();
     const comparison = await fetchBranchComparison(repo, base, target);
 
+    const scopeKey = buildScopeKey('branch_diff', comparison.branch, base, target);
+    const duplicateReview = checkDuplicateCommitAttempt({
+      repositoryId: repo.id,
+      reviewType: 'branch_diff',
+      branch: comparison.branch,
+      baseBranch: base,
+      targetBranch: target,
+      commitSha: comparison.commitSha,
+    });
+    if (duplicateReview) {
+      logger.info('Deduplicated branch comparison: issues already raised for this commit', {
+        repositoryId: repo.id,
+        reviewId: duplicateReview.id,
+        baseBranch: base,
+        targetBranch: target,
+        commitSha: comparison.commitSha.slice(0, 7),
+        openTopics: duplicateReview.issueLifecycle?.activeOpenCount ?? 0,
+      });
+      return duplicateReview;
+    }
+
     const reviewRecord = createCodeReview({
       repositoryId: repo.id,
       reviewType: 'branch_diff',
@@ -294,49 +489,63 @@ export async function runBranchComparisonReview(
       compareUrl: comparison.compareUrl,
       status: 'running',
       triggerType: 'manual',
-      analyzerEngine: settings.aiProvider,
+      analyzerEngine: options?.aiProvider || settings.aiProvider,
     });
     reviewId = reviewRecord.id;
 
     const standardMode = options?.standardMode || 'default';
-    const standards = resolveStandardsForReview(
+    const standards = await resolveStandardsForReview(
       comparison.files,
       standardMode,
-      options?.standardIds
+      options?.standardIds,
+      options?.mdFolderPath
     );
     const analysis = await analyzeCommitComparison(comparison, {
       standards,
       standardMode,
+      aiProvider: options?.aiProvider,
+      aiModel: options?.aiModel,
     });
-    insertFindings(reviewId, repo.id, analysis.findings);
+
+    const finalized = summarizeAnalysisWithLifecycle({
+      repositoryId: repo.id,
+      reviewType: 'branch_diff',
+      scopeKey,
+      commitSha: comparison.commitSha,
+      comparison,
+      analysis,
+    });
+
+    insertFindings(reviewId, repo.id, finalized.newFindings);
 
     const durationMs = Date.now() - startedAt;
     completeCodeReview(reviewId, {
       status: 'completed',
       analyzerEngine: analysis.engineUsed,
-      riskScore: analysis.riskScore,
-      productionVerdict: analysis.productionVerdict,
-      summary: analysis.summary,
+      riskScore: finalized.riskScore,
+      productionVerdict: finalized.productionVerdict,
+      summary: finalized.summary,
       filesChangedCount: comparison.files.length,
       additions: comparison.totalAdditions,
       deletions: comparison.totalDeletions,
-      criticalCount: analysis.criticalCount,
-      highCount: analysis.highCount,
-      mediumCount: analysis.mediumCount,
-      lowCount: analysis.lowCount,
+      criticalCount: finalized.criticalCount,
+      highCount: finalized.highCount,
+      mediumCount: finalized.mediumCount,
+      lowCount: finalized.lowCount,
       diffFiles: comparison.files,
       commits: comparison.commits || [],
       majorChanges: analysis.majorChanges,
-      riskBreakdown: analysis.riskBreakdown,
+      riskBreakdown: finalized.riskBreakdown,
       appliedStandards: analysis.appliedStandards,
+      issueLifecycle: finalized.lifecycle,
       durationMs,
     });
 
     const isHighRisk =
-      analysis.productionVerdict !== 'SAFE_TO_DEPLOY' ||
-      analysis.criticalCount > 0 ||
-      analysis.highCount > 0 ||
-      analysis.riskScore >= settings.riskScoringPolicy.reviewThreshold;
+      finalized.productionVerdict !== 'SAFE_TO_DEPLOY' ||
+      finalized.criticalCount > 0 ||
+      finalized.highCount > 0 ||
+      finalized.riskScore >= settings.riskScoringPolicy.reviewThreshold;
 
     const shouldSendSlack =
       repo.slackEnabled &&
@@ -465,6 +674,77 @@ export function recalculateAllReviewScores(): {
   }
 
   return { updatedCount };
+}
+
+export async function reviewAllRepositoriesWithStandards(options: {
+  standardMode: StandardSelectionMode;
+  standardIds?: string[];
+  mdFolderPath?: string;
+  aiProvider?: AiProviderType;
+  aiModel?: string;
+}): Promise<{
+  totalRepos: number;
+  reviewedCount: number;
+  failedCount: number;
+  results: Array<{
+    repositoryId: string;
+    repositoryName: string;
+    ok: boolean;
+    reviewId?: string;
+    riskScore?: number;
+    productionVerdict?: string;
+    error?: string;
+  }>;
+}> {
+  const repos = listRepositories();
+  const results: Array<{
+    repositoryId: string;
+    repositoryName: string;
+    ok: boolean;
+    reviewId?: string;
+    riskScore?: number;
+    productionVerdict?: string;
+    error?: string;
+  }> = [];
+
+  let reviewedCount = 0;
+  let failedCount = 0;
+
+  for (const repo of repos) {
+    try {
+      const review = await runRepositoryReview(repo.id, 'manual', {
+        standardMode: options.standardMode,
+        standardIds: options.standardIds,
+        mdFolderPath: options.mdFolderPath,
+        aiProvider: options.aiProvider,
+        aiModel: options.aiModel,
+      });
+      reviewedCount += 1;
+      results.push({
+        repositoryId: repo.id,
+        repositoryName: repo.name,
+        ok: true,
+        reviewId: review?.id,
+        riskScore: review?.riskScore,
+        productionVerdict: review?.productionVerdict,
+      });
+    } catch (err) {
+      failedCount += 1;
+      results.push({
+        repositoryId: repo.id,
+        repositoryName: repo.name,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return {
+    totalRepos: repos.length,
+    reviewedCount,
+    failedCount,
+    results,
+  };
 }
 
 export async function pollAutoReviewRepositories(): Promise<void> {

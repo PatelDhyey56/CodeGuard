@@ -68,10 +68,10 @@ const CATEGORY_COLORS = [
 ];
 
 const tooltipStyle = {
-  backgroundColor: '#0f172a',
-  border: '1px solid #334155',
+  backgroundColor: '#131d33',
+  border: '1px solid #334666',
   borderRadius: '8px',
-  color: '#f1f5f9',
+  color: '#f4f7fc',
   fontSize: '12px',
 };
 
@@ -385,8 +385,8 @@ export function DashboardView({
           <ResponsiveContainer width="100%" height={260}>
             <AreaChart data={analytics?.charts.issuesOverTime || []}>
               <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-              <XAxis dataKey="date" stroke="#64748b" fontSize={11} />
-              <YAxis stroke="#64748b" fontSize={11} allowDecimals={false} />
+              <XAxis dataKey="date" stroke="#9baac2" fontSize={11} minTickGap={20} />
+              <YAxis stroke="#9baac2" fontSize={11} allowDecimals={false} />
               <Tooltip contentStyle={tooltipStyle} />
               <Legend wrapperStyle={{ fontSize: '12px' }} />
               <Area
@@ -437,8 +437,16 @@ export function DashboardView({
           <ResponsiveContainer width="100%" height={260}>
             <BarChart data={analytics?.charts.repositoryIssueDistribution || []}>
               <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-              <XAxis dataKey="repository" stroke="#64748b" fontSize={11} />
-              <YAxis stroke="#64748b" fontSize={11} allowDecimals={false} />
+              <XAxis
+                dataKey="repository"
+                stroke="#9baac2"
+                fontSize={11}
+                interval={0}
+                tickFormatter={(v: string) =>
+                  v.length > 14 ? `${v.slice(0, 12)}..` : v
+                }
+              />
+              <YAxis stroke="#9baac2" fontSize={11} allowDecimals={false} />
               <Tooltip contentStyle={tooltipStyle} />
               <Legend wrapperStyle={{ fontSize: '12px' }} />
               <Bar dataKey="critical" stackId="a" fill="#f43f5e" name="Critical" />
@@ -487,8 +495,8 @@ export function DashboardView({
           <ResponsiveContainer width="100%" height={260}>
             <BarChart data={analytics?.charts.reviewActivityOverTime || []}>
               <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-              <XAxis dataKey="date" stroke="#64748b" fontSize={11} />
-              <YAxis stroke="#64748b" fontSize={11} allowDecimals={false} />
+              <XAxis dataKey="date" stroke="#9baac2" fontSize={11} minTickGap={20} />
+              <YAxis stroke="#9baac2" fontSize={11} allowDecimals={false} />
               <Tooltip contentStyle={tooltipStyle} />
               <Legend wrapperStyle={{ fontSize: '12px' }} />
               <Bar
@@ -519,13 +527,16 @@ export function DashboardView({
               margin={{ left: 20 }}
             >
               <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-              <XAxis type="number" stroke="#64748b" fontSize={11} allowDecimals={false} />
+              <XAxis type="number" stroke="#9baac2" fontSize={11} allowDecimals={false} />
               <YAxis
                 type="category"
                 dataKey="repository"
-                stroke="#94a3b8"
+                stroke="#bcc8dc"
                 fontSize={11}
                 width={130}
+                tickFormatter={(v: string) =>
+                  v.length > 18 ? `${v.slice(0, 16)}..` : v
+                }
               />
               <Tooltip contentStyle={tooltipStyle} />
               <Bar dataKey="issues" fill="#818cf8" name="Total Issues" radius={[0, 4, 4, 0]} />
@@ -546,8 +557,16 @@ export function DashboardView({
               }))}
             >
               <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-              <XAxis dataKey="label" stroke="#64748b" fontSize={10} />
-              <YAxis stroke="#64748b" fontSize={11} allowDecimals={false} />
+              <XAxis
+                dataKey="label"
+                stroke="#9baac2"
+                fontSize={10}
+                interval={0}
+                angle={-18}
+                textAnchor="end"
+                height={52}
+              />
+              <YAxis stroke="#9baac2" fontSize={11} allowDecimals={false} />
               <Tooltip contentStyle={tooltipStyle} />
               <Bar dataKey="count" name="Findings" radius={[4, 4, 0, 0]}>
                 {(analytics?.charts.commonProblemCategories || []).map((_, idx) => (
@@ -592,20 +611,22 @@ export function DashboardView({
                         {formatCategoryLabel(finding.category)}
                       </span>
                     </div>
-                    <div className="text-xs text-slate-400 flex flex-wrap items-center gap-2">
-                      <span className="text-indigo-300 font-medium">
+                    <div className="text-xs text-slate-200 flex flex-wrap items-center gap-2">
+                      <span className="text-indigo-300 font-semibold">
                         {finding.repositoryName}
                       </span>
                       <span>•</span>
-                      <span className="font-mono text-slate-300">
+                      <span className="font-mono text-sky-300 break-all">
                         {finding.filePath}
                         {finding.lineNumber ? `:${finding.lineNumber}` : ''}
                       </span>
                       <span>•</span>
-                      <span className="font-mono">{finding.commitSha.slice(0, 7)}</span>
+                      <span className="font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-100">
+                        {finding.commitSha.slice(0, 7)}
+                      </span>
                     </div>
                   </div>
-                  <span className="text-xs text-slate-500 shrink-0">
+                  <span className="text-xs text-slate-300 shrink-0">
                     {formatRelativeTime(finding.createdAt)}
                   </span>
                 </div>

@@ -1,17 +1,52 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { parseGitRepositoryUrl, parseUnifiedPatch } from './gitProvider.js';
 import {
   analyzeCommitComparison,
   calculateProductionRiskScore,
   detectMajorProductionChanges,
+  PROVIDER_MODEL_CATALOG,
+  resolveModelCandidates,
 } from './codeAnalyzer.js';
 import {
+  bundleMarkdownFolderStandard,
   detectStandardsMatchingDiff,
+  evaluateMarkdownStandardsOnComparison,
   extractMarkdownRules,
+  formatMarkdownStandardsForLlm,
+  guessLanguageFromMarkdown,
+  isIgnoredMarkdownRelativePath,
+  loadSingleMarkdownFileFromPath,
+  scanMarkdownFolder,
 } from './markdownStandardParser.js';
+import {
+  buildFilesystemSnapshotComparison,
+  parseGitRawDiffToFiles,
+  saveUploadedLocalWorkspace,
+  testLocalFolderConnection,
+} from './localFolderProvider.js';
+import { generateAiCodingStandard } from './mdGenerator.js';
 import { decryptSecret, encryptSecret } from '../utils/crypto.js';
-import { CodingStandardRecord, CommitComparisonData } from '../types/index.js';
+import {
+  completeCodeReview,
+  createCodeReview,
+  createRepository,
+  deleteRepository,
+  listRepoIssueTopics,
+} from '../db/database.js';
+import {
+  buildScopeKey,
+  checkDuplicateCommitAttempt,
+  reconcileCommitIssueTopics,
+} from './issueLifecycle.js';
+import {
+  AnalyzedFindingInput,
+  CodingStandardRecord,
+  CommitComparisonData,
+} from '../types/index.js';
 
 test('parseGitRepositoryUrl parses GitHub and GitLab HTTPS & SSH URLs', () => {
   const gh = parseGitRepositoryUrl('https://github.com/vercel/next.js.git');
@@ -354,4 +389,402 @@ test('markdown standard parser extracts rules and enforces them by language on b
   assert.ok(result.findings.some((f) => f.ruleId.startsWith('MD-TYPESC')));
   assert.ok(result.findings.some((f) => f.title.includes('setTimeout')));
   assert.ok(result.findings.some((f) => f.title.includes('var')));
+});
+
+test('localFolderProvider handles local paths, non-Git snapshot diffs, and raw Git diffs', async () => {
+  const localParsed = parseGitRepositoryUrl('/tmp/my-local-app', 'local');
+  assert.equal(localParsed.provider, 'local');
+  assert.equal(localParsed.repoName, 'my-local-app');
+
+  const diffSample = `diff --git a/src/app.ts b/src/app.ts
+index 1111111..2222222 100644
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -1,2 +1,3 @@
+ const ok = true;
++eval('1+1');
+ export default ok;`;
+  const parsedFiles = parseGitRawDiffToFiles(diffSample);
+  assert.equal(parsedFiles.length, 1);
+  assert.equal(parsedFiles[0].filename, 'src/app.ts');
+  assert.equal(parsedFiles[0].additions, 1);
+
+  const snapshotComparison = buildFilesystemSnapshotComparison(
+    { 'src/server.ts': 'const port = 3000;\nexport default port;' },
+    { 'src/server.ts': 'const port = 3000;\nprocess.exit(1);\nexport default port;' }
+  );
+  assert.equal(snapshotComparison.files.length, 1);
+  assert.equal(snapshotComparison.files[0].status, 'modified');
+  const analysis = await analyzeCommitComparison(snapshotComparison);
+  assert.ok(analysis.findings.some((f) => f.ruleId === 'PROD-PROCESS-EXIT'));
+
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'codeguard-local-test-'));
+  try {
+    await fs.writeFile(path.join(tempDir, 'index.ts'), 'export const x = 1;\n');
+    const info = await testLocalFolderConnection(tempDir);
+    assert.equal(info.ok, true);
+    assert.equal(info.hasGit, false);
+    assert.equal(info.fileCount, 1);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('scanMarkdownFolder loads all .md files and single-file path loader works for AI & rules', async () => {
+  const mdDir = await fs.mkdtemp(path.join(os.tmpdir(), 'codeguard-md-folder-'));
+  try {
+    const agentFile = path.join(mdDir, 'AGENT.md');
+    const pyFile = path.join(mdDir, 'python-rules.md');
+    await fs.writeFile(
+      agentFile,
+      '# General Standards\n- Never use `eval()` in production code.\n'
+    );
+    await fs.writeFile(
+      pyFile,
+      '# Python Standards\n- Never use `shell=True` in subprocess.\n'
+    );
+
+    const scanned = await scanMarkdownFolder(mdDir);
+    assert.equal(scanned.standards.length, 2);
+    const llmText = formatMarkdownStandardsForLlm(scanned.standards);
+    assert.ok(llmText.includes('AGENT.md'));
+    assert.ok(llmText.includes('python-rules.md'));
+
+    const single = await loadSingleMarkdownFileFromPath(agentFile, mdDir);
+    assert.equal(single.id, `folder-file:${agentFile}`);
+    assert.equal(single.language, 'general');
+    assert.ok(single.extractedRulesCount >= 1);
+  } finally {
+    await fs.rm(mdDir, { recursive: true, force: true });
+  }
+});
+
+test('generateAiCodingStandard dynamically regenerates fresh revisions with extracted rules', async () => {
+  const first = await generateAiCodingStandard({
+    language: 'typescript',
+    focus: 'strict timeout handling',
+    saveImmediately: false,
+  });
+
+  const second = await generateAiCodingStandard({
+    language: 'typescript',
+    focus: 'strict timeout handling',
+    saveImmediately: false,
+  });
+
+  assert.ok(first.generatedContent.includes('strict timeout handling'));
+  assert.ok(first.extractedRulesCount >= 2);
+  assert.ok(second.extractedRulesCount >= 2);
+  assert.notEqual(first.revisionId, second.revisionId);
+  assert.notEqual(first.generatedContent, second.generatedContent);
+  assert.equal(first.standard, null);
+});
+
+test('guessLanguageFromMarkdown & isIgnoredMarkdownRelativePath classify uploaded files & folders', () => {
+  assert.equal(guessLanguageFromMarkdown('backend/python-api.md', '# FastAPI rules'), 'python');
+  assert.equal(guessLanguageFromMarkdown('frontend/components.md', 'React hooks TSX'), 'react');
+  assert.equal(guessLanguageFromMarkdown('AGENT.md', 'Universal guidelines'), 'general');
+  assert.equal(isIgnoredMarkdownRelativePath('standards/node_modules/pkg/README.md'), true);
+  assert.equal(isIgnoredMarkdownRelativePath('.git/info/exclude.md'), true);
+  assert.equal(isIgnoredMarkdownRelativePath('company-standards/ts-rules.md'), false);
+});
+
+test('issueLifecycle deduplicates same-commit re-checks, shows only new commit issues, and removes resolved topics', () => {
+  const repo = createRepository({
+    name: 'lifecycle-test-repo',
+    provider: 'github',
+    url: 'https://github.com/acme/lifecycle-test',
+    owner: 'acme',
+    repoName: 'lifecycle-test',
+    visibility: 'public',
+    defaultBranch: 'main',
+    selectedBranch: 'main',
+    authMethod: 'none',
+    plainToken: null,
+  });
+
+  try {
+    const scopeKey = buildScopeKey('branch_diff', 'main → feat/auth', 'main', 'feat/auth');
+    const findingA: AnalyzedFindingInput = {
+      severity: 'critical',
+      category: 'security',
+      title: 'Unsafe eval() Execution',
+      description: 'eval called on input',
+      productionImpact: 'Arbitrary code execution',
+      recommendation: 'Remove eval()',
+      filePath: 'src/app.ts',
+      lineNumber: 12,
+      codeSnippet: 'eval(input)',
+      ruleId: 'SEC-EVAL',
+      source: 'static_engine',
+    };
+    const findingB: AnalyzedFindingInput = {
+      severity: 'high',
+      category: 'database',
+      title: 'Unparameterized SQL Query',
+      description: 'String interpolation in SQL',
+      productionImpact: 'SQL injection',
+      recommendation: 'Use parameterized query',
+      filePath: 'src/db.ts',
+      lineNumber: 20,
+      codeSnippet: 'SELECT * FROM users WHERE id = ' + '${id}',
+      ruleId: 'SEC-SQL',
+      source: 'static_engine',
+    };
+
+    // 1) Commit 1 raises Finding A
+    const r1 = createCodeReview({
+      repositoryId: repo.id,
+      reviewType: 'branch_diff',
+      branch: 'main → feat/auth',
+      baseBranch: 'main',
+      targetBranch: 'feat/auth',
+      commitSha: 'aaaa1111',
+      parentCommitSha: '00000000',
+      commitMessage: 'Initial feature commit',
+      commitAuthor: 'Dev',
+      commitAuthorEmail: null,
+      committedAt: new Date().toISOString(),
+      compareUrl: null,
+      status: 'running',
+      triggerType: 'manual',
+      analyzerEngine: 'builtin',
+    });
+    const rec1 = reconcileCommitIssueTopics({
+      repositoryId: repo.id,
+      reviewType: 'branch_diff',
+      scopeKey,
+      commitSha: 'aaaa1111',
+      touchedFiles: [],
+      analyzedFindings: [findingA],
+    });
+    assert.equal(rec1.newFindings.length, 1);
+    assert.equal(rec1.lifecycle.status, 'new_issues');
+    assert.equal(rec1.lifecycle.activeOpenCount, 1);
+    completeCodeReview(r1.id, {
+      status: 'completed',
+      analyzerEngine: 'builtin',
+      riskScore: 45,
+      productionVerdict: 'NEEDS_REVIEW',
+      summary: 'Initial review',
+      filesChangedCount: 1,
+      additions: 5,
+      deletions: 0,
+      criticalCount: 1,
+      highCount: 0,
+      mediumCount: 0,
+      lowCount: 0,
+      diffFiles: [],
+      issueLifecycle: rec1.lifecycle,
+      durationMs: 10,
+    });
+
+    // 2) Re-check same commit without fixing -> deduplicated, no duplicate created
+    const dup = checkDuplicateCommitAttempt({
+      repositoryId: repo.id,
+      reviewType: 'branch_diff',
+      branch: 'main → feat/auth',
+      baseBranch: 'main',
+      targetBranch: 'feat/auth',
+      commitSha: 'aaaa1111',
+    });
+    assert.ok(dup);
+    assert.equal(dup?.issueLifecycle?.deduplicated, true);
+    assert.equal(dup?.issueLifecycle?.status, 'already_raised');
+    assert.equal(dup?.issueLifecycle?.alreadyRaisedTopics.length, 1);
+
+    // 3) New commit fails with BOTH earlier A and new B -> shows ONLY new B in newFindings
+    const rec2 = reconcileCommitIssueTopics({
+      repositoryId: repo.id,
+      reviewType: 'branch_diff',
+      scopeKey,
+      commitSha: 'bbbb2222',
+      touchedFiles: [],
+      analyzedFindings: [findingA, findingB],
+    });
+    assert.equal(rec2.newFindings.length, 1);
+    assert.equal(rec2.newFindings[0].ruleId, 'SEC-SQL');
+    assert.equal(rec2.lifecycle.status, 'new_issues');
+    assert.equal(rec2.lifecycle.alreadyRaisedTopics.length, 1);
+    assert.equal(rec2.lifecycle.activeOpenCount, 2);
+
+    // 4) New commit fixes code and passes cleanly -> removes all raised topics
+    const rec3 = reconcileCommitIssueTopics({
+      repositoryId: repo.id,
+      reviewType: 'branch_diff',
+      scopeKey,
+      commitSha: 'cccc3333',
+      touchedFiles: [],
+      analyzedFindings: [],
+    });
+    assert.equal(rec3.newFindings.length, 0);
+    assert.equal(rec3.lifecycle.status, 'resolved');
+    assert.equal(rec3.lifecycle.resolvedTopics.length, 2);
+    assert.equal(rec3.lifecycle.activeOpenCount, 0);
+    assert.equal(listRepoIssueTopics(repo.id, { status: 'open' }).length, 0);
+  } finally {
+    deleteRepository(repo.id);
+  }
+});
+
+test('PROVIDER_MODEL_CATALOG & resolveModelCandidates guarantee default auto-model and fallbacks', () => {
+  const providers = ['builtin', 'openai', 'gemini', 'anthropic', 'custom'] as const;
+  for (const p of providers) {
+    assert.ok(PROVIDER_MODEL_CATALOG[p].some((opt) => opt.id === 'default'));
+  }
+
+  assert.deepEqual(resolveModelCandidates('openai', 'default'), ['gpt-4o-mini', 'gpt-4o']);
+  assert.deepEqual(resolveModelCandidates('gemini', 'any'), ['gemini-2.0-flash', 'gemini-2.5-flash']);
+  assert.deepEqual(resolveModelCandidates('anthropic', 'claude-opus-4-20250514'), [
+    'claude-opus-4-20250514',
+    'claude-3-5-sonnet-latest',
+    'claude-3-5-haiku-latest',
+  ]);
+});
+
+test('saveUploadedLocalWorkspace safely materializes uploaded folder files without traversal', async () => {
+  const key = `test-upload-${Date.now()}`;
+  const res = await saveUploadedLocalWorkspace(key, [
+    { relativePath: 'my-project/src/index.ts', content: 'export const ok = true;\n' },
+    { relativePath: 'my-project/node_modules/pkg/index.js', content: 'ignored' },
+    { relativePath: 'my-project/../../escape.txt', content: 'blocked' },
+  ]);
+
+  try {
+    assert.equal(res.writtenCount, 1);
+    const savedText = await fs.readFile(path.join(res.workspaceDir, 'src', 'index.ts'), 'utf8');
+    assert.equal(savedText, 'export const ok = true;\n');
+  } finally {
+    await fs.rm(res.workspaceDir, { recursive: true, force: true });
+  }
+});
+
+test('parseGitRepositoryUrl rejects invalid hosts and mismatched GitHub/GitLab URLs', () => {
+  assert.throws(
+    () => parseGitRepositoryUrl('https://google.com/foo/bar', 'github'),
+    /Invalid GitHub repository host/
+  );
+  assert.throws(
+    () => parseGitRepositoryUrl('https://gitlab.com/acme/app', 'github'),
+    /Invalid GitHub repository host/
+  );
+  assert.throws(
+    () => parseGitRepositoryUrl('https://github.com/acme/app', 'gitlab'),
+    /GitHub URL/
+  );
+  assert.throws(
+    () => parseGitRepositoryUrl('https://github.com/only-owner', 'github'),
+    /owner\/namespace and repository name/
+  );
+});
+
+test('bundleMarkdownFolderStandard combines folder into one standard with per-file language scoping', () => {
+  const bundle = bundleMarkdownFolderStandard({
+    folderName: 'team-guidelines',
+    files: [
+      {
+        relativePath: 'team-guidelines/python-api.md',
+        content: '# Python Rules\n- Never use `shell=True` in subprocess.\n',
+      },
+      {
+        relativePath: 'team-guidelines/typescript-api.md',
+        content: '# TypeScript Rules\n- Never use `eval()` in handlers.\n',
+      },
+    ],
+  });
+
+  assert.equal(bundle.fileName, 'team-guidelines/');
+  assert.equal(bundle.fileCount, 2);
+  assert.equal(bundle.language, 'general');
+  assert.ok(bundle.extractedRulesCount >= 2);
+
+  const tsParsed = parseUnifiedPatch('@@ -1,1 +1,2 @@\n+const x = eval(userInput);\n+const s = "shell=True";');
+  const comparison: CommitComparisonData = {
+    branch: 'main',
+    commitSha: '11112222',
+    parentCommitSha: '00001111',
+    commitMessage: 'test bundle rules',
+    commitAuthor: 'Dev',
+    commitAuthorEmail: null,
+    committedAt: new Date().toISOString(),
+    compareUrl: null,
+    files: [
+      {
+        filename: 'src/handler.ts',
+        status: 'modified',
+        additions: tsParsed.additions,
+        deletions: tsParsed.deletions,
+        patch: '',
+        hunks: tsParsed.hunks,
+      },
+    ],
+    totalAdditions: tsParsed.additions,
+    totalDeletions: tsParsed.deletions,
+  };
+
+  const folderStandard: CodingStandardRecord = {
+    id: 'bundle-1',
+    title: bundle.title,
+    fileName: bundle.fileName,
+    language: bundle.language,
+    description: bundle.description,
+    content: bundle.content,
+    isDefault: true,
+    extractedRulesCount: bundle.extractedRulesCount,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  const hits = evaluateMarkdownStandardsOnComparison(comparison, [folderStandard]);
+  // Python rule (`shell=True`) must NOT false-positive on a .ts file, while TypeScript `eval()` DOES trigger
+  assert.equal(hits.length, 1);
+  assert.ok(hits[0].title.includes('eval()'));
+});
+
+test('analyzeCommitComparison supports per-check aiProvider/aiModel and .md standard overrides', async () => {
+  const patch = parseUnifiedPatch('@@ -1,1 +1,1 @@\n+export const ok = true;\n');
+  const comparison: CommitComparisonData = {
+    branch: 'main',
+    commitSha: '99990000',
+    parentCommitSha: '88880000',
+    commitMessage: 'clean update',
+    commitAuthor: 'Dev',
+    commitAuthorEmail: null,
+    committedAt: new Date().toISOString(),
+    compareUrl: null,
+    files: [
+      {
+        filename: 'src/clean.ts',
+        status: 'modified',
+        additions: patch.additions,
+        deletions: patch.deletions,
+        patch: '',
+        hunks: patch.hunks,
+      },
+    ],
+    totalAdditions: patch.additions,
+    totalDeletions: patch.deletions,
+  };
+
+  const res = await analyzeCommitComparison(comparison, {
+    standardMode: 'default',
+    aiProvider: 'builtin',
+    aiModel: 'default',
+  });
+  assert.equal(res.engineUsed, 'builtin');
+  assert.equal(res.productionVerdict, 'SAFE_TO_DEPLOY');
+});
+
+test('detectGitInFolder does not inherit ancestor .git from uploaded workspace dirs', async () => {
+  const key = `git-boundary-${Date.now()}`;
+  const res = await saveUploadedLocalWorkspace(key, [
+    { relativePath: 'proj/index.ts', content: 'export const x = 1;\n' },
+  ]);
+  try {
+    const info = await testLocalFolderConnection(res.workspaceDir);
+    assert.equal(info.hasGit, false);
+    assert.equal(info.defaultBranch, 'filesystem');
+  } finally {
+    await fs.rm(res.workspaceDir, { recursive: true, force: true });
+  }
 });

@@ -20,9 +20,9 @@ import {
   CodeReviewDetail,
   CodeReviewListItem,
   CodingStandard,
+  PublicSettings,
   Repository,
   SeverityLevel,
-  StandardSelectionMode,
 } from '../types';
 import {
   ProviderBadge,
@@ -30,8 +30,15 @@ import {
   VerdictBadge,
   formatRelativeTime,
 } from './Badges';
+import {
+  CheckOptionsBar,
+  CheckSelectionState,
+  createInitialCheckSelection,
+  resolveCheckPayload,
+} from './CheckOptionsBar';
 import { DiffFilesViewer } from './DiffFilesViewer';
 import { FindingsList } from './FindingsList';
+import { IssueLifecycleBanner } from './IssueLifecycleBanner';
 import { MajorChangesPanel } from './MajorChangesPanel';
 import { RiskScoreBreakdownCard } from './RiskScoreBreakdownCard';
 
@@ -39,6 +46,8 @@ interface BranchCompareViewProps {
   repositories: Repository[];
   reviews: CodeReviewListItem[];
   standards: CodingStandard[];
+  settings?: PublicSettings | null;
+  defaultMdFolderPath?: string;
   initialRepoId?: string | null;
   lockedRepository?: Repository | null;
   onOpenOnboarding: () => void;
@@ -50,6 +59,8 @@ export function BranchCompareView({
   repositories,
   reviews,
   standards,
+  settings = null,
+  defaultMdFolderPath = '',
   initialRepoId,
   lockedRepository,
   onOpenOnboarding,
@@ -69,8 +80,18 @@ export function BranchCompareView({
   const [slackNotifyMode, setSlackNotifyMode] = useState<'high_risk' | 'always' | 'none'>(
     'high_risk'
   );
-  const [standardMode, setStandardMode] = useState<StandardSelectionMode>('default');
-  const [selectedStandardId, setSelectedStandardId] = useState<string>('');
+  const [checkSelection, setCheckSelection] = useState<CheckSelectionState>(() =>
+    createInitialCheckSelection(defaultMdFolderPath)
+  );
+
+  useEffect(() => {
+    if (defaultMdFolderPath && !checkSelection.mdFolderPath) {
+      setCheckSelection((prev) => ({
+        ...prev,
+        mdFolderPath: defaultMdFolderPath,
+      }));
+    }
+  }, [defaultMdFolderPath, checkSelection.mdFolderPath]);
 
   const [comparing, setComparing] = useState(false);
   const [compareError, setCompareError] = useState('');
@@ -100,17 +121,6 @@ export function BranchCompareView({
     [lockedRepository, repositories, selectedRepoId]
   );
 
-  const defaultStandards = useMemo(
-    () => standards.filter((s) => s.isDefault),
-    [standards]
-  );
-
-  useEffect(() => {
-    if (!selectedStandardId && standards.length > 0) {
-      setSelectedStandardId(standards[0].id);
-    }
-  }, [standards, selectedStandardId]);
-
   const branchComparisons = useMemo(
     () =>
       reviews.filter(
@@ -126,6 +136,13 @@ export function BranchCompareView({
       setLoadingBranches(true);
       setBranchError('');
       try {
+        if (repo.provider === 'local' && !repo.localHasGit) {
+          setBranches([]);
+          setBaseBranch('previous-snapshot');
+          setTargetBranch('current-folder');
+          setCustomMode(true);
+          return;
+        }
         const res = await api.fetchBranches(repo.id);
         const list = res.branches;
         setBranches(list);
@@ -183,19 +200,24 @@ export function BranchCompareView({
     setCompareError('');
     setToast('');
     try {
+      const checkPayload = resolveCheckPayload(checkSelection);
       const { review } = await api.compareBranches(selectedRepo.id, {
         baseBranch: baseBranch.trim(),
         targetBranch: targetBranch.trim(),
         sendSlack: slackNotifyMode === 'always',
         sendSlackIfHighRisk: slackNotifyMode === 'high_risk',
-        standardMode,
-        standardIds:
-          standardMode === 'selected' && selectedStandardId
-            ? [selectedStandardId]
-            : undefined,
+        ...checkPayload,
       });
       setResult(review);
       setActiveSubTab(review.majorChanges.length > 0 ? 'major' : 'findings');
+      if (review.issueLifecycle?.deduplicated || review.issueLifecycle?.status === 'resolved') {
+        setToast(review.issueLifecycle.message);
+      } else if (
+        review.issueLifecycle?.status === 'new_issues' &&
+        review.issueLifecycle.alreadyRaisedTopics.length > 0
+      ) {
+        setToast(review.issueLifecycle.message);
+      }
       onRefresh();
     } catch (err) {
       setCompareError(
@@ -413,12 +435,12 @@ export function BranchCompareView({
           </div>
         )}
 
-        {/* Coding Standards (.md) Selection Row */}
-        <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2.5">
+        {/* Coding Standards (.md) & AI Check Model Selection */}
+        <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
               <BookOpenCheck className="w-4 h-4 text-indigo-400" />
-              Coding Standards (.md Guidelines)
+              AI Check Model &amp; Coding Standards (.md Guidelines)
             </div>
             <button
               type="button"
@@ -429,74 +451,14 @@ export function BranchCompareView({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">
-                Guideline Mode
-              </label>
-              <select
-                value={standardMode}
-                onChange={(e) =>
-                  setStandardMode(e.target.value as StandardSelectionMode)
-                }
-                className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-indigo-500"
-              >
-                <option value="default">
-                  Default Mode ({defaultStandards.length} default .md active)
-                </option>
-                <option value="selected" disabled={standards.length === 0}>
-                  Select Specific .md File from Dropdown
-                </option>
-                <option value="auto" disabled={standards.length === 0}>
-                  Auto-Match .md by Changed File Languages
-                </option>
-                <option value="none">None (Built-in Production Rules Only)</option>
-              </select>
-            </div>
-
-            {standardMode === 'selected' ? (
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">
-                  Select Language .md Guideline
-                </label>
-                <select
-                  value={selectedStandardId}
-                  onChange={(e) => setSelectedStandardId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-indigo-500"
-                >
-                  {standards.map((std) => (
-                    <option key={std.id} value={std.id}>
-                      [{std.language.toUpperCase()}] {std.title} ({std.fileName}) —{' '}
-                      {std.extractedRulesCount} rules
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ) : (
-              <div className="flex items-end">
-                <div className="w-full px-3 py-2 rounded-lg bg-slate-900/60 border border-slate-800 text-[11px] text-slate-400">
-                  {standardMode === 'default' && (
-                    defaultStandards.length > 0 ? (
-                      <span>
-                        Active defaults:{' '}
-                        <strong className="text-amber-300">
-                          {defaultStandards.map((d) => `${d.fileName} (${d.language})`).join(', ')}
-                        </strong>
-                      </span>
-                    ) : (
-                      <span>
-                        No .md files marked as Default yet — built-in rules will run, or pick a file / mark one Default.
-                      </span>
-                    )
-                  )}
-                  {standardMode === 'auto' &&
-                    'Automatically applies all uploaded .md guidelines matching the programming languages modified in the diff.'}
-                  {standardMode === 'none' &&
-                    'Custom .md coding guidelines skipped for this comparison.'}
-                </div>
-              </div>
-            )}
-          </div>
+          <CheckOptionsBar
+            standards={standards}
+            settings={settings}
+            value={checkSelection}
+            onChange={setCheckSelection}
+            onStandardsUpdated={onRefresh}
+            onError={(errMsg) => setCompareError(errMsg)}
+          />
         </div>
 
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-slate-800/80">
@@ -662,6 +624,8 @@ export function BranchCompareView({
             breakdown={result.riskBreakdown}
             riskScore={result.riskScore}
           />
+
+          <IssueLifecycleBanner lifecycle={result.issueLifecycle} />
 
           {/* Sub-tabs */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">

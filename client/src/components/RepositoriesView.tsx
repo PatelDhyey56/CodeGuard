@@ -1,8 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Bell,
+  BookOpenCheck,
   Copy,
+  Edit3,
   ExternalLink,
+  FolderOpen,
   GitBranch,
   GitCompare,
   Lock,
@@ -14,14 +17,29 @@ import {
   Unlock,
 } from 'lucide-react';
 import { api } from '../api/client';
-import { CodeReviewListItem, CodingStandard, Repository } from '../types';
+import { usePopup } from '../context/PopupContext';
+import {
+  CodeReviewListItem,
+  CodingStandard,
+  PublicSettings,
+  Repository,
+} from '../types';
 import { ProviderBadge, ReviewStatusBadge, formatRelativeTime } from './Badges';
+import {
+  CheckOptionsBar,
+  CheckSelectionState,
+  createInitialCheckSelection,
+  resolveCheckPayload,
+} from './CheckOptionsBar';
 import { RepoBranchCompareModal } from './RepoBranchCompareModal';
+import { RepoOnboardingModal } from './RepoOnboardingModal';
+import { StatusBanner } from './StatusBanner';
 
 interface RepositoriesViewProps {
   repositories: Repository[];
   reviews: CodeReviewListItem[];
   standards: CodingStandard[];
+  settings: PublicSettings | null;
   onOpenOnboarding: () => void;
   onNavigateStandards: () => void;
   onRefresh: () => void;
@@ -32,24 +50,84 @@ export function RepositoriesView({
   repositories,
   reviews,
   standards,
+  settings,
   onOpenOnboarding,
   onNavigateStandards,
   onRefresh,
   onInspectReview,
 }: RepositoriesViewProps) {
+  const popup = usePopup();
   const [analyzingRepoId, setAnalyzingRepoId] = useState<string | null>(null);
   const [compareModalRepo, setCompareModalRepo] = useState<Repository | null>(null);
+  const [editingRepo, setEditingRepo] = useState<Repository | null>(null);
   const [actionMsg, setActionMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const [batchCheckSelection, setBatchCheckSelection] = useState<CheckSelectionState>(() =>
+    createInitialCheckSelection(settings?.defaultMdFolderPath || '')
+  );
+  const [repoCheckSelections, setRepoCheckSelections] = useState<
+    Record<string, CheckSelectionState>
+  >({});
+  const [runningBatchAll, setRunningBatchAll] = useState(false);
+
+  useEffect(() => {
+    if (settings?.defaultMdFolderPath && !batchCheckSelection.mdFolderPath) {
+      setBatchCheckSelection((prev) => ({
+        ...prev,
+        mdFolderPath: settings.defaultMdFolderPath || '',
+      }));
+    }
+  }, [settings?.defaultMdFolderPath, batchCheckSelection.mdFolderPath]);
+
+  function getRepoSelection(repoId: string): CheckSelectionState {
+    return (
+      repoCheckSelections[repoId] ||
+      createInitialCheckSelection(settings?.defaultMdFolderPath || '')
+    );
+  }
+
+  function updateRepoSelection(repoId: string, next: CheckSelectionState) {
+    setRepoCheckSelections((prev) => ({
+      ...prev,
+      [repoId]: next,
+    }));
+  }
+
+  async function handleReviewAllRepos() {
+    setRunningBatchAll(true);
+    setActionMsg(null);
+    try {
+      const checkPayload = resolveCheckPayload(batchCheckSelection);
+      const res = await api.reviewAllReposWithStandards(checkPayload);
+      setActionMsg({
+        type: res.failedCount === 0 ? 'ok' : 'err',
+        text: `Batch review finished: ${res.reviewedCount}/${res.totalRepos} repositories reviewed (${res.failedCount} failed).`,
+      });
+      onRefresh();
+    } catch (err) {
+      setActionMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Batch review failed.',
+      });
+    } finally {
+      setRunningBatchAll(false);
+    }
+  }
 
   async function handleAnalyzeNow(repo: Repository) {
     setAnalyzingRepoId(repo.id);
     setActionMsg(null);
     try {
-      const { review } = await api.analyzeRepository(repo.id);
+      const checkPayload = resolveCheckPayload(getRepoSelection(repo.id));
+      const { review } = await api.analyzeRepository(repo.id, checkPayload);
       setActionMsg({
         type: 'ok',
-        text: `Analyzed ${repo.name} commit ${review.commitSha.slice(0, 7)} — ${review.productionVerdict.replace(/_/g, ' ')}`,
+        text: review.issueLifecycle?.deduplicated
+          ? `${repo.name}: ${review.issueLifecycle.message}`
+          : review.issueLifecycle?.status === 'resolved'
+            ? `${repo.name}: ${review.issueLifecycle.message}`
+            : `Analyzed ${repo.name} commit ${review.commitSha.slice(0, 7)} — ${review.productionVerdict.replace(/_/g, ' ')}`,
       });
       onRefresh();
       onInspectReview(review.id);
@@ -93,9 +171,22 @@ export function RepositoriesView({
   }
 
   async function handleDelete(repo: Repository) {
-    if (!confirm(`Disconnect "${repo.name}" and delete its review history?`)) return;
+    const confirmed = await popup.confirmPopup({
+      title: 'Disconnect Repository?',
+      tone: 'danger',
+      message: `Are you sure you want to disconnect "${repo.name}" and delete its review history?`,
+      detail: repo.url,
+      confirmLabel: 'Yes, Disconnect',
+      cancelLabel: 'No',
+    });
+    if (!confirmed) return;
+
     try {
       await api.deleteRepository(repo.id);
+      setActionMsg({
+        type: 'ok',
+        text: `Disconnected "${repo.name}" and removed its review history.`,
+      });
       onRefresh();
     } catch (err) {
       setActionMsg({
@@ -129,17 +220,47 @@ export function RepositoriesView({
         </button>
       </div>
 
-      {actionMsg && (
-        <div
-          className={`p-3 rounded-xl text-xs border ${
-            actionMsg.type === 'ok'
-              ? 'bg-emerald-950/30 border-emerald-500/40 text-emerald-300'
-              : 'bg-rose-950/30 border-rose-500/40 text-rose-300'
-          }`}
-        >
-          {actionMsg.text}
+      {repositories.length > 0 && (
+        <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4 space-y-3">
+          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs font-semibold text-slate-200 shrink-0">
+              <BookOpenCheck className="w-4 h-4 text-indigo-400" />
+              Review All Repos (.md &amp; AI Model):
+            </div>
+            <div className="flex flex-wrap items-center gap-2 flex-1 xl:justify-end">
+              <CheckOptionsBar
+                compact
+                standards={standards}
+                settings={settings}
+                value={batchCheckSelection}
+                onChange={setBatchCheckSelection}
+                onStandardsUpdated={onRefresh}
+                onError={(msg) => setActionMsg({ type: 'err', text: msg })}
+              />
+
+              <button
+                type="button"
+                onClick={handleReviewAllRepos}
+                disabled={runningBatchAll}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold disabled:opacity-50 shrink-0"
+              >
+                {runningBatchAll ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Play className="w-3.5 h-3.5" />
+                )}
+                {runningBatchAll ? 'Reviewing All...' : 'Review All Repos'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
+
+      <StatusBanner
+        type={actionMsg?.type || 'info'}
+        message={actionMsg?.text}
+        onDismiss={() => setActionMsg(null)}
+      />
 
       {repositories.length === 0 ? (
         <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-12 text-center space-y-3">
@@ -164,10 +285,10 @@ export function RepositoriesView({
                 key={repo.id}
                 className="bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-4"
               >
-                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                  <div className="space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="text-base font-bold text-white">{repo.name}</h3>
+                <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4 min-w-0">
+                  <div className="space-y-1.5 min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <h3 className="text-base font-bold text-white break-words">{repo.name}</h3>
                       <ProviderBadge provider={repo.provider} />
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-slate-800 text-slate-300 border border-slate-700">
                         {repo.visibility === 'private' ? (
@@ -181,36 +302,56 @@ export function RepositoriesView({
                         <GitBranch className="w-3 h-3" />
                         {repo.activeBranch}
                       </span>
+                      {repo.provider === 'local' && (
+                        <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-slate-800 text-slate-200 border border-slate-700">
+                          {repo.localHasGit ? 'Git-Backed' : 'Non-Git Snapshot'}
+                        </span>
+                      )}
                       {repo.lastReviewStatus !== 'never' && (
                         <ReviewStatusBadge status={repo.lastReviewStatus} />
                       )}
+                      {typeof repo.activeOpenIssuesCount === 'number' &&
+                        repo.activeOpenIssuesCount > 0 && (
+                          <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                            {repo.activeOpenIssuesCount} raised topic(s)
+                          </span>
+                        )}
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
-                      <a
-                        href={repo.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 hover:text-indigo-400 transition-colors"
-                      >
-                        {repo.url}
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                      <span>•</span>
-                      <span className="inline-flex items-center gap-1 text-emerald-300/90">
-                        <ShieldCheck className="w-3.5 h-3.5" />
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400 min-w-0">
+                      {repo.provider === 'local' ? (
+                        <span className="inline-flex items-center gap-1 font-mono text-slate-300 break-all min-w-0">
+                          <FolderOpen className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          {repo.url}
+                        </span>
+                      ) : (
+                        <a
+                          href={repo.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 hover:text-indigo-400 transition-colors break-all min-w-0"
+                        >
+                          {repo.url}
+                          <ExternalLink className="w-3 h-3 shrink-0" />
+                        </a>
+                      )}
+                      <span className="hidden sm:inline">•</span>
+                      <span className="inline-flex items-center gap-1 text-emerald-300/90 shrink-0">
+                        <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                         {repo.tokenScopeSummary || 'Read-Only'}
                       </span>
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       onClick={() => setCompareModalRepo(repo)}
                       className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors"
                     >
                       <GitCompare className="w-3.5 h-3.5 text-indigo-400" />
-                      Compare Branches
+                      {repo.provider === 'local' && !repo.localHasGit
+                        ? 'Compare Folder'
+                        : 'Compare Branches'}
                     </button>
                     <button
                       onClick={() => handleAnalyzeNow(repo)}
@@ -222,7 +363,23 @@ export function RepositoriesView({
                       ) : (
                         <Play className="w-3.5 h-3.5" />
                       )}
-                      {isRunning ? 'Analyzing...' : 'Analyze Latest Commit'}
+                      {isRunning
+                        ? 'Analyzing...'
+                        : repo.provider === 'local' && !repo.localHasGit
+                        ? 'Scan Folder Changes'
+                        : 'Analyze Latest Commit'}
+                    </button>
+                    <button
+                      onClick={() => setEditingRepo(repo)}
+                      title={
+                        repo.provider === 'local'
+                          ? 'Update local folder path or settings'
+                          : 'Edit repository settings'
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium transition-colors"
+                    >
+                      <Edit3 className="w-3.5 h-3.5 text-slate-300" />
+                      {repo.provider === 'local' ? 'Update Folder' : 'Edit'}
                     </button>
                     <button
                       onClick={() => handleDelete(repo)}
@@ -232,6 +389,22 @@ export function RepositoriesView({
                       <Trash2 className="w-4 h-4" />
                     </button>
                   </div>
+                </div>
+
+                {/* Per-Repository .md & AI Model Check Selector */}
+                <div className="p-2.5 rounded-lg bg-slate-950/60 border border-slate-800/80 flex flex-col lg:flex-row lg:items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-slate-400 shrink-0">
+                    Check Options for <strong className="text-slate-200">{repo.name}</strong>:
+                  </span>
+                  <CheckOptionsBar
+                    compact
+                    standards={standards}
+                    settings={settings}
+                    value={getRepoSelection(repo.id)}
+                    onChange={(next) => updateRepoSelection(repo.id, next)}
+                    onStandardsUpdated={onRefresh}
+                    onError={(msg) => setActionMsg({ type: 'err', text: msg })}
+                  />
                 </div>
 
                 {/* Controls & Metadata Footer */}
@@ -262,13 +435,15 @@ export function RepositoriesView({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-3">
-                    <button
-                      onClick={() => copyWebhook(repo)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-950 border border-slate-800 hover:border-slate-700 text-slate-300"
-                    >
-                      <Copy className="w-3 h-3" />
-                      {copiedId === repo.id ? 'Webhook Copied!' : 'Copy Push Webhook'}
-                    </button>
+                    {repo.provider !== 'local' && (
+                      <button
+                        onClick={() => copyWebhook(repo)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-950 border border-slate-800 hover:border-slate-700 text-slate-300"
+                      >
+                        <Copy className="w-3 h-3" />
+                        {copiedId === repo.id ? 'Webhook Copied!' : 'Copy Push Webhook'}
+                      </button>
+                    )}
 
                     <button
                       onClick={() => handleToggleAutoReview(repo)}
@@ -305,10 +480,23 @@ export function RepositoriesView({
         repositories={repositories}
         reviews={reviews}
         standards={standards}
+        settings={settings}
+        defaultMdFolderPath={settings?.defaultMdFolderPath}
         onClose={() => setCompareModalRepo(null)}
         onOpenOnboarding={onOpenOnboarding}
         onNavigateStandards={onNavigateStandards}
         onRefresh={onRefresh}
+      />
+
+      <RepoOnboardingModal
+        open={Boolean(editingRepo)}
+        settings={settings}
+        editRepository={editingRepo}
+        onClose={() => setEditingRepo(null)}
+        onCreated={(reviewId) => {
+          onRefresh();
+          if (reviewId) onInspectReview(reviewId);
+        }}
       />
     </div>
   );

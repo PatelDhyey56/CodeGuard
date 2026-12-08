@@ -1,18 +1,60 @@
 @import "tailwindcss";
 
+@theme {
+  /* Comfortable Obsidian-Navy Dark Surface Hierarchy (High Contrast & Low Eye Strain) */
+  --color-slate-950: #0b1220;
+  --color-slate-900: #131d33;
+  --color-slate-800: #1f2d47;
+  --color-slate-700: #334666;
+  --color-slate-600: #556987;
+
+  /* Crisp WCAG-Friendly Typography Contrast on Dark Surfaces */
+  --color-slate-500: #9baac2;
+  --color-slate-400: #bcc8dc;
+  --color-slate-300: #d6e0f0;
+  --color-slate-200: #e9eff8;
+  --color-slate-100: #f4f7fc;
+}
+
 @layer base {
+  html,
+  body {
+    background-color: #0b1220;
+    color: #e9eff8;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::placeholder {
+    color: #9baac2;
+    opacity: 0.9;
+  }
+
+  input,
+  select,
+  textarea {
+    color-scheme: dark;
+  }
+
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  button:focus-visible {
+    outline: 2px solid rgba(129, 140, 248, 0.7);
+    outline-offset: 1px;
+  }
+
   ::-webkit-scrollbar {
     width: 8px;
     height: 8px;
   }
   ::-webkit-scrollbar-track {
-    background: #090d16;
+    background: #0b1220;
   }
   ::-webkit-scrollbar-thumb {
-    background: #1e293b;
+    background: #2b3d5c;
     border-radius: 4px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: #334155;
+    background: #3f567d;
   }
 }

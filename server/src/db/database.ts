@@ -13,10 +13,13 @@ import {
   FindingCategory,
   FindingRecord,
   GitProvider,
+  IssueLifecycleSummary,
+  IssueTopicStatus,
   MajorProductionChange,
   MdRecommendationItem,
   ProductionVerdict,
   PublicSettingsDto,
+  RepoIssueTopicRecord,
   RepositoryPublicDto,
   RepositoryRecord,
   ReviewStatus,
@@ -55,7 +58,7 @@ function initializeSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS repositories (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
-      provider TEXT NOT NULL CHECK(provider IN ('github', 'gitlab')),
+      provider TEXT NOT NULL CHECK(provider IN ('github', 'gitlab', 'local')),
       url TEXT NOT NULL,
       owner TEXT NOT NULL,
       repo_name TEXT NOT NULL,
@@ -72,6 +75,8 @@ function initializeSchema(db: DatabaseSync): void {
       last_checked_commit_sha TEXT,
       last_review_status TEXT NOT NULL DEFAULT 'never',
       last_review_at TEXT,
+      local_has_git INTEGER NOT NULL DEFAULT 0,
+      local_snapshot_json TEXT NOT NULL DEFAULT 'null',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -178,16 +183,116 @@ function initializeSchema(db: DatabaseSync): void {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS repo_issue_topics (
+      id TEXT PRIMARY KEY,
+      repository_id TEXT NOT NULL,
+      scope_key TEXT NOT NULL,
+      topic_key TEXT NOT NULL,
+      rule_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      severity TEXT NOT NULL CHECK(severity IN ('critical', 'high', 'medium', 'low')),
+      category TEXT NOT NULL,
+      file_path TEXT NOT NULL,
+      line_number INTEGER,
+      recommendation TEXT NOT NULL DEFAULT '',
+      first_commit_sha TEXT NOT NULL,
+      last_commit_sha TEXT NOT NULL,
+      resolved_commit_sha TEXT,
+      status TEXT NOT NULL CHECK(status IN ('open', 'resolved')) DEFAULT 'open',
+      occurrences_count INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      resolved_at TEXT,
+      FOREIGN KEY (repository_id) REFERENCES repositories(id) ON DELETE CASCADE
+    );
+
     CREATE INDEX IF NOT EXISTS idx_reviews_repo_created ON code_reviews(repository_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_reviews_created ON code_reviews(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_findings_review ON findings(review_id);
     CREATE INDEX IF NOT EXISTS idx_findings_severity ON findings(severity, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_slack_review ON slack_notifications(review_id, sent_at DESC);
     CREATE INDEX IF NOT EXISTS idx_standards_lang ON coding_standards(language, is_default DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_issue_topics_unique ON repo_issue_topics(repository_id, scope_key, topic_key);
+    CREATE INDEX IF NOT EXISTS idx_issue_topics_status ON repo_issue_topics(repository_id, scope_key, status);
   `);
 
+  ensureRepositoriesSchema(db);
   ensureCodeReviewColumns(db);
   seedDefaultSettings(db);
+}
+
+function ensureRepositoriesSchema(db: DatabaseSync): void {
+  const tableRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='repositories'")
+    .get() as { sql?: string } | undefined;
+
+  if (tableRow?.sql && !tableRow.sql.includes("'local'")) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec('BEGIN TRANSACTION;');
+    try {
+      db.exec(`
+        CREATE TABLE repositories_new (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          provider TEXT NOT NULL CHECK(provider IN ('github', 'gitlab', 'local')),
+          url TEXT NOT NULL,
+          owner TEXT NOT NULL,
+          repo_name TEXT NOT NULL,
+          visibility TEXT NOT NULL CHECK(visibility IN ('public', 'private')),
+          default_branch TEXT NOT NULL DEFAULT 'main',
+          selected_branch TEXT,
+          auth_method TEXT NOT NULL CHECK(auth_method IN ('none', 'pat', 'oauth')),
+          encrypted_token TEXT,
+          token_scope_summary TEXT,
+          auto_review_enabled INTEGER NOT NULL DEFAULT 1,
+          slack_enabled INTEGER NOT NULL DEFAULT 1,
+          slack_channel_override TEXT,
+          webhook_secret TEXT NOT NULL,
+          last_checked_commit_sha TEXT,
+          last_review_status TEXT NOT NULL DEFAULT 'never',
+          last_review_at TEXT,
+          local_has_git INTEGER NOT NULL DEFAULT 0,
+          local_snapshot_json TEXT NOT NULL DEFAULT 'null',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        INSERT INTO repositories_new (
+          id, name, provider, url, owner, repo_name, visibility, default_branch, selected_branch,
+          auth_method, encrypted_token, token_scope_summary, auto_review_enabled, slack_enabled,
+          slack_channel_override, webhook_secret, last_checked_commit_sha, last_review_status,
+          last_review_at, created_at, updated_at
+        )
+        SELECT
+          id, name, provider, url, owner, repo_name, visibility, default_branch, selected_branch,
+          auth_method, encrypted_token, token_scope_summary, auto_review_enabled, slack_enabled,
+          slack_channel_override, webhook_secret, last_checked_commit_sha, last_review_status,
+          last_review_at, created_at, updated_at
+        FROM repositories;
+
+        DROP TABLE repositories;
+        ALTER TABLE repositories_new RENAME TO repositories;
+      `);
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+    return;
+  }
+
+  const columns = db.prepare('PRAGMA table_info(repositories)').all() as Array<{
+    name: string;
+  }>;
+  const existing = new Set(columns.map((c) => c.name));
+  if (!existing.has('local_has_git')) {
+    db.exec('ALTER TABLE repositories ADD COLUMN local_has_git INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!existing.has('local_snapshot_json')) {
+    db.exec("ALTER TABLE repositories ADD COLUMN local_snapshot_json TEXT NOT NULL DEFAULT 'null';");
+  }
 }
 
 function ensureCodeReviewColumns(db: DatabaseSync): void {
@@ -205,6 +310,7 @@ function ensureCodeReviewColumns(db: DatabaseSync): void {
     ['major_changes_json', "TEXT NOT NULL DEFAULT '[]'"],
     ['risk_breakdown_json', "TEXT NOT NULL DEFAULT 'null'"],
     ['applied_standards_json', "TEXT NOT NULL DEFAULT '[]'"],
+    ['issue_lifecycle_json', "TEXT NOT NULL DEFAULT 'null'"],
   ];
 
   for (const [col, definition] of migrations) {
@@ -277,6 +383,7 @@ function seedDefaultSettings(db: DatabaseSync): void {
     pollIntervalSeconds: String(envConfig.pollIntervalSeconds),
     riskScoringPolicyJson: JSON.stringify(DEFAULT_RISK_SCORING_POLICY),
     customRecommendationsJson: '[]',
+    defaultMdFolderPath: '',
   };
 
   const insertStmt = db.prepare(
@@ -301,7 +408,7 @@ export function getRuntimeSettings(): RuntimeSettings {
   return {
     aiProvider: (map.get('aiProvider') as AiProviderType) || 'builtin',
     aiApiKeyEncrypted: map.get('aiApiKeyEncrypted') || '',
-    aiModel: map.get('aiModel') || 'gpt-4o-mini',
+    aiModel: map.get('aiModel') || 'default',
     aiBaseUrl: map.get('aiBaseUrl') || '',
     slackWebhookUrlEncrypted: map.get('slackWebhookUrlEncrypted') || '',
     slackBotTokenEncrypted: map.get('slackBotTokenEncrypted') || '',
@@ -324,6 +431,7 @@ export function getRuntimeSettings(): RuntimeSettings {
       map.get('customRecommendationsJson') || '[]',
       []
     ),
+    defaultMdFolderPath: map.get('defaultMdFolderPath') || '',
   };
 }
 
@@ -354,6 +462,7 @@ export function getPublicSettings(): PublicSettingsDto {
     pollIntervalSeconds: s.pollIntervalSeconds,
     riskScoringPolicy: s.riskScoringPolicy,
     customRecommendations: s.customRecommendations,
+    defaultMdFolderPath: s.defaultMdFolderPath,
   };
 }
 
@@ -375,6 +484,7 @@ export function updateSettings(updates: {
   pollIntervalSeconds?: number;
   riskScoringPolicy?: Partial<RiskScoringPolicy>;
   customRecommendations?: MdRecommendationItem[];
+  defaultMdFolderPath?: string;
 }): PublicSettingsDto {
   const db = getDb();
   const now = new Date().toISOString();
@@ -446,6 +556,9 @@ export function updateSettings(updates: {
       now
     );
   }
+  if (updates.defaultMdFolderPath !== undefined) {
+    upsert.run('defaultMdFolderPath', updates.defaultMdFolderPath.trim(), now);
+  }
 
   return getPublicSettings();
 }
@@ -471,6 +584,8 @@ function mapRepoRow(row: Record<string, unknown>): RepositoryRecord {
     lastCheckedCommitSha: row.last_checked_commit_sha ? String(row.last_checked_commit_sha) : null,
     lastReviewStatus: row.last_review_status as RepositoryRecord['lastReviewStatus'],
     lastReviewAt: row.last_review_at ? String(row.last_review_at) : null,
+    localHasGit: Boolean(row.local_has_git),
+    localSnapshotJson: String(row.local_snapshot_json || 'null'),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
@@ -483,20 +598,45 @@ export function toPublicRepoDto(repo: RepositoryRecord): RepositoryPublicDto {
       `SELECT
         COUNT(*) as total_reviews,
         COALESCE(SUM(CASE WHEN status = 'completed' THEN critical_count ELSE 0 END), 0) as crit_sum,
-        COALESCE(SUM(CASE WHEN status = 'completed' THEN high_count ELSE 0 END), 0) as high_sum
+        COALESCE(SUM(CASE WHEN status = 'completed' THEN high_count ELSE 0 END), 0) as high_sum,
+        COALESCE(SUM(CASE WHEN issue_lifecycle_json != 'null' THEN 1 ELSE 0 END), 0) as lifecycle_count
       FROM code_reviews WHERE repository_id = ?`
     )
-    .get(repo.id) as { total_reviews: number; crit_sum: number; high_sum: number };
+    .get(repo.id) as {
+    total_reviews: number;
+    crit_sum: number;
+    high_sum: number;
+    lifecycle_count: number;
+  };
 
-  const { encryptedToken, webhookSecret: _ws, ...rest } = repo;
+  const topicStats = db
+    .prepare(
+      `SELECT
+        COUNT(*) as open_total,
+        COALESCE(SUM(CASE WHEN severity = 'critical' THEN 1 ELSE 0 END), 0) as open_crit,
+        COALESCE(SUM(CASE WHEN severity = 'high' THEN 1 ELSE 0 END), 0) as open_high
+      FROM repo_issue_topics WHERE repository_id = ? AND status = 'open'`
+    )
+    .get(repo.id) as { open_total: number; open_crit: number; open_high: number };
+
+  const useTopicCounts = Number(stats.lifecycle_count || 0) > 0;
+  const { encryptedToken, webhookSecret: _ws, localSnapshotJson: _ls, ...rest } = repo;
   return {
     ...rest,
     hasToken: Boolean(encryptedToken),
     activeBranch: repo.selectedBranch || repo.defaultBranch,
-    webhookUrl: `${envConfig.apiBaseUrl}/api/webhooks/${repo.provider}/${repo.id}`,
+    webhookUrl:
+      repo.provider === 'local'
+        ? ''
+        : `${envConfig.apiBaseUrl}/api/webhooks/${repo.provider}/${repo.id}`,
     totalReviews: Number(stats.total_reviews || 0),
-    openCriticalCount: Number(stats.crit_sum || 0),
-    openHighCount: Number(stats.high_sum || 0),
+    openCriticalCount: useTopicCounts
+      ? Number(topicStats.open_crit || 0)
+      : Number(stats.crit_sum || 0),
+    openHighCount: useTopicCounts
+      ? Number(topicStats.open_high || 0)
+      : Number(stats.high_sum || 0),
+    activeOpenIssuesCount: Number(topicStats.open_total || 0),
   };
 }
 
@@ -539,6 +679,7 @@ export function createRepository(input: {
   autoReviewEnabled: boolean;
   slackEnabled: boolean;
   slackChannelOverride?: string | null;
+  localHasGit?: boolean;
 }): RepositoryRecord {
   const db = getDb();
   const now = new Date().toISOString();
@@ -550,8 +691,8 @@ export function createRepository(input: {
     `INSERT INTO repositories (
       id, name, provider, url, owner, repo_name, visibility, default_branch, selected_branch,
       auth_method, encrypted_token, token_scope_summary, auto_review_enabled, slack_enabled,
-      slack_channel_override, webhook_secret, last_review_status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'never', ?, ?)`
+      slack_channel_override, webhook_secret, last_review_status, local_has_git, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'never', ?, ?, ?)`
   ).run(
     id,
     input.name,
@@ -569,6 +710,7 @@ export function createRepository(input: {
     input.slackEnabled ? 1 : 0,
     input.slackChannelOverride || null,
     webhookSecret,
+    input.localHasGit ? 1 : 0,
     now,
     now
   );
@@ -580,6 +722,9 @@ export function updateRepository(
   id: string,
   updates: Partial<{
     name: string;
+    url: string;
+    owner: string;
+    repoName: string;
     visibility: 'public' | 'private';
     defaultBranch: string;
     selectedBranch: string | null;
@@ -592,6 +737,8 @@ export function updateRepository(
     lastCheckedCommitSha: string | null;
     lastReviewStatus: 'never' | 'completed' | 'failed' | 'running';
     lastReviewAt: string | null;
+    localHasGit: boolean;
+    localSnapshotJson: string;
   }>
 ): RepositoryRecord | null {
   const existing = getRepositoryById(id);
@@ -610,6 +757,9 @@ export function updateRepository(
   db.prepare(
     `UPDATE repositories SET
       name = ?,
+      url = ?,
+      owner = ?,
+      repo_name = ?,
       visibility = ?,
       default_branch = ?,
       selected_branch = ?,
@@ -622,10 +772,15 @@ export function updateRepository(
       last_checked_commit_sha = ?,
       last_review_status = ?,
       last_review_at = ?,
+      local_has_git = ?,
+      local_snapshot_json = ?,
       updated_at = ?
     WHERE id = ?`
   ).run(
     updates.name ?? existing.name,
+    updates.url ?? existing.url,
+    updates.owner ?? existing.owner,
+    updates.repoName ?? existing.repoName,
     updates.visibility ?? existing.visibility,
     updates.defaultBranch ?? existing.defaultBranch,
     updates.selectedBranch !== undefined ? updates.selectedBranch : existing.selectedBranch,
@@ -656,6 +811,16 @@ export function updateRepository(
       : existing.lastCheckedCommitSha,
     updates.lastReviewStatus ?? existing.lastReviewStatus,
     updates.lastReviewAt !== undefined ? updates.lastReviewAt : existing.lastReviewAt,
+    updates.localHasGit !== undefined
+      ? updates.localHasGit
+        ? 1
+        : 0
+      : existing.localHasGit
+      ? 1
+      : 0,
+    updates.localSnapshotJson !== undefined
+      ? updates.localSnapshotJson
+      : existing.localSnapshotJson,
     now,
     id
   );
@@ -742,6 +907,7 @@ export function completeCodeReview(
     majorChanges?: MajorProductionChange[];
     riskBreakdown?: RiskScoreBreakdown | null;
     appliedStandards?: AppliedCodingStandard[];
+    issueLifecycle?: IssueLifecycleSummary | null;
     errorMessage?: string | null;
     durationMs: number;
   }
@@ -768,6 +934,7 @@ export function completeCodeReview(
       major_changes_json = ?,
       risk_breakdown_json = ?,
       applied_standards_json = ?,
+      issue_lifecycle_json = ?,
       error_message = ?,
       duration_ms = ?,
       completed_at = ?
@@ -790,6 +957,7 @@ export function completeCodeReview(
     JSON.stringify(data.majorChanges || []),
     JSON.stringify(data.riskBreakdown || null),
     JSON.stringify(data.appliedStandards || []),
+    JSON.stringify(data.issueLifecycle ?? null),
     data.errorMessage || null,
     data.durationMs,
     now,
@@ -938,6 +1106,7 @@ function mapReviewRow(row: Record<string, unknown>): CodeReviewRecord {
     majorChangesJson: String(row.major_changes_json || '[]'),
     riskBreakdownJson: String(row.risk_breakdown_json || 'null'),
     appliedStandardsJson: String(row.applied_standards_json || '[]'),
+    issueLifecycleJson: String(row.issue_lifecycle_json || 'null'),
     errorMessage: row.error_message ? String(row.error_message) : null,
     durationMs: row.duration_ms !== null ? Number(row.duration_ms) : null,
     createdAt: String(row.created_at),
@@ -1041,10 +1210,15 @@ export function listCodeReviews(filters?: {
       majorChangesJson,
       riskBreakdownJson: _rb,
       appliedStandardsJson,
+      issueLifecycleJson,
       ...rest
     } = base;
     const majorChanges = safeJsonParse<MajorProductionChange[]>(majorChangesJson, []);
     const appliedStandards = safeJsonParse<AppliedCodingStandard[]>(appliedStandardsJson, []);
+    const issueLifecycle = safeJsonParse<IssueLifecycleSummary | null>(
+      issueLifecycleJson,
+      null
+    );
     return {
       ...rest,
       repositoryName: String(row.repo_name),
@@ -1052,6 +1226,7 @@ export function listCodeReviews(filters?: {
       slackStatus: row.slack_status ? (row.slack_status as SlackDeliveryStatus) : null,
       majorChangesCount: majorChanges.length,
       appliedStandardsCount: appliedStandards.length,
+      issueLifecycle,
     };
   });
 }
@@ -1077,6 +1252,10 @@ export function getCodeReviewDetail(reviewId: string): CodeReviewDetailDto | nul
   const appliedStandards = safeJsonParse<AppliedCodingStandard[]>(
     base.appliedStandardsJson,
     []
+  );
+  const issueLifecycle = safeJsonParse<IssueLifecycleSummary | null>(
+    base.issueLifecycleJson,
+    null
   );
 
   const findingRows = db
@@ -1115,6 +1294,7 @@ export function getCodeReviewDetail(reviewId: string): CodeReviewDetailDto | nul
     majorChangesJson: _mj,
     riskBreakdownJson: _rb,
     appliedStandardsJson: _as,
+    issueLifecycleJson: _il,
     ...rest
   } = base;
   return {
@@ -1129,6 +1309,7 @@ export function getCodeReviewDetail(reviewId: string): CodeReviewDetailDto | nul
     majorChanges,
     riskBreakdown,
     appliedStandards,
+    issueLifecycle,
     findings: findingRows.map(mapFindingRow),
     slackLogs,
   };
@@ -1677,4 +1858,209 @@ export function deleteCodingStandard(id: string): boolean {
   const db = getDb();
   const res = db.prepare('DELETE FROM coding_standards WHERE id = ?').run(id);
   return Number(res.changes) > 0;
+}
+
+function mapIssueTopicRow(row: Record<string, unknown>): RepoIssueTopicRecord {
+  return {
+    id: String(row.id),
+    repositoryId: String(row.repository_id),
+    scopeKey: String(row.scope_key),
+    topicKey: String(row.topic_key),
+    ruleId: String(row.rule_id),
+    title: String(row.title),
+    severity: row.severity as SeverityLevel,
+    category: row.category as FindingCategory,
+    filePath: String(row.file_path),
+    lineNumber: row.line_number !== null ? Number(row.line_number) : null,
+    recommendation: String(row.recommendation || ''),
+    firstCommitSha: String(row.first_commit_sha),
+    lastCommitSha: String(row.last_commit_sha),
+    resolvedCommitSha: row.resolved_commit_sha ? String(row.resolved_commit_sha) : null,
+    status: (row.status === 'resolved' ? 'resolved' : 'open') as IssueTopicStatus,
+    occurrencesCount: Number(row.occurrences_count || 1),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+    resolvedAt: row.resolved_at ? String(row.resolved_at) : null,
+  };
+}
+
+export function listRepoIssueTopics(
+  repositoryId: string,
+  options?: { scopeKey?: string; status?: IssueTopicStatus }
+): RepoIssueTopicRecord[] {
+  const db = getDb();
+  const clauses = ['repository_id = ?'];
+  const params: Array<string> = [repositoryId];
+
+  if (options?.scopeKey) {
+    clauses.push('scope_key = ?');
+    params.push(options.scopeKey);
+  }
+  if (options?.status) {
+    clauses.push('status = ?');
+    params.push(options.status);
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT * FROM repo_issue_topics WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC`
+    )
+    .all(...params) as Array<Record<string, unknown>>;
+
+  return rows.map(mapIssueTopicRow);
+}
+
+export function findLatestCompletedReviewForScope(
+  repositoryId: string,
+  reviewType: ReviewType,
+  branch: string,
+  baseBranch?: string | null,
+  targetBranch?: string | null
+): CodeReviewRecord | null {
+  const db = getDb();
+  let row: Record<string, unknown> | undefined;
+
+  if (reviewType === 'branch_diff' && baseBranch && targetBranch) {
+    row = db
+      .prepare(
+        `SELECT * FROM code_reviews
+         WHERE repository_id = ? AND review_type = 'branch_diff'
+           AND base_branch = ? AND target_branch = ? AND status = 'completed'
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(repositoryId, baseBranch, targetBranch) as Record<string, unknown> | undefined;
+  } else {
+    row = db
+      .prepare(
+        `SELECT * FROM code_reviews
+         WHERE repository_id = ? AND review_type = 'commit'
+           AND branch = ? AND status = 'completed'
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(repositoryId, branch) as Record<string, unknown> | undefined;
+  }
+
+  return row ? mapReviewRow(row) : null;
+}
+
+export function upsertOpenRepoIssueTopic(input: {
+  repositoryId: string;
+  scopeKey: string;
+  topicKey: string;
+  ruleId: string;
+  title: string;
+  severity: SeverityLevel;
+  category: FindingCategory;
+  filePath: string;
+  lineNumber: number | null;
+  recommendation: string;
+  commitSha: string;
+}): { record: RepoIssueTopicRecord; isNewlyCreated: boolean } {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const existing = db
+    .prepare(
+      `SELECT * FROM repo_issue_topics
+       WHERE repository_id = ? AND scope_key = ? AND topic_key = ?`
+    )
+    .get(input.repositoryId, input.scopeKey, input.topicKey) as
+    | Record<string, unknown>
+    | undefined;
+
+  if (existing) {
+    const wasResolved = existing.status === 'resolved';
+    const nextOccurrences = wasResolved ? 1 : Number(existing.occurrences_count || 1) + 1;
+    db.prepare(
+      `UPDATE repo_issue_topics SET
+        rule_id = ?,
+        title = ?,
+        severity = ?,
+        category = ?,
+        file_path = ?,
+        line_number = ?,
+        recommendation = ?,
+        first_commit_sha = ?,
+        last_commit_sha = ?,
+        resolved_commit_sha = NULL,
+        status = 'open',
+        occurrences_count = ?,
+        updated_at = ?,
+        resolved_at = NULL
+      WHERE id = ?`
+    ).run(
+      input.ruleId,
+      input.title,
+      input.severity,
+      input.category,
+      input.filePath,
+      input.lineNumber,
+      input.recommendation,
+      wasResolved ? input.commitSha : String(existing.first_commit_sha),
+      input.commitSha,
+      nextOccurrences,
+      now,
+      String(existing.id)
+    );
+
+    const updated = db
+      .prepare('SELECT * FROM repo_issue_topics WHERE id = ?')
+      .get(String(existing.id)) as Record<string, unknown>;
+    return { record: mapIssueTopicRow(updated), isNewlyCreated: wasResolved };
+  }
+
+  const id = crypto.randomUUID();
+  db.prepare(
+    `INSERT INTO repo_issue_topics (
+      id, repository_id, scope_key, topic_key, rule_id, title, severity, category,
+      file_path, line_number, recommendation, first_commit_sha, last_commit_sha,
+      resolved_commit_sha, status, occurrences_count, created_at, updated_at, resolved_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'open', 1, ?, ?, NULL)`
+  ).run(
+    id,
+    input.repositoryId,
+    input.scopeKey,
+    input.topicKey,
+    input.ruleId,
+    input.title,
+    input.severity,
+    input.category,
+    input.filePath,
+    input.lineNumber,
+    input.recommendation,
+    input.commitSha,
+    input.commitSha,
+    now,
+    now
+  );
+
+  const inserted = db
+    .prepare('SELECT * FROM repo_issue_topics WHERE id = ?')
+    .get(id) as Record<string, unknown>;
+  return { record: mapIssueTopicRow(inserted), isNewlyCreated: true };
+}
+
+export function resolveRepoIssueTopicsByIds(
+  topicIds: string[],
+  resolvedCommitSha: string
+): RepoIssueTopicRecord[] {
+  if (topicIds.length === 0) return [];
+  const db = getDb();
+  const now = new Date().toISOString();
+  const updateStmt = db.prepare(
+    `UPDATE repo_issue_topics SET
+      status = 'resolved',
+      resolved_commit_sha = ?,
+      resolved_at = ?,
+      updated_at = ?
+    WHERE id = ? AND status = 'open'`
+  );
+  const selectStmt = db.prepare('SELECT * FROM repo_issue_topics WHERE id = ?');
+
+  const resolved: RepoIssueTopicRecord[] = [];
+  for (const id of topicIds) {
+    updateStmt.run(resolvedCommitSha, now, now, id);
+    const row = selectStmt.get(id) as Record<string, unknown> | undefined;
+    if (row) resolved.push(mapIssueTopicRow(row));
+  }
+  return resolved;
 }

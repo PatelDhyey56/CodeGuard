@@ -2,6 +2,7 @@ import {
   AlertOctagon,
   AlertTriangle,
   CheckCircle2,
+  FolderOpen,
   GitBranch,
   Info,
   ShieldAlert,
@@ -61,6 +62,14 @@ export function VerdictBadge({ verdict }: { verdict: ProductionVerdict }) {
 }
 
 export function ProviderBadge({ provider }: { provider: GitProvider }) {
+  if (provider === 'local') {
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium border bg-emerald-950/50 text-emerald-300 border-emerald-800/60">
+        <FolderOpen className="w-3 h-3" />
+        Local Folder
+      </span>
+    );
+  }
   return (
     <span
       className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium border ${
@@ -94,7 +103,7 @@ export function ReviewStatusBadge({ status }: { status: ReviewStatus }) {
 export function SlackStatusBadge({ status }: { status: SlackDeliveryStatus | null }) {
   if (!status) {
     return (
-      <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium bg-slate-800 text-slate-400 border border-slate-700">
+      <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium bg-slate-800 text-slate-200 border border-slate-600">
         NOT SENT
       </span>
     );

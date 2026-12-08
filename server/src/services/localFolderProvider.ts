@@ -1,0 +1,757 @@
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import envConfig from '../config/env.js';
+import {
+  BranchCommitSummary,
+  CommitComparisonData,
+  DiffFile,
+  DiffHunk,
+  DiffLine,
+  RepositoryRecord,
+} from '../types/index.js';
+import { parseUnifiedPatch } from './gitProvider.js';
+
+const execFileAsync = promisify(execFile);
+
+const IGNORED_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'build',
+  '.next',
+  '.nuxt',
+  'coverage',
+  '.cache',
+  '__pycache__',
+  '.venv',
+  'venv',
+  'target',
+  'vendor',
+  '.turbo',
+  '.svelte-kit',
+]);
+
+const BINARY_EXT_PATTERN =
+  /\.(png|jpe?g|gif|webp|bmp|ico|svgz|pdf|zip|tar|gz|bz2|7z|rar|woff2?|ttf|eot|otf|mp3|mp4|wav|avi|mov|exe|dll|so|dylib|bin|db|db-shm|db-wal|sqlite|pyc|class|jar)$/i;
+
+const MAX_SCAN_FILES = 350;
+const MAX_FILE_BYTES = 120 * 1024;
+const MAX_SNAPSHOT_TOTAL_BYTES = 2 * 1024 * 1024;
+
+export interface LocalFolderInspection {
+  ok: boolean;
+  resolvedPath: string;
+  folderName: string;
+  hasGit: boolean;
+  defaultBranch: string;
+  branches: string[];
+  fileCount: number;
+  scopeSummary: string;
+}
+
+async function runGit(cwd: string, args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync('git', args, {
+    cwd,
+    maxBuffer: 15 * 1024 * 1024,
+  });
+  return stdout;
+}
+
+export async function assertLocalDirectory(rawPath: string): Promise<string> {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    throw new Error('Local folder path is required.');
+  }
+  const resolved = path.resolve(trimmed);
+  let stat;
+  try {
+    stat = await fs.stat(resolved);
+  } catch {
+    throw new Error(`Local folder does not exist: "${resolved}"`);
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`Path is not a directory: "${resolved}"`);
+  }
+  return resolved;
+}
+
+export async function detectGitInFolder(folderPath: string): Promise<boolean> {
+  try {
+    // Require a direct .git entry in folderPath so uploaded/non-git folders do not inherit an ancestor repo
+    await fs.access(path.join(folderPath, '.git'));
+    const out = await runGit(folderPath, ['rev-parse', '--is-inside-work-tree']);
+    return out.trim() === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export async function collectFolderTextFiles(
+  rootDir: string
+): Promise<Record<string, string>> {
+  const files: Record<string, string> = {};
+  let totalBytes = 0;
+
+  async function walk(currentDir: string): Promise<void> {
+    if (Object.keys(files).length >= MAX_SCAN_FILES) return;
+    const entries = await fs.readdir(currentDir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const entry of entries) {
+      if (Object.keys(files).length >= MAX_SCAN_FILES) break;
+      if (entry.isSymbolicLink()) continue;
+
+      const fullPath = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        if (IGNORED_DIRS.has(entry.name)) continue;
+        await walk(fullPath);
+      } else if (entry.isFile()) {
+        if (BINARY_EXT_PATTERN.test(entry.name)) continue;
+        try {
+          const st = await fs.stat(fullPath);
+          if (st.size > MAX_FILE_BYTES) continue;
+          if (totalBytes + st.size > MAX_SNAPSHOT_TOTAL_BYTES) continue;
+
+          const buf = await fs.readFile(fullPath);
+          // Skip binary files containing null bytes
+          if (buf.includes(0)) continue;
+
+          const rel = path.relative(rootDir, fullPath).split(path.sep).join('/');
+          files[rel] = buf.toString('utf8');
+          totalBytes += buf.length;
+        } catch {
+          // Ignore unreadable files
+        }
+      }
+    }
+  }
+
+  await walk(rootDir);
+  return files;
+}
+
+export function parseGitRawDiffToFiles(rawDiff: string): DiffFile[] {
+  if (!rawDiff.trim()) return [];
+  const fileSections = rawDiff.split(/^diff --git /m).filter((s) => s.trim().length > 0);
+  const diffFiles: DiffFile[] = [];
+
+  for (const section of fileSections) {
+    const lines = section.split('\n');
+    const headerLine = lines[0] || '';
+    const headerMatch = headerLine.match(/^a\/(.+?)\s+b\/(.+)$/);
+
+    let oldPath = headerMatch ? headerMatch[1] : '';
+    let newPath = headerMatch ? headerMatch[2] : '';
+
+    let status: DiffFile['status'] = 'modified';
+    let hunkStartIndex = -1;
+
+    for (let i = 1; i < lines.length; i += 1) {
+      const l = lines[i];
+      if (l.startsWith('new file mode')) status = 'added';
+      else if (l.startsWith('deleted file mode')) status = 'removed';
+      else if (l.startsWith('rename from ')) {
+        status = 'renamed';
+        oldPath = l.slice('rename from '.length).trim();
+      } else if (l.startsWith('rename to ')) {
+        newPath = l.slice('rename to '.length).trim();
+      } else if (l.startsWith('--- ')) {
+        const p = l.slice(4).trim();
+        if (p !== '/dev/null' && p.startsWith('a/')) oldPath = p.slice(2);
+      } else if (l.startsWith('+++ ')) {
+        const p = l.slice(4).trim();
+        if (p !== '/dev/null' && p.startsWith('b/')) newPath = p.slice(2);
+      } else if (l.startsWith('@@ ')) {
+        hunkStartIndex = i;
+        break;
+      }
+    }
+
+    const patch = hunkStartIndex >= 0 ? lines.slice(hunkStartIndex).join('\n') : '';
+    const parsedPatch = parseUnifiedPatch(patch);
+    const filename = newPath || oldPath || 'unknown';
+
+    diffFiles.push({
+      filename,
+      previousFilename: status === 'renamed' && oldPath ? oldPath : undefined,
+      status,
+      additions: parsedPatch.additions,
+      deletions: parsedPatch.deletions,
+      patch,
+      hunks: parsedPatch.hunks,
+    });
+  }
+
+  return diffFiles;
+}
+
+function buildTextFileDiff(
+  filename: string,
+  oldText: string | undefined,
+  newText: string | undefined
+): DiffFile | null {
+  if (oldText === newText) return null;
+
+  if (oldText === undefined && newText !== undefined) {
+    const newLines = newText.split(/\r?\n/);
+    const diffLines: DiffLine[] = newLines.map((content, idx) => ({
+      type: 'add',
+      oldLineNumber: null,
+      newLineNumber: idx + 1,
+      content,
+    }));
+    const header = `@@ -0,0 +1,${newLines.length} @@`;
+    const patch = [header, ...newLines.map((l) => `+${l}`)].join('\n');
+    return {
+      filename,
+      status: 'added',
+      additions: newLines.length,
+      deletions: 0,
+      patch,
+      hunks: [
+        {
+          header,
+          oldStart: 0,
+          oldLines: 0,
+          newStart: 1,
+          newLines: newLines.length,
+          lines: diffLines,
+        },
+      ],
+    };
+  }
+
+  if (oldText !== undefined && newText === undefined) {
+    const oldLines = oldText.split(/\r?\n/);
+    const diffLines: DiffLine[] = oldLines.map((content, idx) => ({
+      type: 'del',
+      oldLineNumber: idx + 1,
+      newLineNumber: null,
+      content,
+    }));
+    const header = `@@ -1,${oldLines.length} +0,0 @@`;
+    const patch = [header, ...oldLines.map((l) => `-${l}`)].join('\n');
+    return {
+      filename,
+      status: 'removed',
+      additions: 0,
+      deletions: oldLines.length,
+      patch,
+      hunks: [
+        {
+          header,
+          oldStart: 1,
+          oldLines: oldLines.length,
+          newStart: 0,
+          newLines: 0,
+          lines: diffLines,
+        },
+      ],
+    };
+  }
+
+  // Modified file: trim shared prefix/suffix to build compact hunk
+  const oldLines = (oldText || '').split(/\r?\n/);
+  const newLines = (newText || '').split(/\r?\n/);
+  let start = 0;
+  while (
+    start < oldLines.length &&
+    start < newLines.length &&
+    oldLines[start] === newLines[start]
+  ) {
+    start += 1;
+  }
+
+  let oldEnd = oldLines.length - 1;
+  let newEnd = newLines.length - 1;
+  while (oldEnd >= start && newEnd >= start && oldLines[oldEnd] === newLines[newEnd]) {
+    oldEnd -= 1;
+    newEnd -= 1;
+  }
+
+  const contextBeforeStart = Math.max(0, start - 2);
+  const contextAfterOldEnd = Math.min(oldLines.length - 1, oldEnd + 2);
+  const contextAfterNewEnd = Math.min(newLines.length - 1, newEnd + 2);
+
+  const hunkLines: DiffLine[] = [];
+  const patchLines: string[] = [];
+
+  for (let i = contextBeforeStart; i < start; i += 1) {
+    hunkLines.push({
+      type: 'context',
+      oldLineNumber: i + 1,
+      newLineNumber: i + 1,
+      content: oldLines[i],
+    });
+    patchLines.push(` ${oldLines[i]}`);
+  }
+
+  let additions = 0;
+  let deletions = 0;
+
+  for (let i = start; i <= oldEnd; i += 1) {
+    deletions += 1;
+    hunkLines.push({
+      type: 'del',
+      oldLineNumber: i + 1,
+      newLineNumber: null,
+      content: oldLines[i],
+    });
+    patchLines.push(`-${oldLines[i]}`);
+  }
+
+  for (let i = start; i <= newEnd; i += 1) {
+    additions += 1;
+    hunkLines.push({
+      type: 'add',
+      oldLineNumber: null,
+      newLineNumber: i + 1,
+      content: newLines[i],
+    });
+    patchLines.push(`+${newLines[i]}`);
+  }
+
+  for (let i = oldEnd + 1, j = newEnd + 1; i <= contextAfterOldEnd && j <= contextAfterNewEnd; i += 1, j += 1) {
+    hunkLines.push({
+      type: 'context',
+      oldLineNumber: i + 1,
+      newLineNumber: j + 1,
+      content: newLines[j],
+    });
+    patchLines.push(` ${newLines[j]}`);
+  }
+
+  const oldSpan = contextAfterOldEnd - contextBeforeStart + 1;
+  const newSpan = contextAfterNewEnd - contextBeforeStart + 1;
+  const header = `@@ -${contextBeforeStart + 1},${Math.max(0, oldSpan)} +${
+    contextBeforeStart + 1
+  },${Math.max(0, newSpan)} @@`;
+  const patch = [header, ...patchLines].join('\n');
+
+  const hunk: DiffHunk = {
+    header,
+    oldStart: contextBeforeStart + 1,
+    oldLines: Math.max(0, oldSpan),
+    newStart: contextBeforeStart + 1,
+    newLines: Math.max(0, newSpan),
+    lines: hunkLines,
+  };
+
+  return {
+    filename,
+    status: 'modified',
+    additions,
+    deletions,
+    patch,
+    hunks: [hunk],
+  };
+}
+
+export function buildFilesystemSnapshotComparison(
+  previousFiles: Record<string, string> | null,
+  currentFiles: Record<string, string>,
+  label = 'filesystem',
+  messageOverride?: string
+): CommitComparisonData {
+  const allPaths = Array.from(
+    new Set([...Object.keys(previousFiles || {}), ...Object.keys(currentFiles)])
+  ).sort();
+
+  const diffFiles: DiffFile[] = [];
+  for (const filePath of allPaths) {
+    const oldContent = previousFiles ? previousFiles[filePath] : undefined;
+    const newContent = currentFiles[filePath];
+    const diff = buildTextFileDiff(filePath, oldContent, newContent);
+    if (diff) diffFiles.push(diff);
+  }
+
+  const totalAdditions = diffFiles.reduce((s, f) => s + f.additions, 0);
+  const totalDeletions = diffFiles.reduce((s, f) => s + f.deletions, 0);
+
+  const hash = crypto
+    .createHash('sha1')
+    .update(JSON.stringify(Object.keys(currentFiles).map((k) => [k, currentFiles[k].length])))
+    .digest('hex');
+
+  return {
+    comparisonType: previousFiles ? 'branch_diff' : 'commit',
+    branch: label,
+    baseBranch: previousFiles ? 'previous-snapshot' : null,
+    targetBranch: previousFiles ? 'current-folder' : null,
+    commitsCount: 1,
+    commitSha: hash,
+    parentCommitSha: previousFiles ? 'snapshot' : null,
+    commitMessage:
+      messageOverride ||
+      (previousFiles
+        ? `Local folder snapshot diff (${diffFiles.length} file(s) changed)`
+        : `Initial local folder scan (${Object.keys(currentFiles).length} file(s))`),
+    commitAuthor: 'Local Filesystem',
+    commitAuthorEmail: null,
+    committedAt: new Date().toISOString(),
+    compareUrl: null,
+    files: diffFiles,
+    totalAdditions,
+    totalDeletions,
+  };
+}
+
+export async function testLocalFolderConnection(
+  folderPath: string
+): Promise<LocalFolderInspection> {
+  const resolvedPath = await assertLocalDirectory(folderPath);
+  const folderName = path.basename(resolvedPath) || 'local-folder';
+  const hasGit = await detectGitInFolder(resolvedPath);
+
+  if (hasGit) {
+    let defaultBranch = 'main';
+    try {
+      const head = (await runGit(resolvedPath, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
+      if (head && head !== 'HEAD') defaultBranch = head;
+    } catch {
+      // ignore empty git repo
+    }
+
+    let branches: string[] = [];
+    try {
+      const out = await runGit(resolvedPath, [
+        'for-each-ref',
+        '--format=%(refname:short)',
+        'refs/heads/',
+      ]);
+      branches = out
+        .split(/\r?\n/)
+        .map((b) => b.trim())
+        .filter(Boolean);
+    } catch {
+      branches = [];
+    }
+    if (branches.length === 0 && defaultBranch) {
+      branches = [defaultBranch];
+    }
+
+    return {
+      ok: true,
+      resolvedPath,
+      folderName,
+      hasGit: true,
+      defaultBranch,
+      branches,
+      fileCount: 0,
+      scopeSummary: `Local Git Folder (${branches.length} branch${branches.length === 1 ? '' : 'es'})`,
+    };
+  }
+
+  const files = await collectFolderTextFiles(resolvedPath);
+  const fileCount = Object.keys(files).length;
+
+  return {
+    ok: true,
+    resolvedPath,
+    folderName,
+    hasGit: false,
+    defaultBranch: 'filesystem',
+    branches: ['filesystem'],
+    fileCount,
+    scopeSummary: `Local Non-Git Folder (${fileCount} scannable file${fileCount === 1 ? '' : 's'})`,
+  };
+}
+
+export async function fetchLocalBranches(repo: RepositoryRecord): Promise<string[]> {
+  const info = await testLocalFolderConnection(repo.url);
+  return info.branches;
+}
+
+export async function fetchLocalLatestComparison(
+  repo: RepositoryRecord,
+  branchOverride?: string
+): Promise<{
+  comparison: CommitComparisonData;
+  nextSnapshotJson?: string;
+  detectedHasGit: boolean;
+}> {
+  const folderPath = await assertLocalDirectory(repo.url);
+  const hasGit = await detectGitInFolder(folderPath);
+
+  if (hasGit) {
+    const branch = branchOverride || repo.selectedBranch || repo.defaultBranch || 'HEAD';
+    let logOut = '';
+    try {
+      logOut = await runGit(folderPath, [
+        'log',
+        '-n',
+        '1',
+        '--format=%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%s',
+        branch,
+      ]);
+    } catch {
+      // Git repo might have 0 commits yet — fallback to filesystem scan
+      const currentFiles = await collectFolderTextFiles(folderPath);
+      const prev = parseSnapshot(repo.localSnapshotJson);
+      return {
+        comparison: buildFilesystemSnapshotComparison(prev, currentFiles, branch),
+        nextSnapshotJson: JSON.stringify(currentFiles),
+        detectedHasGit: true,
+      };
+    }
+
+    const parts = logOut.trim().split('\x1f');
+    const commitSha = parts[0] || '';
+    if (!commitSha) {
+      const currentFiles = await collectFolderTextFiles(folderPath);
+      const prev = parseSnapshot(repo.localSnapshotJson);
+      return {
+        comparison: buildFilesystemSnapshotComparison(prev, currentFiles, branch),
+        nextSnapshotJson: JSON.stringify(currentFiles),
+        detectedHasGit: true,
+      };
+    }
+
+    const parentCommitSha = (parts[1] || '').split(/\s+/).filter(Boolean)[0] || null;
+    const commitAuthor = parts[2] || 'Local Author';
+    const commitAuthorEmail = parts[3] || null;
+    const committedAt = parts[4] || new Date().toISOString();
+    const commitMessage = parts[5] || `Local commit ${commitSha.slice(0, 7)}`;
+
+    const rawDiff = parentCommitSha
+      ? await runGit(folderPath, ['diff', '--unified=3', parentCommitSha, commitSha])
+      : await runGit(folderPath, ['show', '--format=', '--unified=3', commitSha]);
+
+    const files = parseGitRawDiffToFiles(rawDiff);
+    const totalAdditions = files.reduce((s, f) => s + f.additions, 0);
+    const totalDeletions = files.reduce((s, f) => s + f.deletions, 0);
+
+    return {
+      detectedHasGit: true,
+      comparison: {
+        comparisonType: 'commit',
+        branch,
+        commitSha,
+        parentCommitSha,
+        commitMessage,
+        commitAuthor,
+        commitAuthorEmail,
+        committedAt,
+        compareUrl: null,
+        files,
+        totalAdditions,
+        totalDeletions,
+      },
+    };
+  }
+
+  // Non-Git local folder snapshot scan
+  const currentFiles = await collectFolderTextFiles(folderPath);
+  const prevSnapshot = parseSnapshot(repo.localSnapshotJson);
+  const comparison = buildFilesystemSnapshotComparison(
+    prevSnapshot,
+    currentFiles,
+    'filesystem'
+  );
+
+  return {
+    detectedHasGit: false,
+    comparison,
+    nextSnapshotJson: JSON.stringify(currentFiles),
+  };
+}
+
+export async function fetchLocalBranchComparison(
+  repo: RepositoryRecord,
+  baseBranch: string,
+  targetBranch: string
+): Promise<CommitComparisonData> {
+  const folderPath = await assertLocalDirectory(repo.url);
+  const base = baseBranch.trim();
+  const target = targetBranch.trim();
+
+  if (!base || !target) {
+    throw new Error('Both base and compare targets are required.');
+  }
+  if (base === target) {
+    throw new Error('Base branch/folder and compare branch/folder must be different.');
+  }
+
+  const hasGit = await detectGitInFolder(folderPath);
+
+  if (hasGit) {
+    const logOut = await runGit(folderPath, [
+      'log',
+      '--format=%H%x1f%an%x1f%aI%x1f%s',
+      `${base}..${target}`,
+    ]);
+    const commits: BranchCommitSummary[] = logOut
+      .split(/\r?\n/)
+      .filter((line) => line.trim().length > 0)
+      .map((line) => {
+        const [sha, author, committedAt, message] = line.split('\x1f');
+        return {
+          sha: sha || '',
+          author: author || 'Unknown',
+          committedAt: committedAt || new Date().toISOString(),
+          message: message || '',
+        };
+      });
+
+    let rawDiff = '';
+    try {
+      rawDiff = await runGit(folderPath, ['diff', '--unified=3', `${base}...${target}`]);
+    } catch {
+      rawDiff = await runGit(folderPath, ['diff', '--unified=3', `${base}..${target}`]);
+    }
+
+    const files = parseGitRawDiffToFiles(rawDiff);
+    const totalAdditions = files.reduce((s, f) => s + f.additions, 0);
+    const totalDeletions = files.reduce((s, f) => s + f.deletions, 0);
+    const headCommit = commits[0];
+
+    return {
+      comparisonType: 'branch_diff',
+      branch: `${base} → ${target}`,
+      baseBranch: base,
+      targetBranch: target,
+      commitsCount: commits.length,
+      commits,
+      diffStatus: commits.length === 0 && files.length === 0 ? 'identical' : 'ahead',
+      aheadBy: commits.length,
+      commitSha: headCommit?.sha || target,
+      parentCommitSha: base,
+      commitMessage:
+        commits.length > 0
+          ? `Local branch diff ${base} → ${target} (${commits.length} commit${
+              commits.length === 1 ? '' : 's'
+            })`
+          : `Local branch diff ${base} → ${target} (no new commits ahead)`,
+      commitAuthor: headCommit?.author || 'Local Git',
+      commitAuthorEmail: null,
+      committedAt: headCommit?.committedAt || new Date().toISOString(),
+      compareUrl: null,
+      files,
+      totalAdditions,
+      totalDeletions,
+    };
+  }
+
+  // Non-Git folder comparison: compare current folder against either a second local folder path OR previous snapshot
+  const currentFiles = await collectFolderTextFiles(folderPath);
+  let baseFiles: Record<string, string> | null = null;
+  let compareFiles: Record<string, string> = currentFiles;
+  let msg = '';
+
+  if (target !== 'filesystem' && target !== 'current-folder') {
+    // Allow comparing current folder (base) against another folder path (target)
+    const secondDir = await assertLocalDirectory(target);
+    baseFiles = currentFiles;
+    compareFiles = await collectFolderTextFiles(secondDir);
+    msg = `Local folder diff ${path.basename(folderPath)} → ${path.basename(secondDir)}`;
+  } else {
+    const prevSnapshot = parseSnapshot(repo.localSnapshotJson);
+    baseFiles = prevSnapshot || {};
+    msg = prevSnapshot
+      ? `Local folder snapshot diff (previous → current)`
+      : `Initial local folder scan (${Object.keys(currentFiles).length} file(s))`;
+  }
+
+  const comparison = buildFilesystemSnapshotComparison(
+    baseFiles,
+    compareFiles,
+    `${base} → ${target}`,
+    msg
+  );
+  return {
+    ...comparison,
+    comparisonType: 'branch_diff',
+    baseBranch: base,
+    targetBranch: target,
+  };
+}
+
+function parseSnapshot(raw: string): Record<string, string> | null {
+  if (!raw || raw === 'null') return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, string>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveUploadedLocalWorkspace(
+  workspaceKey: string,
+  incomingFiles: Array<{ relativePath: string; content: string }>
+): Promise<{ workspaceDir: string; writtenCount: number }> {
+  const safeId =
+    workspaceKey.replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') ||
+    crypto.randomUUID();
+  const baseRoot = path.resolve(path.dirname(envConfig.dbPath), 'uploaded-repos');
+  const workspaceDir = path.resolve(baseRoot, safeId);
+
+  if (!workspaceDir.startsWith(baseRoot + path.sep)) {
+    throw new Error('Invalid uploaded workspace identifier.');
+  }
+
+  // Strip shared leading folder prefix (e.g. "my-app/src/index.ts" -> "src/index.ts")
+  const normalizedInputs = incomingFiles
+    .map((f) => ({
+      relativePath: String(f.relativePath || '')
+        .replace(/\\/g, '/')
+        .replace(/^\/+/, '')
+        .trim(),
+      content: typeof f.content === 'string' ? f.content : '',
+    }))
+    .filter((f) => Boolean(f.relativePath));
+
+  const firstSegments = new Set(
+    normalizedInputs
+      .filter((f) => f.relativePath.includes('/'))
+      .map((f) => f.relativePath.split('/')[0])
+  );
+  const stripRoot =
+    firstSegments.size === 1 &&
+    normalizedInputs.every((f) => f.relativePath.includes('/'));
+
+  await fs.rm(workspaceDir, { recursive: true, force: true });
+  await fs.mkdir(workspaceDir, { recursive: true });
+
+  let writtenCount = 0;
+  let totalBytes = 0;
+
+  for (const item of normalizedInputs.slice(0, MAX_SCAN_FILES)) {
+    if (item.relativePath.split('/').includes('..')) continue;
+
+    let rel = stripRoot
+      ? item.relativePath.slice(item.relativePath.indexOf('/') + 1)
+      : item.relativePath;
+
+    rel = path.posix.normalize(rel);
+    if (!rel || rel === '.' || rel.startsWith('..')) continue;
+
+    const segments = rel.split('/');
+    if (segments.some((s) => IGNORED_DIRS.has(s))) continue;
+    if (BINARY_EXT_PATTERN.test(rel)) continue;
+
+    const byteLen = Buffer.byteLength(item.content, 'utf8');
+    if (byteLen > MAX_FILE_BYTES) continue;
+    if (totalBytes + byteLen > MAX_SNAPSHOT_TOTAL_BYTES) break;
+
+    const targetPath = path.resolve(workspaceDir, ...segments);
+    if (!targetPath.startsWith(workspaceDir + path.sep)) continue;
+
+    await fs.mkdir(path.dirname(targetPath), { recursive: true });
+    await fs.writeFile(targetPath, item.content, 'utf8');
+    totalBytes += byteLen;
+    writtenCount += 1;
+  }
+
+  if (writtenCount === 0) {
+    throw new Error('No valid readable text/code files found in uploaded folder.');
+  }
+
+  return { workspaceDir, writtenCount };
+}

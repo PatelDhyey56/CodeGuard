@@ -1,21 +1,28 @@
 import { useMemo, useRef, useState } from 'react';
 import {
   BookOpenCheck,
-  CheckCircle2,
   Code2,
   Edit3,
   FileText,
+  FolderUp,
   Plus,
   Search,
   Sparkles,
   Star,
   Trash2,
   Upload,
-  X,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { usePopup } from '../context/PopupContext';
 import { CodingStandard, SeverityLevel } from '../types';
+import {
+  CollectedMdBatch,
+  readDroppedMarkdownItems,
+  readSelectedMarkdownFiles,
+} from '../utils/mdUpload';
 import { SeverityBadge, formatRelativeTime } from './Badges';
+import { ModalFrame } from './ModalFrame';
+import { StatusBanner } from './StatusBanner';
 
 interface StandardsViewProps {
   standards: CodingStandard[];
@@ -90,8 +97,12 @@ export function StandardsView({
     }>
   >([]);
   const [loadingRules, setLoadingRules] = useState(false);
+  const popup = usePopup();
+  const [uploading, setUploading] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
 
   const languageLabelMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -158,25 +169,74 @@ export function StandardsView({
     setEditorOpen(true);
   }
 
-  async function handleFileSelected(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  async function uploadBatch(batch: CollectedMdBatch, forceFolderBundle = false) {
+    if (batch.files.length === 0) {
+      setStatusMsg({
+        type: 'err',
+        text: 'No valid .md, .markdown, or .txt files found in the selection.',
+      });
+      return;
+    }
+
+    const bundleAsFolder = forceFolderBundle || Boolean(batch.folderLabel);
+    setUploading(true);
+    setStatusMsg(null);
     try {
-      const text = await file.text();
-      const guessed = guessLanguageFromFile(file.name, text);
-      setEditingId(null);
-      setFileName(file.name.endsWith('.md') ? file.name : `${file.name}.md`);
-      setTitle(file.name.replace(/\.(md|markdown|txt)$/i, ''));
-      setLanguage(guessed);
-      setCustomLanguage('');
-      setDescription(`Uploaded from ${file.name}`);
-      setContent(text);
-      setIsDefault(true);
-      setEditorOpen(true);
-    } catch {
-      setStatusMsg({ type: 'err', text: 'Failed to read uploaded .md file.' });
+      const res = await api.uploadMarkdownFiles({
+        files: batch.files,
+        isDefault: true,
+        folderLabel: batch.folderLabel,
+        bundleAsFolder,
+      });
+      const totalRules = res.standards.reduce((acc, s) => acc + s.extractedRulesCount, 0);
+      setStatusMsg({
+        type: 'ok',
+        text: bundleAsFolder
+          ? `Uploaded folder "${res.standards[0]?.title || batch.folderLabel || 'folder'}" as ONE combined standard (${res.fileCountInFolder || batch.files.length} files, ${totalRules} auto-check rules extracted).`
+          : `Uploaded ${res.uploadedCount} .md file(s) (${res.createdCount} added, ${res.updatedCount} updated, ${totalRules} auto-check rules extracted).`,
+      });
+      onRefresh();
+    } catch (err) {
+      setStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to upload .md files.',
+      });
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function handleFilesOrFolderSelected(
+    e: React.ChangeEvent<HTMLInputElement>,
+    forceFolderBundle = false
+  ) {
+    const selected = e.target.files;
+    if (!selected || selected.length === 0) return;
+    try {
+      const batch = await readSelectedMarkdownFiles(selected);
+      await uploadBatch(batch, forceFolderBundle);
+    } catch (err) {
+      setStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to read selected .md files.',
+      });
     } finally {
       e.target.value = '';
+    }
+  }
+
+  async function handleDrop(e: React.DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragActive(false);
+    try {
+      const batch = await readDroppedMarkdownItems(e.dataTransfer);
+      await uploadBatch(batch);
+    } catch (err) {
+      setStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to upload dropped .md files/folder.',
+      });
     }
   }
 
@@ -247,12 +307,25 @@ export function StandardsView({
   }
 
   async function handleDelete(std: CodingStandard) {
-    if (!confirm(`Delete coding standard "${std.fileName}"?`)) return;
+    const confirmed = await popup.confirmPopup({
+      title: 'Delete Coding Standard?',
+      tone: 'danger',
+      message: `Are you sure you want to delete "${std.fileName}"?`,
+      detail: `${std.language.toUpperCase()} • ${std.extractedRulesCount} rules`,
+      confirmLabel: 'Yes, Delete',
+      cancelLabel: 'No',
+    });
+    if (!confirmed) return;
+
     try {
       await api.deleteStandard(std.id);
       if (inspectStandard?.id === std.id) {
         setInspectStandard(null);
       }
+      setStatusMsg({
+        type: 'ok',
+        text: `Deleted coding standard "${std.fileName}".`,
+      });
       onRefresh();
     } catch (err) {
       setStatusMsg({
@@ -294,17 +367,36 @@ export function StandardsView({
           <input
             ref={fileInputRef}
             type="file"
+            multiple
             accept=".md,.markdown,.txt"
-            onChange={handleFileSelected}
+            onChange={(e) => handleFilesOrFolderSelected(e, false)}
+            className="hidden"
+          />
+          <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+            onChange={(e) => handleFilesOrFolderSelected(e, true)}
             className="hidden"
           />
           <button
             type="button"
+            disabled={uploading}
             onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-semibold transition-colors"
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-semibold transition-colors disabled:opacity-50"
           >
             <Upload className="w-4 h-4 text-indigo-400" />
-            Upload .md File
+            {uploading ? 'Uploading...' : 'Upload .md Files'}
+          </button>
+          <button
+            type="button"
+            disabled={uploading}
+            onClick={() => folderInputRef.current?.click()}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-emerald-500/40 text-emerald-200 text-xs font-semibold transition-colors disabled:opacity-50"
+          >
+            <FolderUp className="w-4 h-4 text-emerald-400" />
+            Upload .md Folder
           </button>
           <button
             type="button"
@@ -313,6 +405,52 @@ export function StandardsView({
           >
             <Plus className="w-4 h-4" />
             Create .md Guideline
+          </button>
+        </div>
+      </div>
+
+      {/* Drag & Drop Upload Zone for .md Files or Folders */}
+      <div
+        onDragOver={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setDragActive(true);
+        }}
+        onDragLeave={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setDragActive(false);
+        }}
+        onDrop={handleDrop}
+        className={`rounded-xl border-2 border-dashed px-4 py-3 text-center text-xs transition-colors flex flex-col sm:flex-row items-center justify-between gap-2 ${
+          dragActive
+            ? 'border-indigo-400 bg-indigo-950/30 text-indigo-200'
+            : 'border-slate-800 bg-slate-900/40 text-slate-400 hover:border-slate-700'
+        }`}
+      >
+        <div className="flex items-center gap-2">
+          <FolderUp className="w-4 h-4 text-indigo-400 shrink-0" />
+          <span>
+            Drag &amp; drop one or multiple <strong className="text-slate-200">.md files</strong> or an entire <strong className="text-slate-200">.md folder</strong> here to upload &amp; extract rules automatically.
+          </span>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={uploading}
+            onClick={() => fileInputRef.current?.click()}
+            className="text-indigo-300 hover:text-indigo-200 font-medium underline underline-offset-2"
+          >
+            Choose Files
+          </button>
+          <span className="text-slate-600">or</span>
+          <button
+            type="button"
+            disabled={uploading}
+            onClick={() => folderInputRef.current?.click()}
+            className="text-emerald-300 hover:text-emerald-200 font-medium underline underline-offset-2"
+          >
+            Choose Folder
           </button>
         </div>
       </div>
@@ -363,18 +501,11 @@ export function StandardsView({
         </div>
       </div>
 
-      {statusMsg && (
-        <div
-          className={`p-3 rounded-xl text-xs border flex items-center gap-2 ${
-            statusMsg.type === 'ok'
-              ? 'bg-emerald-950/30 border-emerald-500/40 text-emerald-300'
-              : 'bg-rose-950/30 border-rose-500/40 text-rose-300'
-          }`}
-        >
-          <CheckCircle2 className="w-4 h-4 shrink-0" />
-          {statusMsg.text}
-        </div>
-      )}
+      <StatusBanner
+        type={statusMsg?.type || 'info'}
+        message={statusMsg?.text}
+        onDismiss={() => setStatusMsg(null)}
+      />
 
       {/* Standards List */}
       {filtered.length === 0 ? (
@@ -388,14 +519,24 @@ export function StandardsView({
           <p className="text-xs text-slate-400 max-w-md mx-auto">
             Upload your language-specific Markdown rules (e.g., TypeScript, Python, Go, C#, SQL, or AGENT.md) so branch comparisons check code against your exact engineering standards.
           </p>
-          <div className="flex justify-center gap-2 pt-1">
+          <div className="flex flex-wrap justify-center gap-2 pt-1">
             <button
               type="button"
+              disabled={uploading}
               onClick={() => fileInputRef.current?.click()}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-white"
             >
               <Upload className="w-3.5 h-3.5 text-indigo-400" />
-              Upload .md File
+              Upload .md Files
+            </button>
+            <button
+              type="button"
+              disabled={uploading}
+              onClick={() => folderInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-emerald-500/40 text-xs font-semibold text-emerald-200"
+            >
+              <FolderUp className="w-3.5 h-3.5 text-emerald-400" />
+              Upload .md Folder
             </button>
             <button
               type="button"
@@ -415,24 +556,30 @@ export function StandardsView({
               className="bg-slate-900/70 border border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-4"
             >
               <div className="space-y-2.5">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="space-y-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="text-sm font-bold text-white truncate">
+                <div className="flex items-start justify-between gap-3 min-w-0">
+                  <div className="space-y-1 min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      {std.fileName.endsWith('/') && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                          <FolderUp className="w-3 h-3" />
+                          Folder
+                        </span>
+                      )}
+                      <h3 className="text-sm font-bold text-white break-words min-w-0">
                         {std.title}
                       </h3>
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 shrink-0">
                         <Code2 className="w-3 h-3" />
                         {languageLabelMap.get(std.language.toLowerCase()) || std.language}
                       </span>
                       {std.isDefault && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase bg-amber-500/15 text-amber-300 border border-amber-500/40">
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase bg-amber-500/15 text-amber-300 border border-amber-500/40 shrink-0">
                           <Star className="w-3 h-3 fill-amber-300" />
                           Default Mode
                         </span>
                       )}
                     </div>
-                    <div className="text-xs font-mono text-slate-400">{std.fileName}</div>
+                    <div className="text-xs font-mono text-slate-400 break-all">{std.fileName}</div>
                   </div>
 
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-950 border border-slate-800 text-[11px] text-emerald-300 shrink-0">
@@ -500,93 +647,82 @@ export function StandardsView({
       )}
 
       {/* Inspect Extracted Rules Modal */}
-      {inspectStandard && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-4xl max-h-[88vh] flex flex-col shadow-2xl">
-            <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between">
-              <div>
-                <h2 className="text-base font-bold text-white">
-                  {inspectStandard.title} — Extracted Auto-Check Rules
-                </h2>
-                <p className="text-xs text-slate-400">
-                  {inspectStandard.fileName} • Language: {inspectStandard.language} •{' '}
-                  {extractedRules.length} deterministic rule(s) extracted (plus full .md content sent to external AI LLM if enabled)
-                </p>
+      <ModalFrame
+        open={Boolean(inspectStandard)}
+        onClose={() => setInspectStandard(null)}
+        maxWidthClass="max-w-4xl"
+        title={
+          inspectStandard
+            ? `${inspectStandard.title} — Extracted Auto-Check Rules`
+            : ''
+        }
+        subtitle={
+          inspectStandard
+            ? `${inspectStandard.fileName} • Language: ${inspectStandard.language} • ${extractedRules.length} deterministic rule(s) extracted`
+            : undefined
+        }
+      >
+        {inspectStandard && (
+          <div className="space-y-4">
+            {loadingRules ? (
+              <div className="py-10 text-center text-xs text-slate-400">
+                Extracting rules from Markdown...
               </div>
-              <button
-                onClick={() => setInspectStandard(null)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-6 overflow-y-auto space-y-4">
-              {loadingRules ? (
-                <div className="py-10 text-center text-xs text-slate-400">
-                  Extracting rules from Markdown...
-                </div>
-              ) : extractedRules.length === 0 ? (
-                <div className="p-4 rounded-xl bg-amber-950/20 border border-amber-500/30 text-xs text-amber-200">
-                  No deterministic token rules were extracted automatically from this Markdown file. When an external AI provider (OpenAI / Gemini / Anthropic) is enabled in Settings, the full Markdown text is still enforced by AI during reviews. Tip: Use backticks around forbidden patterns on lines with "Never", "Avoid", or "Do not" (e.g., <code>Never use `console.log`</code>) to enable offline deterministic enforcement too.
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {extractedRules.map((rule) => (
-                    <div
-                      key={rule.id}
-                      className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-                    >
-                      <div className="space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <SeverityBadge severity={rule.severity} />
-                          <span className="font-semibold text-white">{rule.title}</span>
-                          <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-900 text-indigo-300 border border-slate-800">
-                            {rule.token}
-                          </span>
-                        </div>
-                        <p className="text-slate-400">{rule.description}</p>
+            ) : extractedRules.length === 0 ? (
+              <div className="p-4 rounded-xl bg-amber-950/20 border border-amber-500/30 text-xs text-amber-200">
+                No deterministic token rules were extracted automatically from this Markdown file. When an external AI provider (OpenAI / Gemini / Anthropic) is enabled in Settings, the full Markdown text is still enforced by AI during reviews. Tip: Use backticks around forbidden patterns on lines with "Never", "Avoid", or "Do not" (e.g., <code>Never use `console.log`</code>) to enable offline deterministic enforcement too.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {extractedRules.map((rule) => (
+                  <div
+                    key={rule.id}
+                    className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs min-w-0"
+                  >
+                    <div className="space-y-1 min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <SeverityBadge severity={rule.severity} />
+                        <span className="font-semibold text-white break-words">
+                          {rule.title}
+                        </span>
+                        <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-900 text-indigo-300 border border-slate-800 break-all">
+                          {rule.token}
+                        </span>
                       </div>
-                      <span className="font-mono text-[11px] text-slate-500 shrink-0">
-                        {rule.id}
-                      </span>
+                      <p className="text-slate-400 break-words">{rule.description}</p>
                     </div>
-                  ))}
-                </div>
-              )}
-
-              <div className="space-y-1.5">
-                <div className="text-xs font-semibold text-slate-300">
-                  Full Markdown Content
-                </div>
-                <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-slate-300 whitespace-pre-wrap overflow-x-auto max-h-72">
-                  {inspectStandard.content}
-                </pre>
+                    <span className="font-mono text-[11px] text-slate-500 shrink-0">
+                      {rule.id}
+                    </span>
+                  </div>
+                ))}
               </div>
+            )}
+
+            <div className="space-y-1.5">
+              <div className="text-xs font-semibold text-slate-300">
+                Full Markdown Content
+              </div>
+              <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-slate-300 whitespace-pre-wrap overflow-x-auto max-h-72">
+                {inspectStandard.content}
+              </pre>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </ModalFrame>
 
       {/* Upload / Create / Edit Modal */}
-      {editorOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-3xl max-h-[92vh] flex flex-col shadow-2xl">
-            <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between">
-              <h2 className="text-base font-bold text-white">
-                {editingId
-                  ? 'Edit Coding Standard (.md)'
-                  : 'Add Language Coding Standard (.md)'}
-              </h2>
-              <button
-                onClick={() => setEditorOpen(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSave} className="p-6 overflow-y-auto space-y-4">
+      <ModalFrame
+        open={editorOpen}
+        onClose={() => setEditorOpen(false)}
+        maxWidthClass="max-w-3xl"
+        title={
+          editingId
+            ? 'Edit Coding Standard (.md)'
+            : 'Add Language Coding Standard (.md)'
+        }
+      >
+        <form onSubmit={handleSave} className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-300 mb-1">
@@ -717,9 +853,7 @@ export function StandardsView({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
+      </ModalFrame>
     </div>
   );
 }

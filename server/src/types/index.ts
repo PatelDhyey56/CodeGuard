@@ -1,4 +1,4 @@
-export type GitProvider = 'github' | 'gitlab';
+export type GitProvider = 'github' | 'gitlab' | 'local';
 export type RepoVisibility = 'public' | 'private';
 export type AuthMethod = 'none' | 'pat' | 'oauth';
 export type ReviewStatus = 'queued' | 'running' | 'completed' | 'failed';
@@ -8,7 +8,7 @@ export type SeverityLevel = 'critical' | 'high' | 'medium' | 'low';
 export type ProductionVerdict = 'SAFE_TO_DEPLOY' | 'NEEDS_REVIEW' | 'BLOCK_PRODUCTION';
 export type AiProviderType = 'builtin' | 'openai' | 'gemini' | 'anthropic' | 'custom';
 export type SlackDeliveryStatus = 'delivered' | 'failed' | 'pending' | 'skipped';
-export type StandardSelectionMode = 'default' | 'selected' | 'auto' | 'none';
+export type StandardSelectionMode = 'default' | 'selected' | 'auto' | 'folder' | 'none';
 
 export interface CodingStandardRecord {
   id: string;
@@ -143,17 +143,59 @@ export interface RepositoryRecord {
   lastCheckedCommitSha: string | null;
   lastReviewStatus: 'never' | 'completed' | 'failed' | 'running';
   lastReviewAt: string | null;
+  localHasGit: boolean;
+  localSnapshotJson: string;
   createdAt: string;
   updatedAt: string;
 }
 
-export interface RepositoryPublicDto extends Omit<RepositoryRecord, 'encryptedToken' | 'webhookSecret'> {
+export interface RepositoryPublicDto
+  extends Omit<
+    RepositoryRecord,
+    'encryptedToken' | 'webhookSecret' | 'localSnapshotJson'
+  > {
   hasToken: boolean;
   activeBranch: string;
   webhookUrl: string;
   totalReviews: number;
   openCriticalCount: number;
   openHighCount: number;
+  activeOpenIssuesCount?: number;
+}
+
+export type IssueTopicStatus = 'open' | 'resolved';
+
+export interface RepoIssueTopicRecord {
+  id: string;
+  repositoryId: string;
+  scopeKey: string;
+  topicKey: string;
+  ruleId: string;
+  title: string;
+  severity: SeverityLevel;
+  category: FindingCategory;
+  filePath: string;
+  lineNumber: number | null;
+  recommendation: string;
+  firstCommitSha: string;
+  lastCommitSha: string;
+  resolvedCommitSha: string | null;
+  status: IssueTopicStatus;
+  occurrencesCount: number;
+  createdAt: string;
+  updatedAt: string;
+  resolvedAt: string | null;
+}
+
+export interface IssueLifecycleSummary {
+  status: 'new_issues' | 'already_raised' | 'resolved' | 'clean';
+  deduplicated: boolean;
+  scopeKey: string;
+  message: string;
+  newTopics: RepoIssueTopicRecord[];
+  alreadyRaisedTopics: RepoIssueTopicRecord[];
+  resolvedTopics: RepoIssueTopicRecord[];
+  activeOpenCount: number;
 }
 
 export interface FindingRecord {
@@ -173,6 +215,11 @@ export interface FindingRecord {
   source: 'static_engine' | 'ai_llm';
   createdAt: string;
 }
+
+export type AnalyzedFindingInput = Omit<
+  FindingRecord,
+  'id' | 'reviewId' | 'repositoryId' | 'createdAt'
+>;
 
 export interface CodeReviewRecord {
   id: string;
@@ -207,6 +254,7 @@ export interface CodeReviewRecord {
   majorChangesJson: string;
   riskBreakdownJson: string;
   appliedStandardsJson: string;
+  issueLifecycleJson: string;
   errorMessage: string | null;
   durationMs: number | null;
   createdAt: string;
@@ -221,12 +269,14 @@ export interface CodeReviewListDto
     | 'majorChangesJson'
     | 'riskBreakdownJson'
     | 'appliedStandardsJson'
+    | 'issueLifecycleJson'
   > {
   repositoryName: string;
   provider: GitProvider;
   slackStatus: SlackDeliveryStatus | null;
   majorChangesCount: number;
   appliedStandardsCount: number;
+  issueLifecycle?: IssueLifecycleSummary | null;
 }
 
 export interface CodeReviewDetailDto extends CodeReviewListDto {
@@ -235,6 +285,7 @@ export interface CodeReviewDetailDto extends CodeReviewListDto {
   majorChanges: MajorProductionChange[];
   riskBreakdown: RiskScoreBreakdown | null;
   appliedStandards: AppliedCodingStandard[];
+  issueLifecycle?: IssueLifecycleSummary | null;
   findings: FindingRecord[];
   slackLogs: SlackNotificationLogRecord[];
 }
@@ -305,6 +356,7 @@ export interface RuntimeSettings {
   pollIntervalSeconds: number;
   riskScoringPolicy: RiskScoringPolicy;
   customRecommendations: MdRecommendationItem[];
+  defaultMdFolderPath: string;
 }
 
 export interface PublicSettingsDto {
@@ -326,4 +378,5 @@ export interface PublicSettingsDto {
   pollIntervalSeconds: number;
   riskScoringPolicy: RiskScoringPolicy;
   customRecommendations: MdRecommendationItem[];
+  defaultMdFolderPath: string;
 }

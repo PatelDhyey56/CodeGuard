@@ -717,6 +717,252 @@ function normalizeCategory(val?: string): FindingCategory {
   return valid.includes(c as FindingCategory) ? (c as FindingCategory) : 'bug_logic';
 }
 
+export interface AiModelOption {
+  id: string;
+  label: string;
+  isDefault?: boolean;
+}
+
+export const PROVIDER_MODEL_CATALOG: Record<AiProviderType, AiModelOption[]> = {
+  builtin: [
+    {
+      id: 'default',
+      label: 'Default Model (Built-in Auto-Safe Engine)',
+      isDefault: true,
+    },
+    { id: 'builtin-strict-production', label: 'Built-in Strict Production Shield' },
+    { id: 'builtin-fast-diff', label: 'Built-in Fast Diff Scanner' },
+  ],
+  openai: [
+    { id: 'default', label: 'Default Model (Auto: gpt-4o-mini -> gpt-4o)', isDefault: true },
+    { id: 'gpt-4o-mini', label: 'gpt-4o-mini (Fast & Cost-Effective)' },
+    { id: 'gpt-4o', label: 'gpt-4o (Deep Flagship Review)' },
+    { id: 'gpt-4.1-mini', label: 'gpt-4.1-mini (Latest Fast Coding Model)' },
+    { id: 'gpt-4.1', label: 'gpt-4.1 (High-Precision Architecture)' },
+    { id: 'o4-mini', label: 'o4-mini (Reasoning Model)' },
+  ],
+  gemini: [
+    {
+      id: 'default',
+      label: 'Default Model (Auto: gemini-2.0-flash -> gemini-2.5-flash)',
+      isDefault: true,
+    },
+    { id: 'gemini-2.0-flash', label: 'gemini-2.0-flash (Fast Production Default)' },
+    { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash (Balanced Next-Gen)' },
+    { id: 'gemini-2.5-pro', label: 'gemini-2.5-pro (Deep Context Reasoning)' },
+    { id: 'gemini-1.5-pro', label: 'gemini-1.5-pro (Long-Context Fallback)' },
+  ],
+  anthropic: [
+    {
+      id: 'default',
+      label: 'Default Model (Auto: claude-3-5-sonnet-latest -> claude-3-5-haiku-latest)',
+      isDefault: true,
+    },
+    { id: 'claude-3-5-sonnet-latest', label: 'claude-3-5-sonnet-latest (Balanced Default)' },
+    { id: 'claude-3-7-sonnet-latest', label: 'claude-3-7-sonnet-latest (Extended Coding)' },
+    { id: 'claude-3-5-haiku-latest', label: 'claude-3-5-haiku-latest (Ultra Fast)' },
+    { id: 'claude-opus-4-20250514', label: 'claude-opus-4-20250514 (Deepest Reasoning)' },
+  ],
+  custom: [
+    {
+      id: 'default',
+      label: 'Default Model (Auto: gpt-4o-mini / local endpoint fallback)',
+      isDefault: true,
+    },
+    { id: 'llama3.1', label: 'llama3.1 (Ollama / OpenAI-Compatible)' },
+    { id: 'qwen2.5-coder:14b', label: 'qwen2.5-coder:14b (Local Code Model)' },
+    { id: 'deepseek-coder-v2', label: 'deepseek-coder-v2 (Local Diff Review)' },
+    { id: 'gpt-4o-mini', label: 'gpt-4o-mini (Gateway Proxy Default)' },
+  ],
+};
+
+const PROVIDER_FALLBACK_MODELS: Record<AiProviderType, string[]> = {
+  builtin: ['builtin-auto'],
+  openai: ['gpt-4o-mini', 'gpt-4o'],
+  gemini: ['gemini-2.0-flash', 'gemini-2.5-flash'],
+  anthropic: ['claude-3-5-sonnet-latest', 'claude-3-5-haiku-latest'],
+  custom: ['gpt-4o-mini', 'llama3.1'],
+};
+
+const AUTO_MODEL_ALIASES = new Set(['', 'default', 'auto', 'any', 'recommended']);
+
+export function resolveModelCandidates(
+  provider: AiProviderType,
+  requestedModel?: string
+): string[] {
+  const cleaned = (requestedModel || '').trim();
+  const defaults = PROVIDER_FALLBACK_MODELS[provider] || ['gpt-4o-mini'];
+  const candidates: string[] = [];
+
+  if (cleaned && !AUTO_MODEL_ALIASES.has(cleaned.toLowerCase())) {
+    candidates.push(cleaned);
+  }
+  for (const fb of defaults) {
+    if (!candidates.includes(fb)) {
+      candidates.push(fb);
+    }
+  }
+  return candidates;
+}
+
+const LLM_REQUEST_TIMEOUT_MS = 18_000;
+
+async function invokeSingleProviderCall(params: {
+  provider: AiProviderType;
+  apiKey: string;
+  model: string;
+  baseUrl: string;
+  systemPrompt: string;
+  userPrompt: string;
+  temperature: number;
+  jsonMode: boolean;
+}): Promise<string> {
+  const { provider, apiKey, model, baseUrl, systemPrompt, userPrompt, temperature, jsonMode } =
+    params;
+  const timeoutSignal = AbortSignal.timeout(LLM_REQUEST_TIMEOUT_MS);
+
+  if (provider === 'openai' || provider === 'custom') {
+    const endpoint =
+      provider === 'custom' && baseUrl
+        ? `${baseUrl.replace(/\/+$/, '')}/chat/completions`
+        : 'https://api.openai.com/v1/chat/completions';
+
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      signal: timeoutSignal,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature,
+        ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+      }),
+    });
+
+    if (!res.ok) {
+      throw new Error(`AI provider returned HTTP ${res.status}`);
+    }
+    const json = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    return json.choices?.[0]?.message?.content || '';
+  }
+
+  if (provider === 'anthropic') {
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      signal: timeoutSignal,
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 2048,
+        temperature,
+        system: systemPrompt,
+        messages: [{ role: 'user', content: userPrompt }],
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`Anthropic API returned HTTP ${res.status}`);
+    }
+    const json = (await res.json()) as {
+      content?: Array<{ text?: string }>;
+    };
+    return json.content?.[0]?.text || '';
+  }
+
+  if (provider === 'gemini') {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        model
+      )}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        signal: timeoutSignal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          generationConfig: {
+            temperature,
+            ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
+          },
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: `${systemPrompt}\n\n${userPrompt}` }],
+            },
+          ],
+        }),
+      }
+    );
+    if (!res.ok) {
+      throw new Error(`Gemini API returned HTTP ${res.status}`);
+    }
+    const json = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    return json.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  }
+
+  return '';
+}
+
+export async function invokeLlmPrompt(params: {
+  provider: AiProviderType;
+  apiKey: string;
+  model: string;
+  baseUrl: string;
+  systemPrompt: string;
+  userPrompt: string;
+  temperature?: number;
+  jsonMode?: boolean;
+}): Promise<string> {
+  if (params.provider === 'builtin') {
+    return '';
+  }
+
+  const candidates = resolveModelCandidates(params.provider, params.model);
+  let lastError: unknown;
+
+  for (const candidateModel of candidates) {
+    try {
+      const output = await invokeSingleProviderCall({
+        provider: params.provider,
+        apiKey: params.apiKey,
+        model: candidateModel,
+        baseUrl: params.baseUrl,
+        systemPrompt: params.systemPrompt,
+        userPrompt: params.userPrompt,
+        temperature: params.temperature ?? 0.1,
+        jsonMode: params.jsonMode ?? true,
+      });
+      if (output && output.trim()) {
+        return output;
+      }
+    } catch (err) {
+      lastError = err;
+      logger.warn('AI model invocation failed; attempting fallback model if available', {
+        provider: params.provider,
+        model: candidateModel,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  if (lastError) {
+    throw lastError;
+  }
+  return '';
+}
+
 async function runLlmAnalysis(
   comparison: CommitComparisonData,
   provider: AiProviderType,
@@ -772,91 +1018,16 @@ ${standardsBlock}
 Diff:
 ${diffText}`;
 
-  let rawText = '';
-
-  if (provider === 'openai' || provider === 'custom') {
-    const endpoint =
-      provider === 'custom' && baseUrl
-        ? `${baseUrl.replace(/\/+$/, '')}/chat/completions`
-        : 'https://api.openai.com/v1/chat/completions';
-
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: model || 'gpt-4o-mini',
-        temperature: 0.1,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-      }),
-    });
-
-    if (!res.ok) {
-      throw new Error(`AI provider returned HTTP ${res.status}`);
-    }
-    const json = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    rawText = json.choices?.[0]?.message?.content || '';
-  } else if (provider === 'anthropic') {
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model: model || 'claude-3-5-sonnet-latest',
-        max_tokens: 2048,
-        system: systemPrompt,
-        messages: [{ role: 'user', content: userPrompt }],
-      }),
-    });
-    if (!res.ok) {
-      throw new Error(`Anthropic API returned HTTP ${res.status}`);
-    }
-    const json = (await res.json()) as {
-      content?: Array<{ text?: string }>;
-    };
-    rawText = json.content?.[0]?.text || '';
-  } else if (provider === 'gemini') {
-    const geminiModel = model || 'gemini-2.0-flash';
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-        geminiModel
-      )}:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          generationConfig: {
-            temperature: 0.1,
-            responseMimeType: 'application/json',
-          },
-          contents: [
-            {
-              role: 'user',
-              parts: [{ text: `${systemPrompt}\n\n${userPrompt}` }],
-            },
-          ],
-        }),
-      }
-    );
-    if (!res.ok) {
-      throw new Error(`Gemini API returned HTTP ${res.status}`);
-    }
-    const json = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    rawText = json.candidates?.[0]?.content?.parts?.[0]?.text || '';
-  }
+  const rawText = await invokeLlmPrompt({
+    provider,
+    apiKey,
+    model,
+    baseUrl,
+    systemPrompt,
+    userPrompt,
+    temperature: 0.1,
+    jsonMode: true,
+  });
 
   if (!rawText) return null;
 
@@ -1070,9 +1241,13 @@ export async function analyzeCommitComparison(
   options?: {
     standards?: CodingStandardRecord[];
     standardMode?: StandardSelectionMode;
+    aiProvider?: AiProviderType;
+    aiModel?: string;
   }
 ): Promise<AnalysisResult> {
   const settings = getRuntimeSettings();
+  const effectiveProvider: AiProviderType = options?.aiProvider || settings.aiProvider;
+  const effectiveModel = options?.aiModel?.trim() || settings.aiModel;
   const activeStandards = options?.standards || [];
   const standardMode: StandardSelectionMode = options?.standardMode || 'default';
   const appliedStandards: AppliedCodingStandard[] = activeStandards.map((s) => ({
@@ -1092,18 +1267,18 @@ export async function analyzeCommitComparison(
 
   const standardsPromptText = formatMarkdownStandardsForLlm(activeStandards);
   const aiKey = decryptSecret(settings.aiApiKeyEncrypted);
-  if (settings.aiProvider !== 'builtin' && aiKey) {
+  if (effectiveProvider !== 'builtin' && aiKey) {
     try {
       const llmResult = await runLlmAnalysis(
         comparison,
-        settings.aiProvider,
+        effectiveProvider,
         aiKey,
-        settings.aiModel,
+        effectiveModel,
         settings.aiBaseUrl,
         standardsPromptText
       );
       if (llmResult) {
-        engineUsed = settings.aiProvider;
+        engineUsed = effectiveProvider;
         aiSummary = llmResult.summary;
         aiAdjustment = llmResult.riskAdjustment;
         const existingSignatures = new Set(
@@ -1118,7 +1293,8 @@ export async function analyzeCommitComparison(
       }
     } catch (err) {
       logger.warn('External AI LLM analysis failed, falling back to built-in engine', {
-        provider: settings.aiProvider,
+        provider: effectiveProvider,
+        model: effectiveModel,
         error: err instanceof Error ? err.message : String(err),
       });
     }

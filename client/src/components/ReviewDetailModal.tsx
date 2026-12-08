@@ -9,10 +9,14 @@ import {
   RefreshCw,
   Send,
   ShieldAlert,
-  X,
 } from 'lucide-react';
 import { api } from '../api/client';
-import { CodeReviewDetail, SeverityLevel } from '../types';
+import {
+  CodeReviewDetail,
+  CodingStandard,
+  PublicSettings,
+  SeverityLevel,
+} from '../types';
 import {
   ProviderBadge,
   ReviewStatusBadge,
@@ -20,19 +24,32 @@ import {
   VerdictBadge,
   formatRelativeTime,
 } from './Badges';
+import {
+  CheckOptionsBar,
+  CheckSelectionState,
+  createInitialCheckSelection,
+  resolveCheckPayload,
+} from './CheckOptionsBar';
 import { DiffFilesViewer } from './DiffFilesViewer';
 import { FindingsList } from './FindingsList';
+import { IssueLifecycleBanner } from './IssueLifecycleBanner';
 import { MajorChangesPanel } from './MajorChangesPanel';
+import { ModalFrame } from './ModalFrame';
 import { RiskScoreBreakdownCard } from './RiskScoreBreakdownCard';
+import { StatusBanner } from './StatusBanner';
 
 interface ReviewDetailModalProps {
   reviewId: string | null;
+  settings?: PublicSettings | null;
+  standards?: CodingStandard[];
   onClose: () => void;
   onUpdated: () => void;
 }
 
 export function ReviewDetailModal({
   reviewId,
+  settings = null,
+  standards = [],
   onClose,
   onUpdated,
 }: ReviewDetailModalProps) {
@@ -44,6 +61,9 @@ export function ReviewDetailModal({
   const [sendingSlack, setSendingSlack] = useState(false);
   const [rerunning, setRerunning] = useState(false);
   const [toast, setToast] = useState('');
+  const [rerunCheckSelection, setRerunCheckSelection] = useState<CheckSelectionState>(() =>
+    createInitialCheckSelection(settings?.defaultMdFolderPath || '')
+  );
 
   useEffect(() => {
     if (!reviewId) {
@@ -96,10 +116,17 @@ export function ReviewDetailModal({
     setRerunning(true);
     setToast('');
     try {
-      const { review: newReview } = await api.rerunReview(review.id);
+      const checkPayload = resolveCheckPayload(rerunCheckSelection);
+      const { review: newReview } = await api.rerunReview(review.id, checkPayload);
       setReview(newReview);
       onUpdated();
-      setToast(`Re-analysis completed for commit ${newReview.commitSha.slice(0, 7)}.`);
+      setToast(
+        newReview.issueLifecycle?.deduplicated
+          ? newReview.issueLifecycle.message
+          : newReview.issueLifecycle?.status === 'resolved'
+            ? newReview.issueLifecycle.message
+            : `Re-analysis completed for commit ${newReview.commitSha.slice(0, 7)}.`
+      );
     } catch (err) {
       setToast(err instanceof Error ? err.message : 'Re-run failed.');
     } finally {
@@ -112,104 +139,105 @@ export function ReviewDetailModal({
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-3 sm:p-6">
-      <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-6xl max-h-[92vh] flex flex-col shadow-2xl">
-        {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <GitCommitHorizontal className="w-5 h-5 text-indigo-400 shrink-0" />
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-base font-bold text-white truncate">
-                  {review
-                    ? `${review.repositoryName} — ${
-                        review.reviewType === 'branch_diff'
-                          ? 'Branch Comparison'
-                          : 'Commit Analysis'
-                      }`
-                    : 'Loading Review...'}
-                </h2>
-                {review && <ProviderBadge provider={review.provider} />}
-                {review && <ReviewStatusBadge status={review.status} />}
-                {review && <SlackStatusBadge status={review.slackStatus} />}
-              </div>
-              {review && (
-                <p className="text-xs text-slate-400 truncate mt-0.5">
-                  {review.reviewType === 'branch_diff' ? (
-                    <>
-                      <span className="font-mono text-indigo-300">{review.baseBranch}</span>
-                      {' → '}
-                      <span className="font-mono text-indigo-300">{review.targetBranch}</span>
-                      {' '}• {review.commitsCount} commit(s) • {review.majorChanges.length} major risk area(s)
-                    </>
-                  ) : (
-                    <>
-                      <span className="font-mono text-indigo-300">{review.commitSha.slice(0, 7)}</span>
-                      {' '}vs parent{' '}
-                      <span className="font-mono text-slate-300">
-                        {review.parentCommitSha ? review.parentCommitSha.slice(0, 7) : 'root'}
-                      </span>
-                      {' '}• Branch <span className="font-mono">{review.branch}</span> • Author{' '}
-                      {review.commitAuthor}
-                    </>
-                  )}
-                </p>
-              )}
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            {review && (
-              <>
-                <button
-                  onClick={handleSendSlack}
-                  disabled={sendingSlack}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 disabled:opacity-50"
-                >
-                  <Send className="w-3.5 h-3.5 text-indigo-400" />
-                  {sendingSlack ? 'Sending...' : 'Send to Slack'}
-                </button>
-                <button
-                  onClick={handleRerun}
-                  disabled={rerunning}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${rerunning ? 'animate-spin' : ''}`} />
-                  Re-run
-                </button>
-              </>
-            )}
+    <ModalFrame
+      open={Boolean(reviewId)}
+      onClose={onClose}
+      maxWidthClass="max-w-6xl"
+      icon={<GitCommitHorizontal className="w-5 h-5 text-indigo-400" />}
+      title={
+        review ? (
+          <>
+            <span className="truncate">
+              {review.repositoryName} —{' '}
+              {review.reviewType === 'branch_diff'
+                ? 'Branch Comparison'
+                : 'Commit Analysis'}
+            </span>
+            <ProviderBadge provider={review.provider} />
+            <ReviewStatusBadge status={review.status} />
+            <SlackStatusBadge status={review.slackStatus} />
+          </>
+        ) : (
+          'Loading Review...'
+        )
+      }
+      subtitle={
+        review ? (
+          review.reviewType === 'branch_diff' ? (
+            <>
+              <span className="font-mono text-indigo-300">{review.baseBranch}</span>
+              {' → '}
+              <span className="font-mono text-indigo-300">{review.targetBranch}</span>
+              {' '}• {review.commitsCount} commit(s) • {review.majorChanges.length} major risk area(s)
+            </>
+          ) : (
+            <>
+              <span className="font-mono text-indigo-300">
+                {review.commitSha.slice(0, 7)}
+              </span>
+              {' '}vs parent{' '}
+              <span className="font-mono text-slate-300">
+                {review.parentCommitSha ? review.parentCommitSha.slice(0, 7) : 'root'}
+              </span>
+              {' '}• Branch <span className="font-mono">{review.branch}</span> • Author{' '}
+              {review.commitAuthor}
+            </>
+          )
+        ) : undefined
+      }
+      headerExtra={
+        review ? (
+          <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              onClick={handleSendSlack}
+              disabled={sendingSlack}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 disabled:opacity-50"
             >
-              <X className="w-5 h-5" />
+              <Send className="w-3.5 h-3.5 text-indigo-400" />
+              {sendingSlack ? 'Sending...' : 'Send to Slack'}
+            </button>
+            <button
+              onClick={handleRerun}
+              disabled={rerunning}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${rerunning ? 'animate-spin' : ''}`} />
+              Re-run
             </button>
           </div>
-        </div>
+        ) : undefined
+      }
+    >
+      <div className="space-y-5">
+        {loading && (
+          <div className="py-16 text-center text-sm text-slate-400">
+            Loading commit review &amp; diff...
+          </div>
+        )}
 
-        {/* Body */}
-        <div className="p-6 overflow-y-auto space-y-5 flex-1">
-          {loading && (
-            <div className="py-16 text-center text-sm text-slate-400">
-              Loading commit review & diff...
-            </div>
-          )}
+        <StatusBanner type="err" message={error} />
+        <StatusBanner type="info" message={toast} onDismiss={() => setToast('')} />
 
-          {error && (
-            <div className="p-4 rounded-xl bg-rose-950/30 border border-rose-500/40 text-sm text-rose-300">
-              {error}
-            </div>
-          )}
-
-          {toast && (
-            <div className="p-3 rounded-xl bg-indigo-950/40 border border-indigo-500/40 text-xs text-indigo-200">
-              {toast}
-            </div>
-          )}
-
-          {review && !loading && (
+        {review && !loading && (
             <>
+              {/* Quick Re-Run .md & AI Model Controls inside Review Modal */}
+              <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+                <span className="text-[11px] font-semibold text-slate-300 shrink-0">
+                  Check Settings (.md &amp; AI Model):
+                </span>
+                <div className="flex-1 lg:flex lg:justify-end">
+                  <CheckOptionsBar
+                    compact
+                    standards={standards}
+                    settings={settings}
+                    value={rerunCheckSelection}
+                    onChange={setRerunCheckSelection}
+                    onStandardsUpdated={onUpdated}
+                    onError={(msg) => setToast(msg)}
+                  />
+                </div>
+              </div>
+
               {/* Verdict & Risk Score Banner */}
               <div className="grid grid-cols-1 lg:grid-cols-4 gap-4 bg-slate-950/70 border border-slate-800 rounded-xl p-4">
                 <div className="lg:col-span-3 space-y-2">
@@ -277,6 +305,8 @@ export function ReviewDetailModal({
                 breakdown={review.riskBreakdown}
                 riskScore={review.riskScore}
               />
+
+              <IssueLifecycleBanner lifecycle={review.issueLifecycle} />
 
               {/* Tabs */}
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
@@ -446,8 +476,7 @@ export function ReviewDetailModal({
               )}
             </>
           )}
-        </div>
       </div>
-    </div>
+    </ModalFrame>
   );
 }

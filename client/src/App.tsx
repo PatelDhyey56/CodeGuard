@@ -317,6 +317,7 @@ export function App() {
               repositories={repositories}
               reviews={reviews}
               standards={standards}
+              settings={settings}
               onOpenOnboarding={() => setOnboardingOpen(true)}
               onNavigateStandards={() => {
                 setSettingsSubTab('standards');
@@ -367,6 +368,8 @@ export function App() {
 
       <ReviewDetailModal
         reviewId={selectedReviewId}
+        settings={settings}
+        standards={standards}
         onClose={() => setSelectedReviewId(null)}
         onUpdated={loadAll}
       />

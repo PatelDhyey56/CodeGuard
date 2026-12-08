@@ -17,6 +17,7 @@ import {
   VerdictBadge,
   formatRelativeTime,
 } from './Badges';
+import { StatusBanner } from './StatusBanner';
 
 interface ReviewsViewProps {
   reviews: CodeReviewListItem[];
@@ -238,17 +239,17 @@ export function ReviewsView({
         </div>
       )}
 
-      {recalcMsg && (
-        <div className="p-3 rounded-xl bg-indigo-950/35 border border-indigo-500/35 text-xs text-indigo-200">
-          {recalcMsg}
-        </div>
-      )}
+      <StatusBanner
+        type="info"
+        message={recalcMsg}
+        onDismiss={() => setRecalcMsg('')}
+      />
 
       <div className="bg-slate-900/70 border border-slate-800 rounded-xl overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400 bg-slate-950/60">
+              <tr className="border-b border-slate-700 text-[11px] uppercase tracking-wider text-slate-200 bg-slate-950/80">
                 <th className="py-3 px-4">Repository & Commit</th>
                 <th className="py-3 px-4">Verdict & Risk</th>
                 <th className="py-3 px-4">Issues (C/H/M/L)</th>
@@ -289,10 +290,10 @@ export function ReviewsView({
                           </span>
                         )}
                       </div>
-                      <div className="text-slate-400 truncate max-w-md mt-0.5">
+                      <div className="text-slate-100 font-medium truncate max-w-md mt-1">
                         {rev.commitMessage.split('\n')[0]}
                       </div>
-                      <div className="text-[11px] text-slate-500 mt-0.5">
+                      <div className="text-[11px] text-slate-300 mt-0.5">
                         {rev.reviewType === 'branch_diff'
                           ? `${rev.commitsCount} commits • ${rev.majorChangesCount} major area(s) • ${rev.filesChangedCount} files`
                           : `${rev.branch} • by ${rev.commitAuthor} • ${rev.triggerType}`}
@@ -300,7 +301,7 @@ export function ReviewsView({
                     </td>
                     <td className="py-3.5 px-4 space-y-1">
                       <VerdictBadge verdict={rev.productionVerdict} />
-                      <div className="text-[11px] text-slate-400">
+                      <div className="text-[11px] text-slate-200">
                         Risk Score: <strong className="text-white">{rev.riskScore}/100</strong>
                       </div>
                     </td>
@@ -316,7 +317,7 @@ export function ReviewsView({
                     <td className="py-3.5 px-4">
                       <SlackStatusBadge status={rev.slackStatus} />
                     </td>
-                    <td className="py-3.5 px-4 text-slate-400">
+                    <td className="py-3.5 px-4 text-slate-200">
                       {formatRelativeTime(rev.createdAt)}
                     </td>
                     <td className="py-3.5 px-4 text-right">
