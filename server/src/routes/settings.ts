@@ -11,6 +11,7 @@ import {
   updateRepository,
   updateSettings,
 } from '../db/database.js';
+import { AuthenticatedRequest } from '../middleware/auth.js';
 import { analyzeCommitComparison, PROVIDER_MODEL_CATALOG } from '../services/codeAnalyzer.js';
 import { parseUnifiedPatch } from '../services/gitProvider.js';
 import { buildSlackReviewPayload } from '../services/slackService.js';
@@ -79,9 +80,10 @@ router.put('/', (req: Request, res: Response) => {
 });
 
 // Optional sample dataset generator for evaluating charts & reports before connecting live repos
-router.post('/seed-sample', async (_req: Request, res: Response) => {
+router.post('/seed-sample', async (req: Request, res: Response) => {
   try {
-    const existing = listRepositories();
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    const existing = listRepositories(userId);
     if (existing.length > 0) {
       res.status(400).json({
         error: 'Database already contains repositories. Clear or test on existing repositories.',
@@ -137,7 +139,9 @@ router.post('/seed-sample', async (_req: Request, res: Response) => {
       },
     ];
 
-    const createdRepos = sampleRepos.map((r) => createRepository(r));
+    const createdRepos = sampleRepos.map((r) =>
+      createRepository({ ...r, ownerUserId: userId || null })
+    );
 
     const sampleDiffs: Array<{
       repoIdx: number;

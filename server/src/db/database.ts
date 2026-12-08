@@ -19,9 +19,11 @@ import {
   MdRecommendationItem,
   ProductionVerdict,
   PublicSettingsDto,
+  PublicUserDto,
   RepoIssueTopicRecord,
   RepositoryPublicDto,
   RepositoryRecord,
+  RepositoryShareDto,
   ReviewStatus,
   ReviewType,
   RiskScoreBreakdown,
@@ -31,6 +33,7 @@ import {
   SlackDeliveryStatus,
   SlackNotificationLogRecord,
   TriggerType,
+  UserRecord,
 } from '../types/index.js';
 import { decryptSecret, encryptSecret, maskSecret } from '../utils/crypto.js';
 
@@ -77,8 +80,40 @@ function initializeSchema(db: DatabaseSync): void {
       last_review_at TEXT,
       local_has_git INTEGER NOT NULL DEFAULT 0,
       local_snapshot_json TEXT NOT NULL DEFAULT 'null',
+      owner_user_id TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      user_code TEXT NOT NULL UNIQUE,
+      username TEXT NOT NULL UNIQUE,
+      display_name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS user_sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS repository_shares (
+      id TEXT PRIMARY KEY,
+      repository_id TEXT NOT NULL,
+      shared_with_user_id TEXT NOT NULL,
+      shared_by_user_id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(repository_id, shared_with_user_id),
+      FOREIGN KEY (repository_id) REFERENCES repositories(id) ON DELETE CASCADE,
+      FOREIGN KEY (shared_with_user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY (shared_by_user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
     CREATE TABLE IF NOT EXISTS code_reviews (
@@ -214,6 +249,8 @@ function initializeSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_standards_lang ON coding_standards(language, is_default DESC);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_issue_topics_unique ON repo_issue_topics(repository_id, scope_key, topic_key);
     CREATE INDEX IF NOT EXISTS idx_issue_topics_status ON repo_issue_topics(repository_id, scope_key, status);
+    CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON user_sessions(token_hash);
+    CREATE INDEX IF NOT EXISTS idx_repo_shares_user ON repository_shares(shared_with_user_id);
   `);
 
   ensureRepositoriesSchema(db);
@@ -253,6 +290,7 @@ function ensureRepositoriesSchema(db: DatabaseSync): void {
           last_review_at TEXT,
           local_has_git INTEGER NOT NULL DEFAULT 0,
           local_snapshot_json TEXT NOT NULL DEFAULT 'null',
+          owner_user_id TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL
         );
@@ -293,6 +331,10 @@ function ensureRepositoriesSchema(db: DatabaseSync): void {
   if (!existing.has('local_snapshot_json')) {
     db.exec("ALTER TABLE repositories ADD COLUMN local_snapshot_json TEXT NOT NULL DEFAULT 'null';");
   }
+  if (!existing.has('owner_user_id')) {
+    db.exec('ALTER TABLE repositories ADD COLUMN owner_user_id TEXT;');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_repos_owner ON repositories(owner_user_id);');
 }
 
 function ensureCodeReviewColumns(db: DatabaseSync): void {
@@ -586,12 +628,21 @@ function mapRepoRow(row: Record<string, unknown>): RepositoryRecord {
     lastReviewAt: row.last_review_at ? String(row.last_review_at) : null,
     localHasGit: Boolean(row.local_has_git),
     localSnapshotJson: String(row.local_snapshot_json || 'null'),
+    ownerUserId: row.owner_user_id ? String(row.owner_user_id) : null,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
 }
 
-export function toPublicRepoDto(repo: RepositoryRecord): RepositoryPublicDto {
+const VISIBLE_REPO_CLAUSE = `(r.owner_user_id = ? OR (r.provider != 'local' AND EXISTS (
+  SELECT 1 FROM repository_shares rs
+  WHERE rs.repository_id = r.id AND rs.shared_with_user_id = ?
+)))`;
+
+export function toPublicRepoDto(
+  repo: RepositoryRecord,
+  viewerUserId?: string
+): RepositoryPublicDto {
   const db = getDb();
   const stats = db
     .prepare(
@@ -619,6 +670,11 @@ export function toPublicRepoDto(repo: RepositoryRecord): RepositoryPublicDto {
     )
     .get(repo.id) as { open_total: number; open_crit: number; open_high: number };
 
+  const ownerUser = repo.ownerUserId ? getUserById(repo.ownerUserId) : null;
+  const isOwner = viewerUserId ? repo.ownerUserId === viewerUserId : true;
+  const canShare = repo.provider !== 'local' && isOwner;
+  const sharedWith = canShare ? listRepositoryShares(repo.id) : [];
+
   const useTopicCounts = Number(stats.lifecycle_count || 0) > 0;
   const { encryptedToken, webhookSecret: _ws, localSnapshotJson: _ls, ...rest } = repo;
   return {
@@ -637,15 +693,28 @@ export function toPublicRepoDto(repo: RepositoryRecord): RepositoryPublicDto {
       ? Number(topicStats.open_high || 0)
       : Number(stats.high_sum || 0),
     activeOpenIssuesCount: Number(topicStats.open_total || 0),
+    isOwner,
+    ownerUserCode: ownerUser?.userCode || null,
+    ownerDisplayName: ownerUser?.displayName || null,
+    canShare,
+    sharedWith,
   };
 }
 
-export function listRepositories(): RepositoryPublicDto[] {
+export function listRepositories(viewerUserId?: string): RepositoryPublicDto[] {
   const db = getDb();
-  const rows = db
-    .prepare('SELECT * FROM repositories ORDER BY created_at DESC')
-    .all() as Array<Record<string, unknown>>;
-  return rows.map((r) => toPublicRepoDto(mapRepoRow(r)));
+  const rows = viewerUserId
+    ? (db
+        .prepare(
+          `SELECT r.* FROM repositories r
+           WHERE ${VISIBLE_REPO_CLAUSE}
+           ORDER BY r.created_at DESC`
+        )
+        .all(viewerUserId, viewerUserId) as Array<Record<string, unknown>>)
+    : (db
+        .prepare('SELECT * FROM repositories ORDER BY created_at DESC')
+        .all() as Array<Record<string, unknown>>);
+  return rows.map((r) => toPublicRepoDto(mapRepoRow(r), viewerUserId));
 }
 
 export function listAutoReviewRepositories(): RepositoryRecord[] {
@@ -680,6 +749,7 @@ export function createRepository(input: {
   slackEnabled: boolean;
   slackChannelOverride?: string | null;
   localHasGit?: boolean;
+  ownerUserId?: string | null;
 }): RepositoryRecord {
   const db = getDb();
   const now = new Date().toISOString();
@@ -691,8 +761,8 @@ export function createRepository(input: {
     `INSERT INTO repositories (
       id, name, provider, url, owner, repo_name, visibility, default_branch, selected_branch,
       auth_method, encrypted_token, token_scope_summary, auto_review_enabled, slack_enabled,
-      slack_channel_override, webhook_secret, last_review_status, local_has_git, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'never', ?, ?, ?)`
+      slack_channel_override, webhook_secret, last_review_status, local_has_git, owner_user_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'never', ?, ?, ?, ?)`
   ).run(
     id,
     input.name,
@@ -711,6 +781,7 @@ export function createRepository(input: {
     input.slackChannelOverride || null,
     webhookSecret,
     input.localHasGit ? 1 : 0,
+    input.ownerUserId || null,
     now,
     now
   );
@@ -1150,11 +1221,16 @@ export function listCodeReviews(filters?: {
   from?: string;
   to?: string;
   limit?: number;
+  viewerUserId?: string;
 }): CodeReviewListDto[] {
   const db = getDb();
   const conditions: string[] = ['1=1'];
   const params: Array<string | number> = [];
 
+  if (filters?.viewerUserId) {
+    conditions.push(VISIBLE_REPO_CLAUSE);
+    params.push(filters.viewerUserId, filters.viewerUserId);
+  }
   if (filters?.repositoryId) {
     conditions.push('cr.repository_id = ?');
     params.push(filters.repositoryId);
@@ -1356,18 +1432,30 @@ export function createSlackLog(input: {
   };
 }
 
-export function listSlackLogs(limit = 100): SlackNotificationLogRecord[] {
+export function listSlackLogs(limit = 100, viewerUserId?: string): SlackNotificationLogRecord[] {
   const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT sn.*, r.name AS repo_name, cr.commit_sha AS commit_sha
-       FROM slack_notifications sn
-       LEFT JOIN repositories r ON r.id = sn.repository_id
-       LEFT JOIN code_reviews cr ON cr.id = sn.review_id
-       ORDER BY sn.sent_at DESC
-       LIMIT ?`
-    )
-    .all(limit) as Array<Record<string, unknown>>;
+  const rows = viewerUserId
+    ? (db
+        .prepare(
+          `SELECT sn.*, r.name AS repo_name, cr.commit_sha AS commit_sha
+           FROM slack_notifications sn
+           JOIN repositories r ON r.id = sn.repository_id
+           LEFT JOIN code_reviews cr ON cr.id = sn.review_id
+           WHERE ${VISIBLE_REPO_CLAUSE}
+           ORDER BY sn.sent_at DESC
+           LIMIT ?`
+        )
+        .all(viewerUserId, viewerUserId, limit) as Array<Record<string, unknown>>)
+    : (db
+        .prepare(
+          `SELECT sn.*, r.name AS repo_name, cr.commit_sha AS commit_sha
+           FROM slack_notifications sn
+           LEFT JOIN repositories r ON r.id = sn.repository_id
+           LEFT JOIN code_reviews cr ON cr.id = sn.review_id
+           ORDER BY sn.sent_at DESC
+           LIMIT ?`
+        )
+        .all(limit) as Array<Record<string, unknown>>);
 
   return rows.map((s) => ({
     id: String(s.id),
@@ -1499,38 +1587,46 @@ export interface DashboardAnalytics {
   };
 }
 
-export function getDashboardAnalytics(fromIso: string, toIso: string): DashboardAnalytics {
+export function getDashboardAnalytics(
+  fromIso: string,
+  toIso: string,
+  viewerUserId?: string
+): DashboardAnalytics {
   const db = getDb();
+  const repoScopeSql = viewerUserId ? VISIBLE_REPO_CLAUSE : '1=1';
+  const scopeParams = viewerUserId ? [viewerUserId, viewerUserId] : [];
 
   const repoCountRow = db
-    .prepare('SELECT COUNT(*) as cnt FROM repositories')
-    .get() as { cnt: number };
+    .prepare(`SELECT COUNT(*) as cnt FROM repositories r WHERE ${repoScopeSql}`)
+    .get(...scopeParams) as { cnt: number };
 
   const reviewStats = db
     .prepare(
       `SELECT
         COUNT(*) as total_reviews,
-        COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0) as successful_jobs,
-        COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) as failed_jobs,
-        COALESCE(SUM(critical_count), 0) as critical_issues,
-        COALESCE(SUM(high_count), 0) as high_issues,
-        COALESCE(SUM(medium_count), 0) as medium_issues,
-        COALESCE(SUM(low_count), 0) as low_issues
-      FROM code_reviews
-      WHERE created_at >= ? AND created_at <= ?`
+        COALESCE(SUM(CASE WHEN cr.status = 'completed' THEN 1 ELSE 0 END), 0) as successful_jobs,
+        COALESCE(SUM(CASE WHEN cr.status = 'failed' THEN 1 ELSE 0 END), 0) as failed_jobs,
+        COALESCE(SUM(cr.critical_count), 0) as critical_issues,
+        COALESCE(SUM(cr.high_count), 0) as high_issues,
+        COALESCE(SUM(cr.medium_count), 0) as medium_issues,
+        COALESCE(SUM(cr.low_count), 0) as low_issues
+      FROM code_reviews cr
+      JOIN repositories r ON r.id = cr.repository_id
+      WHERE cr.created_at >= ? AND cr.created_at <= ? AND ${repoScopeSql}`
     )
-    .get(fromIso, toIso) as Record<string, number>;
+    .get(fromIso, toIso, ...scopeParams) as Record<string, number>;
 
   const slackStats = db
     .prepare(
       `SELECT
-        COALESCE(SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END), 0) as delivered,
-        COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) as failed,
-        COALESCE(SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END), 0) as skipped
-      FROM slack_notifications
-      WHERE sent_at >= ? AND sent_at <= ?`
+        COALESCE(SUM(CASE WHEN sn.status = 'delivered' THEN 1 ELSE 0 END), 0) as delivered,
+        COALESCE(SUM(CASE WHEN sn.status = 'failed' THEN 1 ELSE 0 END), 0) as failed,
+        COALESCE(SUM(CASE WHEN sn.status = 'skipped' THEN 1 ELSE 0 END), 0) as skipped
+      FROM slack_notifications sn
+      JOIN repositories r ON r.id = sn.repository_id
+      WHERE sn.sent_at >= ? AND sn.sent_at <= ? AND ${repoScopeSql}`
     )
-    .get(fromIso, toIso) as Record<string, number>;
+    .get(fromIso, toIso, ...scopeParams) as Record<string, number>;
 
   const attentionRepos = db
     .prepare(
@@ -1550,15 +1646,21 @@ export function getDashboardAnalytics(fromIso: string, toIso: string): Dashboard
       LEFT JOIN code_reviews cr
         ON cr.repository_id = r.id
         AND cr.created_at >= ? AND cr.created_at <= ?
+      WHERE ${repoScopeSql}
       GROUP BY r.id
       HAVING critical_count > 0 OR high_count > 0 OR r.last_review_status = 'failed'
       ORDER BY critical_count DESC, high_count DESC`
     )
-    .all(fromIso, toIso) as Array<Record<string, unknown>>;
+    .all(fromIso, toIso, ...scopeParams) as Array<Record<string, unknown>>;
 
-  const latestReviews = listCodeReviews({ from: fromIso, to: toIso, limit: 1 });
+  const latestReviews = listCodeReviews({
+    from: fromIso,
+    to: toIso,
+    limit: 1,
+    viewerUserId,
+  });
   const latestCommitAnalysis =
-    latestReviews[0] || listCodeReviews({ limit: 1 })[0] || null;
+    latestReviews[0] || listCodeReviews({ limit: 1, viewerUserId })[0] || null;
 
   const recentFindingRows = db
     .prepare(
@@ -1566,26 +1668,27 @@ export function getDashboardAnalytics(fromIso: string, toIso: string): Dashboard
        FROM findings f
        JOIN repositories r ON r.id = f.repository_id
        JOIN code_reviews cr ON cr.id = f.review_id
-       WHERE f.created_at >= ? AND f.created_at <= ?
+       WHERE f.created_at >= ? AND f.created_at <= ? AND ${repoScopeSql}
        ORDER BY CASE f.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, f.created_at DESC
        LIMIT 12`
     )
-    .all(fromIso, toIso) as Array<Record<string, unknown>>;
+    .all(fromIso, toIso, ...scopeParams) as Array<Record<string, unknown>>;
 
   const issuesTimeRows = db
     .prepare(
       `SELECT
-        substr(created_at, 1, 10) AS day,
-        COALESCE(SUM(critical_count), 0) AS critical,
-        COALESCE(SUM(high_count), 0) AS high,
-        COALESCE(SUM(medium_count), 0) AS medium,
-        COALESCE(SUM(low_count), 0) AS low
-      FROM code_reviews
-      WHERE created_at >= ? AND created_at <= ? AND status = 'completed'
-      GROUP BY substr(created_at, 1, 10)
+        substr(cr.created_at, 1, 10) AS day,
+        COALESCE(SUM(cr.critical_count), 0) AS critical,
+        COALESCE(SUM(cr.high_count), 0) AS high,
+        COALESCE(SUM(cr.medium_count), 0) AS medium,
+        COALESCE(SUM(cr.low_count), 0) AS low
+      FROM code_reviews cr
+      JOIN repositories r ON r.id = cr.repository_id
+      WHERE cr.created_at >= ? AND cr.created_at <= ? AND cr.status = 'completed' AND ${repoScopeSql}
+      GROUP BY substr(cr.created_at, 1, 10)
       ORDER BY day ASC`
     )
-    .all(fromIso, toIso) as Array<Record<string, unknown>>;
+    .all(fromIso, toIso, ...scopeParams) as Array<Record<string, unknown>>;
 
   const repoDistRows = db
     .prepare(
@@ -1602,34 +1705,37 @@ export function getDashboardAnalytics(fromIso: string, toIso: string): Dashboard
         ON cr.repository_id = r.id
         AND cr.created_at >= ? AND cr.created_at <= ?
         AND cr.status = 'completed'
+      WHERE ${repoScopeSql}
       GROUP BY r.id
       ORDER BY (critical * 4 + high * 3 + medium * 2 + low) DESC`
     )
-    .all(fromIso, toIso) as Array<Record<string, unknown>>;
+    .all(fromIso, toIso, ...scopeParams) as Array<Record<string, unknown>>;
 
   const activityRows = db
     .prepare(
       `SELECT
-        substr(created_at, 1, 10) AS day,
-        COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0) AS completed,
-        COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
+        substr(cr.created_at, 1, 10) AS day,
+        COALESCE(SUM(CASE WHEN cr.status = 'completed' THEN 1 ELSE 0 END), 0) AS completed,
+        COALESCE(SUM(CASE WHEN cr.status = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
         COUNT(*) AS total
-      FROM code_reviews
-      WHERE created_at >= ? AND created_at <= ?
-      GROUP BY substr(created_at, 1, 10)
+      FROM code_reviews cr
+      JOIN repositories r ON r.id = cr.repository_id
+      WHERE cr.created_at >= ? AND cr.created_at <= ? AND ${repoScopeSql}
+      GROUP BY substr(cr.created_at, 1, 10)
       ORDER BY day ASC`
     )
-    .all(fromIso, toIso) as Array<Record<string, unknown>>;
+    .all(fromIso, toIso, ...scopeParams) as Array<Record<string, unknown>>;
 
   const categoryRows = db
     .prepare(
-      `SELECT category, COUNT(*) AS cnt
-       FROM findings
-       WHERE created_at >= ? AND created_at <= ?
-       GROUP BY category
+      `SELECT f.category, COUNT(*) AS cnt
+       FROM findings f
+       JOIN repositories r ON r.id = f.repository_id
+       WHERE f.created_at >= ? AND f.created_at <= ? AND ${repoScopeSql}
+       GROUP BY f.category
        ORDER BY cnt DESC`
     )
-    .all(fromIso, toIso) as Array<{ category: string; cnt: number }>;
+    .all(fromIso, toIso, ...scopeParams) as Array<{ category: string; cnt: number }>;
 
   const critical = Number(reviewStats.critical_issues || 0);
   const high = Number(reviewStats.high_issues || 0);
@@ -2063,4 +2169,251 @@ export function resolveRepoIssueTopicsByIds(
     if (row) resolved.push(mapIssueTopicRow(row));
   }
   return resolved;
+}
+
+function mapUserRow(row: Record<string, unknown>): UserRecord {
+  return {
+    id: String(row.id),
+    userCode: String(row.user_code),
+    username: String(row.username),
+    displayName: String(row.display_name),
+    passwordHash: String(row.password_hash),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function toPublicUserDto(user: UserRecord): PublicUserDto {
+  return {
+    id: user.id,
+    userCode: user.userCode,
+    username: user.username,
+    displayName: user.displayName,
+    createdAt: user.createdAt,
+  };
+}
+
+export function countUsers(): number {
+  const db = getDb();
+  const row = db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
+  return Number(row.cnt || 0);
+}
+
+export function getUserById(id: string): UserRecord | null {
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapUserRow(row) : null;
+}
+
+export function getUserByUserCode(userCode: string): UserRecord | null {
+  const db = getDb();
+  const row = db
+    .prepare('SELECT * FROM users WHERE UPPER(user_code) = UPPER(?)')
+    .get(userCode.trim()) as Record<string, unknown> | undefined;
+  return row ? mapUserRow(row) : null;
+}
+
+export function getUserByUsername(username: string): UserRecord | null {
+  const db = getDb();
+  const row = db
+    .prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?)')
+    .get(username.trim()) as Record<string, unknown> | undefined;
+  return row ? mapUserRow(row) : null;
+}
+
+export function getUserByUsernameOrCode(identifier: string): UserRecord | null {
+  const normalized = identifier.trim();
+  if (!normalized) return null;
+  return getUserByUsername(normalized) || getUserByUserCode(normalized);
+}
+
+export function createUserProfile(input: {
+  userCode: string;
+  username: string;
+  displayName: string;
+  passwordHash: string;
+}): UserRecord {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const id = crypto.randomUUID();
+  const isFirstUser = countUsers() === 0;
+
+  db.prepare(
+    `INSERT INTO users (id, user_code, username, display_name, password_hash, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    input.userCode.trim().toUpperCase(),
+    input.username.trim().toLowerCase(),
+    input.displayName.trim(),
+    input.passwordHash,
+    now,
+    now
+  );
+
+  // Claim pre-existing legacy repositories only for the very first created profile
+  if (isFirstUser) {
+    db.prepare('UPDATE repositories SET owner_user_id = ? WHERE owner_user_id IS NULL').run(id);
+  }
+
+  return getUserById(id)!;
+}
+
+export function createUserSession(input: {
+  userId: string;
+  tokenHash: string;
+  expiresAt: string;
+}): void {
+  const db = getDb();
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO user_sessions (id, user_id, token_hash, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?)`
+  ).run(crypto.randomUUID(), input.userId, input.tokenHash, input.expiresAt, now);
+}
+
+export function getSessionUserByTokenHash(tokenHash: string): PublicUserDto | null {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const row = db
+    .prepare(
+      `SELECT u.*
+       FROM user_sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ? AND s.expires_at > ?`
+    )
+    .get(tokenHash, now) as Record<string, unknown> | undefined;
+  return row ? toPublicUserDto(mapUserRow(row)) : null;
+}
+
+export function deleteSessionByTokenHash(tokenHash: string): void {
+  const db = getDb();
+  db.prepare('DELETE FROM user_sessions WHERE token_hash = ?').run(tokenHash);
+}
+
+export function canUserAccessRepository(userId: string, repositoryId: string): boolean {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT 1 AS allowed
+       FROM repositories r
+       WHERE r.id = ? AND ${VISIBLE_REPO_CLAUSE}
+       LIMIT 1`
+    )
+    .get(repositoryId, userId, userId) as { allowed?: number } | undefined;
+  return Boolean(row?.allowed);
+}
+
+export function listRepositoryShares(repositoryId: string): RepositoryShareDto[] {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT
+        rs.*,
+        u.user_code AS target_user_code,
+        u.username AS target_username,
+        u.display_name AS target_display_name
+       FROM repository_shares rs
+       JOIN users u ON u.id = rs.shared_with_user_id
+       WHERE rs.repository_id = ?
+       ORDER BY rs.created_at DESC`
+    )
+    .all(repositoryId) as Array<Record<string, unknown>>;
+
+  return rows.map((row) => ({
+    id: String(row.id),
+    repositoryId: String(row.repository_id),
+    sharedWithUserId: String(row.shared_with_user_id),
+    sharedWithUserCode: String(row.target_user_code),
+    sharedWithUsername: String(row.target_username),
+    sharedWithDisplayName: String(row.target_display_name),
+    sharedByUserId: String(row.shared_by_user_id),
+    createdAt: String(row.created_at),
+  }));
+}
+
+export function shareRepositoryByUserCode(input: {
+  repositoryId: string;
+  ownerUserId: string;
+  targetUserCode: string;
+}): RepositoryShareDto {
+  const db = getDb();
+  const repo = getRepositoryById(input.repositoryId);
+  if (!repo) {
+    throw new Error('Repository not found.');
+  }
+  if (repo.ownerUserId !== input.ownerUserId) {
+    throw new Error('Only the repository owner can share this repository.');
+  }
+  if (repo.provider === 'local') {
+    throw new Error('Local files and local repositories are strictly private and cannot be shared.');
+  }
+
+  const normalizedCode = input.targetUserCode.trim().toUpperCase();
+  if (!/^[A-Z0-9]{10}$/.test(normalizedCode)) {
+    throw new Error('Share User ID must be an exact 10-character alphanumeric ID.');
+  }
+
+  const targetUser = getUserByUserCode(normalizedCode);
+  if (!targetUser) {
+    throw new Error(`No user profile found for 10-character ID "${normalizedCode}".`);
+  }
+  if (targetUser.id === input.ownerUserId) {
+    throw new Error('You already own this repository and cannot share it with yourself.');
+  }
+
+  const existing = db
+    .prepare(
+      `SELECT id FROM repository_shares
+       WHERE repository_id = ? AND shared_with_user_id = ?`
+    )
+    .get(repo.id, targetUser.id) as { id: string } | undefined;
+
+  if (existing) {
+    throw new Error(
+      `Repository is already shared with ${targetUser.displayName} (${targetUser.userCode}).`
+    );
+  }
+
+  const now = new Date().toISOString();
+  const id = crypto.randomUUID();
+  db.prepare(
+    `INSERT INTO repository_shares (id, repository_id, shared_with_user_id, shared_by_user_id, created_at)
+     VALUES (?, ?, ?, ?, ?)`
+  ).run(id, repo.id, targetUser.id, input.ownerUserId, now);
+
+  return {
+    id,
+    repositoryId: repo.id,
+    sharedWithUserId: targetUser.id,
+    sharedWithUserCode: targetUser.userCode,
+    sharedWithUsername: targetUser.username,
+    sharedWithDisplayName: targetUser.displayName,
+    sharedByUserId: input.ownerUserId,
+    createdAt: now,
+  };
+}
+
+export function revokeRepositoryShare(input: {
+  repositoryId: string;
+  ownerUserId: string;
+  targetUserId: string;
+}): boolean {
+  const db = getDb();
+  const repo = getRepositoryById(input.repositoryId);
+  if (!repo) {
+    throw new Error('Repository not found.');
+  }
+  if (repo.ownerUserId !== input.ownerUserId) {
+    throw new Error('Only the repository owner can revoke sharing access.');
+  }
+  const result = db
+    .prepare(
+      `DELETE FROM repository_shares
+       WHERE repository_id = ? AND shared_with_user_id = ?`
+    )
+    .run(repo.id, input.targetUserId);
+  return Number(result.changes || 0) > 0;
 }

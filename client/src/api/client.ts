@@ -1,6 +1,7 @@
 import {
   AiProviderType,
   AuthMethod,
+  AuthUser,
   CodeReviewDetail,
   CodeReviewListItem,
   CodingStandard,
@@ -12,6 +13,7 @@ import {
   PublicSettings,
   RepoVisibility,
   Repository,
+  RepositoryShare,
   ReviewType,
   RiskScoringPolicy,
   SeverityLevel,
@@ -19,23 +21,78 @@ import {
   StandardSelectionMode,
 } from '../types';
 
+const AUTH_TOKEN_STORAGE_KEY = 'codeguard_auth_token';
+let unauthorizedHandler: (() => void) | null = null;
+
+export function getAuthToken(): string | null {
+  try {
+    return localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setAuthToken(token: string | null): void {
+  try {
+    if (token) {
+      localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+    } else {
+      localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors in restricted environments
+  }
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const token = getAuthToken();
   const res = await fetch(url, {
+    ...options,
     headers: {
       'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(options?.headers || {}),
     },
-    ...options,
   });
 
   const data = (await res.json().catch(() => ({}))) as T & { error?: string };
   if (!res.ok) {
+    if (res.status === 401 && !url.startsWith('/api/auth/login') && !url.startsWith('/api/auth/register')) {
+      setAuthToken(null);
+      unauthorizedHandler?.();
+    }
     throw new Error(data.error || `Request failed with HTTP ${res.status}`);
   }
   return data;
 }
 
 export const api = {
+  registerProfile(payload: { username: string; displayName: string; password: string }) {
+    return request<{ user: AuthUser; token: string }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  login(payload: { identifier: string; password: string }) {
+    return request<{ user: AuthUser; token: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  logout() {
+    return request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+  },
+
+  getMe() {
+    return request<{ user: AuthUser }>('/api/auth/me');
+  },
+
   getAnalytics(range: DateRangePreset, from?: string, to?: string) {
     const params = new URLSearchParams({ range });
     if (from) params.set('from', from);
@@ -474,6 +531,25 @@ export const api = {
   consumeOAuthSession(key: string) {
     return request<{ provider: GitProvider; token: string; scopeSummary: string }>(
       `/api/oauth/session/${key}`
+    );
+  },
+
+  shareRepository(repositoryId: string, targetUserCode: string) {
+    return request<{ share: RepositoryShare; repository: Repository }>(
+      `/api/repositories/${repositoryId}/share`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ targetUserCode }),
+      }
+    );
+  },
+
+  revokeRepositoryShare(repositoryId: string, targetUserId: string) {
+    return request<{ revoked: boolean; repository: Repository }>(
+      `/api/repositories/${repositoryId}/share/${targetUserId}`,
+      {
+        method: 'DELETE',
+      }
     );
   },
 };

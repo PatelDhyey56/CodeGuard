@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express';
+import { AuthenticatedRequest } from '../middleware/auth.js';
 import {
   createCodingStandard,
   deleteCodingStandard,
@@ -365,6 +366,7 @@ router.post('/review-all-repos', async (req: Request, res: Response) => {
       mdFolderPath,
       aiProvider,
       aiModel,
+      viewerUserId: (req as AuthenticatedRequest).authUser?.id,
     });
     res.json(result);
   } catch (err) {

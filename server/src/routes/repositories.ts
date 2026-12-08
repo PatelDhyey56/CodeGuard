@@ -1,13 +1,17 @@
 import { Router, Request, Response } from 'express';
 import {
+  canUserAccessRepository,
   createRepository,
   deleteRepository,
   getRepositoryById,
   listRepoIssueTopics,
   listRepositories,
+  revokeRepositoryShare,
+  shareRepositoryByUserCode,
   toPublicRepoDto,
   updateRepository,
 } from '../db/database.js';
+import { AuthenticatedRequest } from '../middleware/auth.js';
 import {
   fetchRepositoryBranches,
   parseGitRepositoryUrl,
@@ -32,9 +36,10 @@ import { decryptSecret } from '../utils/crypto.js';
 
 const router = Router();
 
-router.get('/', (_req: Request, res: Response) => {
+router.get('/', (req: Request, res: Response) => {
   try {
-    const repos = listRepositories();
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    const repos = listRepositories(userId);
     res.json({ repositories: repos });
   } catch (err) {
     res.status(500).json({
@@ -147,6 +152,7 @@ router.post('/', async (req: Request, res: Response) => {
       resolvedScopeSummary = verified.scopeSummary || resolvedScopeSummary;
     }
 
+    const userId = (req as AuthenticatedRequest).authUser?.id || null;
     const created = createRepository({
       name: repoName,
       provider: parsed.provider,
@@ -163,6 +169,7 @@ router.post('/', async (req: Request, res: Response) => {
       slackEnabled: body.slackEnabled ?? true,
       slackChannelOverride: body.slackChannelOverride?.trim() || null,
       localHasGit,
+      ownerUserId: userId,
     });
 
     let initialReview = null;
@@ -176,7 +183,7 @@ router.post('/', async (req: Request, res: Response) => {
 
     const refreshed = getRepositoryById(created.id) || created;
     res.status(201).json({
-      repository: toPublicRepoDto(refreshed),
+      repository: toPublicRepoDto(refreshed, userId || undefined),
       initialReview,
     });
   } catch (err) {
@@ -213,6 +220,7 @@ router.post('/upload-local', async (req: Request, res: Response) => {
     const repoName =
       body.name?.trim() || body.folderLabel?.trim() || localInfo.folderName || 'local-upload';
 
+    const userId = (req as AuthenticatedRequest).authUser?.id || null;
     const created = createRepository({
       name: repoName,
       provider: 'local',
@@ -229,6 +237,7 @@ router.post('/upload-local', async (req: Request, res: Response) => {
       slackEnabled: body.slackEnabled ?? true,
       slackChannelOverride: body.slackChannelOverride?.trim() || null,
       localHasGit: false,
+      ownerUserId: userId,
     });
 
     let initialReview = null;
@@ -242,7 +251,7 @@ router.post('/upload-local', async (req: Request, res: Response) => {
 
     const refreshed = getRepositoryById(created.id) || created;
     res.status(201).json({
-      repository: toPublicRepoDto(refreshed),
+      repository: toPublicRepoDto(refreshed, userId || undefined),
       initialReview,
       writtenCount,
     });
@@ -256,9 +265,14 @@ router.post('/upload-local', async (req: Request, res: Response) => {
 router.post('/:id/upload-local', async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id);
+    const userId = (req as AuthenticatedRequest).authUser?.id;
     const existing = getRepositoryById(id);
     if (!existing) {
       res.status(404).json({ error: 'Repository not found.' });
+      return;
+    }
+    if (userId && existing.ownerUserId !== userId) {
+      res.status(403).json({ error: 'Only the repository owner can update this folder.' });
       return;
     }
 
@@ -313,7 +327,7 @@ router.post('/:id/upload-local', async (req: Request, res: Response) => {
     }
 
     res.json({
-      repository: toPublicRepoDto(updated!),
+      repository: toPublicRepoDto(updated!, userId),
       review,
       writtenCount,
     });
@@ -327,9 +341,14 @@ router.post('/:id/upload-local', async (req: Request, res: Response) => {
 router.patch('/:id', async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id);
+    const userId = (req as AuthenticatedRequest).authUser?.id;
     const existing = getRepositoryById(id);
     if (!existing) {
       res.status(404).json({ error: 'Repository not found.' });
+      return;
+    }
+    if (userId && existing.ownerUserId !== userId) {
+      res.status(403).json({ error: 'Only the repository owner can edit repository settings.' });
       return;
     }
 
@@ -433,7 +452,7 @@ router.patch('/:id', async (req: Request, res: Response) => {
       localSnapshotJson: urlUpdates.localSnapshotJson,
     });
 
-    res.json({ repository: toPublicRepoDto(updated!) });
+    res.json({ repository: toPublicRepoDto(updated!, userId) });
   } catch (err) {
     res.status(400).json({
       error: err instanceof Error ? err.message : 'Failed to update repository.',
@@ -443,7 +462,18 @@ router.patch('/:id', async (req: Request, res: Response) => {
 
 router.delete('/:id', (req: Request, res: Response) => {
   try {
-    const ok = deleteRepository(String(req.params.id));
+    const id = String(req.params.id);
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    const existing = getRepositoryById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Repository not found.' });
+      return;
+    }
+    if (userId && existing.ownerUserId !== userId) {
+      res.status(403).json({ error: 'Only the repository owner can disconnect this repository.' });
+      return;
+    }
+    const ok = deleteRepository(id);
     if (!ok) {
       res.status(404).json({ error: 'Repository not found.' });
       return;
@@ -456,11 +486,69 @@ router.delete('/:id', (req: Request, res: Response) => {
   }
 });
 
+router.post('/:id/share', (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id);
+    const ownerUserId = (req as AuthenticatedRequest).authUser?.id;
+    if (!ownerUserId) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const { targetUserCode } = (req.body || {}) as { targetUserCode?: string };
+    const share = shareRepositoryByUserCode({
+      repositoryId: id,
+      ownerUserId,
+      targetUserCode: targetUserCode || '',
+    });
+    const refreshed = getRepositoryById(id)!;
+    res.status(201).json({
+      share,
+      repository: toPublicRepoDto(refreshed, ownerUserId),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to share repository.',
+    });
+  }
+});
+
+router.delete('/:id/share/:targetUserId', (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id);
+    const targetUserId = String(req.params.targetUserId);
+    const ownerUserId = (req as AuthenticatedRequest).authUser?.id;
+    if (!ownerUserId) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const revoked = revokeRepositoryShare({
+      repositoryId: id,
+      ownerUserId,
+      targetUserId,
+    });
+    const refreshed = getRepositoryById(id)!;
+    res.json({
+      revoked,
+      repository: toPublicRepoDto(refreshed, ownerUserId),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to revoke repository share.',
+    });
+  }
+});
+
 router.get('/:id/branches', async (req: Request, res: Response) => {
   try {
-    const repo = getRepositoryById(String(req.params.id));
+    const id = String(req.params.id);
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    const repo = getRepositoryById(id);
     if (!repo) {
       res.status(404).json({ error: 'Repository not found.' });
+      return;
+    }
+    if (userId && !canUserAccessRepository(userId, id)) {
+      res.status(403).json({ error: 'Access denied for this repository.' });
       return;
     }
     const branches = await fetchRepositoryBranches(repo);
@@ -474,9 +562,15 @@ router.get('/:id/branches', async (req: Request, res: Response) => {
 
 router.post('/:id/test', async (req: Request, res: Response) => {
   try {
-    const repo = getRepositoryById(String(req.params.id));
+    const id = String(req.params.id);
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    const repo = getRepositoryById(id);
     if (!repo) {
       res.status(404).json({ error: 'Repository not found.' });
+      return;
+    }
+    if (userId && !canUserAccessRepository(userId, id)) {
+      res.status(403).json({ error: 'Access denied for this repository.' });
       return;
     }
     const token = decryptSecret(repo.encryptedToken);
@@ -497,9 +591,14 @@ router.post('/:id/test', async (req: Request, res: Response) => {
 router.get('/:id/issue-topics', (req: Request, res: Response) => {
   try {
     const id = String(req.params.id);
+    const userId = (req as AuthenticatedRequest).authUser?.id;
     const repo = getRepositoryById(id);
     if (!repo) {
       res.status(404).json({ error: 'Repository not found.' });
+      return;
+    }
+    if (userId && !canUserAccessRepository(userId, id)) {
+      res.status(403).json({ error: 'Access denied for this repository.' });
       return;
     }
     const statusParam = req.query.status ? String(req.query.status) : undefined;
@@ -517,6 +616,16 @@ router.get('/:id/issue-topics', (req: Request, res: Response) => {
 router.post('/:id/analyze', async (req: Request, res: Response) => {
   try {
     const repoId = String(req.params.id);
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    const repo = getRepositoryById(repoId);
+    if (!repo) {
+      res.status(404).json({ error: 'Repository not found.' });
+      return;
+    }
+    if (userId && !canUserAccessRepository(userId, repoId)) {
+      res.status(403).json({ error: 'Access denied for this repository.' });
+      return;
+    }
     const {
       branch,
       standardMode,
@@ -560,6 +669,16 @@ router.post('/:id/analyze', async (req: Request, res: Response) => {
 router.post('/:id/compare-branches', async (req: Request, res: Response) => {
   try {
     const repoId = String(req.params.id);
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    const repo = getRepositoryById(repoId);
+    if (!repo) {
+      res.status(404).json({ error: 'Repository not found.' });
+      return;
+    }
+    if (userId && !canUserAccessRepository(userId, repoId)) {
+      res.status(403).json({ error: 'Access denied for this repository.' });
+      return;
+    }
     const {
       baseBranch,
       targetBranch,

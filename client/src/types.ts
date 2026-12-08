@@ -114,6 +114,25 @@ export interface DiffFile {
   hunks: DiffHunk[];
 }
 
+export interface AuthUser {
+  id: string;
+  userCode: string;
+  username: string;
+  displayName: string;
+  createdAt: string;
+}
+
+export interface RepositoryShare {
+  id: string;
+  repositoryId: string;
+  sharedWithUserId: string;
+  sharedWithUserCode: string;
+  sharedWithUsername: string;
+  sharedWithDisplayName: string;
+  sharedByUserId: string;
+  createdAt: string;
+}
+
 export interface Repository {
   id: string;
   name: string;
@@ -140,6 +159,12 @@ export interface Repository {
   openCriticalCount: number;
   openHighCount: number;
   activeOpenIssuesCount?: number;
+  ownerUserId?: string | null;
+  isOwner?: boolean;
+  ownerUserCode?: string | null;
+  ownerDisplayName?: string | null;
+  canShare?: boolean;
+  sharedWith?: RepositoryShare[];
   createdAt: string;
   updatedAt: string;
 }

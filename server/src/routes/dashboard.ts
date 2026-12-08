@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { getDashboardAnalytics } from '../db/database.js';
+import { AuthenticatedRequest } from '../middleware/auth.js';
 
 const router = Router();
 
@@ -41,8 +42,9 @@ router.get('/analytics', (req: Request, res: Response) => {
     const customFrom = req.query.from ? String(req.query.from) : undefined;
     const customTo = req.query.to ? String(req.query.to) : undefined;
     const { fromIso, toIso } = resolveDateRange(range, customFrom, customTo);
+    const viewerUserId = (req as AuthenticatedRequest).authUser?.id;
 
-    const analytics = getDashboardAnalytics(fromIso, toIso);
+    const analytics = getDashboardAnalytics(fromIso, toIso, viewerUserId);
     res.json({
       range,
       from: fromIso,

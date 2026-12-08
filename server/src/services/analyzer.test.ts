@@ -35,8 +35,19 @@ import {
   createCodeReview,
   createRepository,
   deleteRepository,
+  canUserAccessRepository,
+  getDb,
   listRepoIssueTopics,
+  listRepositories,
+  revokeRepositoryShare,
+  shareRepositoryByUserCode,
 } from '../db/database.js';
+import {
+  authenticateSessionToken,
+  loginUser,
+  logoutSessionToken,
+  registerUserProfile,
+} from './authService.js';
 import {
   buildScopeKey,
   checkDuplicateCommitAttempt,
@@ -786,5 +797,127 @@ test('detectGitInFolder does not inherit ancestor .git from uploaded workspace d
     assert.equal(info.defaultBranch, 'filesystem');
   } finally {
     await fs.rm(res.workspaceDir, { recursive: true, force: true });
+  }
+});
+
+test('user auth generates unique 10-char ID, supports login/logout, isolates data & enforces local privacy', () => {
+  const suffix = Date.now().toString().slice(-6);
+  const alice = registerUserProfile({
+    username: `alice_${suffix}`,
+    displayName: 'Alice One',
+    password: 'password123',
+  });
+  const bob = registerUserProfile({
+    username: `bob_${suffix}`,
+    displayName: 'Bob Two',
+    password: 'password456',
+  });
+
+  const remoteRepo = createRepository({
+    name: `shared-remote-${suffix}`,
+    provider: 'github',
+    url: 'https://github.com/acme/shared-remote',
+    owner: 'acme',
+    repoName: 'shared-remote',
+    visibility: 'private',
+    defaultBranch: 'main',
+    selectedBranch: 'main',
+    authMethod: 'none',
+    autoReviewEnabled: false,
+    slackEnabled: false,
+    ownerUserId: alice.user.id,
+  });
+
+  const localRepo = createRepository({
+    name: `private-local-${suffix}`,
+    provider: 'local',
+    url: `/tmp/local-${suffix}`,
+    owner: 'local-upload',
+    repoName: `private-local-${suffix}`,
+    visibility: 'private',
+    defaultBranch: 'filesystem',
+    selectedBranch: null,
+    authMethod: 'none',
+    autoReviewEnabled: false,
+    slackEnabled: false,
+    ownerUserId: alice.user.id,
+  });
+
+  try {
+    // 1. Unique 10-character userCode & session auth
+    assert.match(alice.user.userCode, /^[A-Z0-9]{10}$/);
+    assert.match(bob.user.userCode, /^[A-Z0-9]{10}$/);
+    assert.notEqual(alice.user.userCode, bob.user.userCode);
+
+    const authAlice = authenticateSessionToken(alice.token);
+    assert.equal(authAlice?.id, alice.user.id);
+
+    // Login using 10-char userCode directly
+    const codeLogin = loginUser({
+      identifier: bob.user.userCode,
+      password: 'password456',
+    });
+    assert.equal(codeLogin.user.id, bob.user.id);
+
+    // Logout revokes token
+    logoutSessionToken(codeLogin.token);
+    assert.equal(authenticateSessionToken(codeLogin.token), null);
+
+    // 2. Isolation before sharing
+    const bobReposBefore = listRepositories(bob.user.id);
+    assert.equal(bobReposBefore.some((r) => r.id === remoteRepo.id), false);
+    assert.equal(canUserAccessRepository(bob.user.id, remoteRepo.id), false);
+
+    // 3. Share remote repo strictly via 10-char userCode
+    assert.throws(
+      () =>
+        shareRepositoryByUserCode({
+          repositoryId: remoteRepo.id,
+          ownerUserId: alice.user.id,
+          targetUserCode: 'SHORT',
+        }),
+      /10-character/
+    );
+
+    const share = shareRepositoryByUserCode({
+      repositoryId: remoteRepo.id,
+      ownerUserId: alice.user.id,
+      targetUserCode: bob.user.userCode.toLowerCase(),
+    });
+    assert.equal(share.sharedWithUserCode, bob.user.userCode);
+
+    const bobReposAfter = listRepositories(bob.user.id);
+    const sharedDto = bobReposAfter.find((r) => r.id === remoteRepo.id);
+    assert.ok(sharedDto);
+    assert.equal(sharedDto.isOwner, false);
+    assert.equal(sharedDto.ownerUserCode, alice.user.userCode);
+    assert.equal(sharedDto.canShare, false);
+    assert.equal(canUserAccessRepository(bob.user.id, remoteRepo.id), true);
+
+    // 4. Local files must NEVER be shareable
+    assert.throws(
+      () =>
+        shareRepositoryByUserCode({
+          repositoryId: localRepo.id,
+          ownerUserId: alice.user.id,
+          targetUserCode: bob.user.userCode,
+        }),
+      /Local files and local repositories are strictly private/
+    );
+    assert.equal(canUserAccessRepository(bob.user.id, localRepo.id), false);
+
+    // 5. Revoke remote share
+    const revoked = revokeRepositoryShare({
+      repositoryId: remoteRepo.id,
+      ownerUserId: alice.user.id,
+      targetUserId: bob.user.id,
+    });
+    assert.equal(revoked, true);
+    assert.equal(canUserAccessRepository(bob.user.id, remoteRepo.id), false);
+  } finally {
+    deleteRepository(remoteRepo.id);
+    deleteRepository(localRepo.id);
+    const db = getDb();
+    db.prepare('DELETE FROM users WHERE id IN (?, ?)').run(alice.user.id, bob.user.id);
   }
 });

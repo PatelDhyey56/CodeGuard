@@ -682,6 +682,7 @@ export async function reviewAllRepositoriesWithStandards(options: {
   mdFolderPath?: string;
   aiProvider?: AiProviderType;
   aiModel?: string;
+  viewerUserId?: string;
 }): Promise<{
   totalRepos: number;
   reviewedCount: number;
@@ -696,7 +697,7 @@ export async function reviewAllRepositoriesWithStandards(options: {
     error?: string;
   }>;
 }> {
-  const repos = listRepositories();
+  const repos = listRepositories(options.viewerUserId);
   const results: Array<{
     repositoryId: string;
     repositoryName: string;

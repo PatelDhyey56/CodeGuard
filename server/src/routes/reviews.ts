@@ -1,5 +1,10 @@
 import { Router, Request, Response } from 'express';
-import { getCodeReviewDetail, listCodeReviews } from '../db/database.js';
+import {
+  canUserAccessRepository,
+  getCodeReviewDetail,
+  listCodeReviews,
+} from '../db/database.js';
+import { AuthenticatedRequest } from '../middleware/auth.js';
 import {
   recalculateAllReviewScores,
   runBranchComparisonReview,
@@ -12,6 +17,7 @@ const router = Router();
 
 router.get('/', (req: Request, res: Response) => {
   try {
+    const viewerUserId = (req as AuthenticatedRequest).authUser?.id;
     const reviewTypeParam = req.query.reviewType ? String(req.query.reviewType) : undefined;
     const reviewType: ReviewType | 'all' | undefined =
       reviewTypeParam === 'commit' || reviewTypeParam === 'branch_diff' || reviewTypeParam === 'all'
@@ -26,6 +32,7 @@ router.get('/', (req: Request, res: Response) => {
       from: req.query.from ? String(req.query.from) : undefined,
       to: req.query.to ? String(req.query.to) : undefined,
       limit: req.query.limit ? Number(req.query.limit) : 100,
+      viewerUserId,
     });
     res.json({ reviews });
   } catch (err) {
@@ -48,9 +55,14 @@ router.post('/recalculate-scores', (_req: Request, res: Response) => {
 
 router.get('/:id', (req: Request, res: Response) => {
   try {
+    const userId = (req as AuthenticatedRequest).authUser?.id;
     const detail = getCodeReviewDetail(String(req.params.id));
     if (!detail) {
       res.status(404).json({ error: 'Code review not found.' });
+      return;
+    }
+    if (userId && !canUserAccessRepository(userId, detail.repositoryId)) {
+      res.status(403).json({ error: 'Access denied for this code review.' });
       return;
     }
     res.json({ review: detail });
@@ -63,6 +75,16 @@ router.get('/:id', (req: Request, res: Response) => {
 
 router.post('/:id/send-slack', async (req: Request, res: Response) => {
   try {
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    const detail = getCodeReviewDetail(String(req.params.id));
+    if (!detail) {
+      res.status(404).json({ error: 'Code review not found.' });
+      return;
+    }
+    if (userId && !canUserAccessRepository(userId, detail.repositoryId)) {
+      res.status(403).json({ error: 'Access denied for this code review.' });
+      return;
+    }
     const log = await sendReviewToSlack(String(req.params.id), { force: true });
     res.json({ slackLog: log });
   } catch (err) {
@@ -74,9 +96,14 @@ router.post('/:id/send-slack', async (req: Request, res: Response) => {
 
 router.post('/:id/rerun', async (req: Request, res: Response) => {
   try {
+    const userId = (req as AuthenticatedRequest).authUser?.id;
     const existing = getCodeReviewDetail(String(req.params.id));
     if (!existing) {
       res.status(404).json({ error: 'Code review not found.' });
+      return;
+    }
+    if (userId && !canUserAccessRepository(userId, existing.repositoryId)) {
+      res.status(403).json({ error: 'Access denied for this code review.' });
       return;
     }
 

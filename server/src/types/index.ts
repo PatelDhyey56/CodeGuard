@@ -123,6 +123,35 @@ export interface DiffFile {
   hunks: DiffHunk[];
 }
 
+export interface UserRecord {
+  id: string;
+  userCode: string;
+  username: string;
+  displayName: string;
+  passwordHash: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicUserDto {
+  id: string;
+  userCode: string;
+  username: string;
+  displayName: string;
+  createdAt: string;
+}
+
+export interface RepositoryShareDto {
+  id: string;
+  repositoryId: string;
+  sharedWithUserId: string;
+  sharedWithUserCode: string;
+  sharedWithUsername: string;
+  sharedWithDisplayName: string;
+  sharedByUserId: string;
+  createdAt: string;
+}
+
 export interface RepositoryRecord {
   id: string;
   name: string;
@@ -145,6 +174,7 @@ export interface RepositoryRecord {
   lastReviewAt: string | null;
   localHasGit: boolean;
   localSnapshotJson: string;
+  ownerUserId: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -161,6 +191,11 @@ export interface RepositoryPublicDto
   openCriticalCount: number;
   openHighCount: number;
   activeOpenIssuesCount?: number;
+  isOwner?: boolean;
+  ownerUserCode?: string | null;
+  ownerDisplayName?: string | null;
+  canShare?: boolean;
+  sharedWith?: RepositoryShareDto[];
 }
 
 export type IssueTopicStatus = 'open' | 'resolved';

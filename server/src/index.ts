@@ -13,6 +13,8 @@ import oauthRoutes from './routes/oauth.js';
 import webhooksRoutes from './routes/webhooks.js';
 import settingsRoutes from './routes/settings.js';
 import standardsRoutes from './routes/standards.js';
+import authRoutes from './routes/auth.js';
+import { requireAuth } from './middleware/auth.js';
 import { startAutoReviewScheduler, stopAutoReviewScheduler } from './services/scheduler.js';
 import logger from './utils/logger.js';
 
@@ -42,14 +44,15 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-app.use('/api/dashboard', dashboardRoutes);
-app.use('/api/repositories', repositoriesRoutes);
-app.use('/api/reviews', reviewsRoutes);
-app.use('/api/slack', slackRoutes);
+app.use('/api/auth', authRoutes);
+app.use('/api/dashboard', requireAuth, dashboardRoutes);
+app.use('/api/repositories', requireAuth, repositoriesRoutes);
+app.use('/api/reviews', requireAuth, reviewsRoutes);
+app.use('/api/slack', requireAuth, slackRoutes);
 app.use('/api/oauth', oauthRoutes);
 app.use('/api/webhooks', webhooksRoutes);
-app.use('/api/settings', settingsRoutes);
-app.use('/api/standards', standardsRoutes);
+app.use('/api/settings', requireAuth, settingsRoutes);
+app.use('/api/standards', requireAuth, standardsRoutes);
 
 // Serve built client in production if present
 const clientDist = path.resolve(process.cwd(), '../client/dist');

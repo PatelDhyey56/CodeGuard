@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import envConfig from '../config/env.js';
 import { consumeOAuthState, saveOAuthState } from '../db/database.js';
+import { requireAuth } from '../middleware/auth.js';
 import { buildOAuthAuthorizeUrl, exchangeOAuthCode } from '../services/gitProvider.js';
 import { GitProvider } from '../types/index.js';
 import { decryptSecret, encryptSecret, generateRandomToken } from '../utils/crypto.js';
@@ -13,7 +14,7 @@ const pendingOAuthTokens = new Map<
   { provider: GitProvider; encryptedToken: string; scopeSummary: string; expiresAt: number }
 >();
 
-router.get('/:provider/start', (req: Request, res: Response) => {
+router.get('/:provider/start', requireAuth, (req: Request, res: Response) => {
   try {
     const provider = String(req.params.provider) as GitProvider;
     if (provider !== 'github' && provider !== 'gitlab') {
@@ -78,7 +79,7 @@ router.get('/:provider/callback', async (req: Request, res: Response) => {
   }
 });
 
-router.get('/session/:key', (req: Request, res: Response) => {
+router.get('/session/:key', requireAuth, (req: Request, res: Response) => {
   const key = String(req.params.key);
   const entry = pendingOAuthTokens.get(key);
   if (!entry || entry.expiresAt < Date.now()) {
