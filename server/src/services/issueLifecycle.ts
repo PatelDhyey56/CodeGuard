@@ -1,13 +1,15 @@
 import {
-  findLatestCompletedReviewForScope,
+  findCompletedReviewForCommit,
   getCodeReviewDetail,
   listRepoIssueTopics,
   resolveRepoIssueTopicsByIds,
+  updateReviewIssueLifecycle,
   upsertOpenRepoIssueTopic,
 } from '../db/database.js';
 import {
   AnalyzedFindingInput,
   CodeReviewDetailDto,
+  CodeSuggestionRecord,
   DiffFile,
   IssueLifecycleSummary,
   RepoIssueTopicRecord,
@@ -56,15 +58,16 @@ export function checkDuplicateCommitAttempt(params: {
     params.targetBranch
   );
 
-  const latest = findLatestCompletedReviewForScope(
+  const existing = findCompletedReviewForCommit(
     params.repositoryId,
     params.reviewType,
     params.branch,
+    params.commitSha,
     params.baseBranch,
     params.targetBranch
   );
 
-  if (!latest || latest.commitSha !== params.commitSha) {
+  if (!existing) {
     return null;
   }
 
@@ -73,20 +76,22 @@ export function checkDuplicateCommitAttempt(params: {
     status: 'open',
   });
 
-  if (openTopics.length === 0) {
-    return null;
-  }
-
-  const detail = getCodeReviewDetail(latest.id);
+  const detail = getCodeReviewDetail(existing.id);
   if (!detail) {
     return null;
   }
+
+  const shortSha = params.commitSha.slice(0, 7);
+  const message =
+    openTopics.length > 0
+      ? `This branch/code (${shortSha}) was already reviewed on this repository with ${openTopics.length} open issue(s). Update or fix the code before reviewing again — no duplicate review was created.`
+      : `This branch/code (${shortSha}) was already reviewed on this repository (${existing.branch}). Commit new changes before reviewing again — no duplicate review was created.`;
 
   const lifecycle: IssueLifecycleSummary = {
     status: 'already_raised',
     deduplicated: true,
     scopeKey,
-    message: `Issues were already raised on the previous check (${params.commitSha.slice(0, 7)}) and the code has not been fixed yet. Commit a fix to re-check — no duplicate issues were created.`,
+    message,
     newTopics: [],
     alreadyRaisedTopics: openTopics,
     resolvedTopics: [],
@@ -230,5 +235,112 @@ export function reconcileCommitIssueTopics(params: {
       resolvedTopics,
       activeOpenCount,
     },
+  };
+}
+
+export function solveIssuesFromApprovedSuggestions(params: {
+  review: CodeReviewDetailDto;
+  approvedSuggestions: CodeSuggestionRecord[];
+  customFilePaths?: string[];
+  resolvedRefSha: string;
+  actionLabel: 'commit' | 'zip_download';
+}): {
+  solvedTopics: RepoIssueTopicRecord[];
+  activeOpenCount: number;
+  lifecycle: IssueLifecycleSummary;
+} {
+  const scopeKey =
+    params.review.issueLifecycle?.scopeKey ||
+    buildScopeKey(
+      params.review.reviewType,
+      params.review.branch,
+      params.review.baseBranch,
+      params.review.targetBranch
+    );
+
+  const openTopicsAll = listRepoIssueTopics(params.review.repositoryId, {
+    status: 'open',
+  });
+  const customFiles = new Set(
+    (params.customFilePaths || []).map((p) => p.trim().replace(/\\/g, '/').toLowerCase())
+  );
+
+  const matchedTopicIds: string[] = [];
+  for (const topic of openTopicsAll) {
+    const topicFile = topic.filePath.trim().replace(/\\/g, '/').toLowerCase();
+    const topicRule = topic.ruleId.trim().toLowerCase();
+    const topicTitle = topic.title.trim().toLowerCase();
+
+    if (customFiles.has(topicFile)) {
+      matchedTopicIds.push(topic.id);
+      continue;
+    }
+
+    const matchedBySuggestion = params.approvedSuggestions.some((s) => {
+      const sugFile = s.filePath.trim().replace(/\\/g, '/').toLowerCase();
+      const sugRule = s.ruleId.trim().toLowerCase();
+      const sugTitle = s.title.trim().toLowerCase();
+      const sameFileOrGeneric =
+        sugFile === topicFile || topicFile === 'general' || topicFile === 'repository';
+      return sameFileOrGeneric && (sugRule === topicRule || sugTitle === topicTitle);
+    });
+
+    if (matchedBySuggestion) {
+      matchedTopicIds.push(topic.id);
+    }
+  }
+
+  const solvedTopics =
+    matchedTopicIds.length > 0
+      ? resolveRepoIssueTopicsByIds(matchedTopicIds, params.resolvedRefSha)
+      : [];
+
+  const remainingScopeOpen = listRepoIssueTopics(params.review.repositoryId, {
+    scopeKey,
+    status: 'open',
+  });
+
+  const prev = params.review.issueLifecycle;
+  const solvedIdSet = new Set(solvedTopics.map((t) => t.id));
+  const mergedResolved = [...(prev?.resolvedTopics || [])];
+  for (const st of solvedTopics) {
+    if (!mergedResolved.some((r) => r.id === st.id)) {
+      mergedResolved.push(st);
+    }
+  }
+  const remainingNew = (prev?.newTopics || []).filter((t) => !solvedIdSet.has(t.id));
+  const remainingAlready = (prev?.alreadyRaisedTopics || []).filter(
+    (t) => !solvedIdSet.has(t.id)
+  );
+
+  const shortRef = params.resolvedRefSha.slice(0, 7);
+  const actionText =
+    params.actionLabel === 'commit'
+      ? `commit ${shortRef}`
+      : 'Final Approval (.zip download)';
+
+  const lifecycle: IssueLifecycleSummary = {
+    status:
+      remainingScopeOpen.length === 0 && mergedResolved.length > 0
+        ? 'resolved'
+        : prev?.status || 'clean',
+    deduplicated: false,
+    scopeKey,
+    message:
+      solvedTopics.length > 0
+        ? `Solved ${solvedTopics.length} code issue(s) via ${actionText}. Remaining open on scope: ${remainingScopeOpen.length}.`
+        : prev?.message || 'Approved code updates applied.',
+    newTopics: remainingNew,
+    alreadyRaisedTopics: remainingAlready,
+    resolvedTopics: mergedResolved,
+    activeOpenCount: remainingScopeOpen.length,
+  };
+
+  updateReviewIssueLifecycle(params.review.id, lifecycle);
+
+  return {
+    solvedTopics,
+    activeOpenCount: remainingScopeOpen.length,
+    lifecycle,
   };
 }

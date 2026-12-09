@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   Bell,
   BookOpenCheck,
+  Code2,
   ExternalLink,
   FileCode2,
   GitBranch,
@@ -38,9 +39,10 @@ import {
 } from './CheckOptionsBar';
 import { DiffFilesViewer } from './DiffFilesViewer';
 import { FindingsList } from './FindingsList';
-import { IssueLifecycleBanner } from './IssueLifecycleBanner';
 import { MajorChangesPanel } from './MajorChangesPanel';
 import { RiskScoreBreakdownCard } from './RiskScoreBreakdownCard';
+import { WebVsCodeReviewPanel } from './WebVsCodeReviewPanel';
+import { openWebVsCodeTab } from '../utils/vscodeLauncher';
 
 interface BranchCompareViewProps {
   repositories: Repository[];
@@ -97,8 +99,18 @@ export function BranchCompareView({
   const [compareError, setCompareError] = useState('');
   const [result, setResult] = useState<CodeReviewDetail | null>(null);
   const [activeSubTab, setActiveSubTab] = useState<
-    'major' | 'findings' | 'commits' | 'diff'
+    'major' | 'findings' | 'vscode_fixes' | 'commits' | 'diff'
   >('major');
+  const [vsCodeFocusFile, setVsCodeFocusFile] = useState<string | null>(null);
+  const vsCodePanelRef = useRef<HTMLDivElement | null>(null);
+
+  const openVsCodeForFile = useCallback((filePath?: string | null) => {
+    setVsCodeFocusFile(filePath || null);
+    setActiveSubTab('vscode_fixes');
+    setTimeout(() => {
+      vsCodePanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  }, []);
   const [severityFilter, setSeverityFilter] = useState<'all' | SeverityLevel>('all');
   const [sendingSlack, setSendingSlack] = useState(false);
   const [toast, setToast] = useState('');
@@ -187,6 +199,9 @@ export function BranchCompareView({
   useEffect(() => {
     if (selectedRepo) {
       loadBranchesForRepo(selectedRepo);
+      if (selectedRepo.isOwner === false) {
+        setSlackNotifyMode('none');
+      }
     } else {
       setBranches([]);
       setBaseBranch('');
@@ -201,15 +216,20 @@ export function BranchCompareView({
     setToast('');
     try {
       const checkPayload = resolveCheckPayload(checkSelection);
+      const canNotifySlack = selectedRepo.isOwner !== false;
       const { review } = await api.compareBranches(selectedRepo.id, {
         baseBranch: baseBranch.trim(),
         targetBranch: targetBranch.trim(),
-        sendSlack: slackNotifyMode === 'always',
-        sendSlackIfHighRisk: slackNotifyMode === 'high_risk',
+        sendSlack: canNotifySlack && slackNotifyMode === 'always',
+        sendSlackIfHighRisk: canNotifySlack && slackNotifyMode === 'high_risk',
         ...checkPayload,
       });
       setResult(review);
-      setActiveSubTab(review.majorChanges.length > 0 ? 'major' : 'findings');
+      setActiveSubTab(
+        (review.suggestions?.length || 0) > 0 || review.findings.length > 0
+          ? 'vscode_fixes'
+          : 'diff'
+      );
       if (review.issueLifecycle?.deduplicated || review.issueLifecycle?.status === 'resolved') {
         setToast(review.issueLifecycle.message);
       } else if (
@@ -235,7 +255,11 @@ export function BranchCompareView({
     try {
       const { review } = await api.getReviewDetail(reviewId);
       setResult(review);
-      setActiveSubTab(review.majorChanges.length > 0 ? 'major' : 'findings');
+      setActiveSubTab(
+        (review.suggestions?.length || 0) > 0 || review.findings.length > 0
+          ? 'vscode_fixes'
+          : 'diff'
+      );
     } catch (err) {
       setCompareError(
         err instanceof Error ? err.message : 'Failed to load branch comparison.'
@@ -465,17 +489,23 @@ export function BranchCompareView({
           <div className="flex items-center gap-2 text-xs text-slate-300">
             <Bell className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
             <span>Slack Alert:</span>
-            <select
-              value={slackNotifyMode}
-              onChange={(e) =>
-                setSlackNotifyMode(e.target.value as 'high_risk' | 'always' | 'none')
-              }
-              className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-            >
-              <option value="high_risk">Auto-Send if Risk is High (Recommended)</option>
-              <option value="always">Always Send Report to Slack</option>
-              <option value="none">Manual Only (Do Not Auto-Send)</option>
-            </select>
+            {selectedRepo?.isOwner === false ? (
+              <span className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-400">
+                Notify config &amp; alerts managed by repository creator
+              </span>
+            ) : (
+              <select
+                value={slackNotifyMode}
+                onChange={(e) =>
+                  setSlackNotifyMode(e.target.value as 'high_risk' | 'always' | 'none')
+                }
+                className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+              >
+                <option value="high_risk">Auto-Send if Risk is High (Recommended)</option>
+                <option value="always">Always Send Report to Slack</option>
+                <option value="none">Manual Only (Do Not Auto-Send)</option>
+              </select>
+            )}
           </div>
 
           <button
@@ -558,16 +588,38 @@ export function BranchCompareView({
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={handleSendSlack}
-                disabled={sendingSlack}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 disabled:opacity-50"
-              >
-                <Send className="w-3.5 h-3.5 text-indigo-400" />
-                {sendingSlack ? 'Sending...' : 'Send Report to Slack'}
-              </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {(result.findings.length > 0 || (result.suggestions?.length || 0) > 0) && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => openWebVsCodeTab(result.id, vsCodeFocusFile)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-semibold text-white"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    Open in Web VS Code (New Tab)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openVsCodeForFile(null)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-sky-500/40 text-xs font-semibold text-sky-200"
+                  >
+                    <Code2 className="w-3.5 h-3.5" />
+                    Inline VS Code
+                  </button>
+                </>
+              )}
+              {selectedRepo?.isOwner !== false && (
+                <button
+                  type="button"
+                  onClick={handleSendSlack}
+                  disabled={sendingSlack}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 disabled:opacity-50"
+                >
+                  <Send className="w-3.5 h-3.5 text-indigo-400" />
+                  {sendingSlack ? 'Sending...' : 'Send Report to Slack'}
+                </button>
+              )}
             </div>
           </div>
 
@@ -625,11 +677,48 @@ export function BranchCompareView({
             riskScore={result.riskScore}
           />
 
-          <IssueLifecycleBanner lifecycle={result.issueLifecycle} />
-
-          {/* Sub-tabs */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+          {/* Sub-tabs (1: VS Code, 2: File Diffs, 3: Commits, 4: Major Changes, Last: Line-Level Findings) */}
+          <div
+            ref={vsCodePanelRef}
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2"
+          >
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setActiveSubTab('vscode_fixes')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                  activeSubTab === 'vscode_fixes'
+                    ? 'bg-sky-600 text-white'
+                    : 'text-sky-300 hover:text-white bg-sky-500/10 border border-sky-500/30'
+                }`}
+              >
+                <Code2 className="w-3.5 h-3.5" />
+                Web VS Code Fixes ({result.suggestions?.length || result.findings.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSubTab('diff')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                  activeSubTab === 'diff'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <FileCode2 className="w-3.5 h-3.5" />
+                File Diffs ({result.diffFiles.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSubTab('commits')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                  activeSubTab === 'commits'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <GitCommitHorizontal className="w-3.5 h-3.5" />
+                Commits ({result.commits.length})
+              </button>
               <button
                 type="button"
                 onClick={() => setActiveSubTab('major')}
@@ -653,30 +742,6 @@ export function BranchCompareView({
               >
                 <ShieldAlert className="w-3.5 h-3.5" />
                 Line-Level Findings ({result.findings.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveSubTab('commits')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
-                  activeSubTab === 'commits'
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <GitCommitHorizontal className="w-3.5 h-3.5" />
-                Commits ({result.commits.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveSubTab('diff')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
-                  activeSubTab === 'diff'
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <FileCode2 className="w-3.5 h-3.5" />
-                File Diffs ({result.diffFiles.length})
               </button>
             </div>
 
@@ -708,6 +773,25 @@ export function BranchCompareView({
             <FindingsList
               findings={filteredFindings}
               emptyMessage="No line-level risk findings detected between these branches."
+              onOpenInVsCode={(finding) => openVsCodeForFile(finding.filePath)}
+              onOpenAllInVsCode={() => openVsCodeForFile(null)}
+              onOpenInNewTab={(finding) =>
+                openWebVsCodeTab(result.id, finding?.filePath || null)
+              }
+            />
+          )}
+
+          {activeSubTab === 'vscode_fixes' && selectedRepo && (
+            <WebVsCodeReviewPanel
+              review={result}
+              repository={selectedRepo}
+              focusFilePath={vsCodeFocusFile}
+              onSuggestionsUpdated={(updated) => {
+                setResult((prev) => (prev ? { ...prev, suggestions: updated } : prev));
+              }}
+              onCommitted={() => {
+                onRefresh();
+              }}
             />
           )}
 

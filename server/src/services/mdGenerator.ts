@@ -1,8 +1,10 @@
 import crypto from 'crypto';
 import {
   createCodingStandard,
+  getCodingStandardById,
   getRuntimeSettings,
-  listCodingStandards,
+  listOwnedCodingStandards,
+  toPublicStandardDto,
   updateCodingStandard,
 } from '../db/database.js';
 import { decryptSecret } from '../utils/crypto.js';
@@ -25,6 +27,7 @@ export interface GenerateAiStandardInput {
   focus?: string;
   saveImmediately?: boolean;
   targetStandardId?: string;
+  ownerUserId?: string;
 }
 
 export interface GenerateAiStandardResult {
@@ -454,7 +457,7 @@ export async function generateAiCodingStandard(
     preset?.fileName ||
     `${sanitizeSlug(normalizedLang)}-standards.md`;
 
-  const runtime = getRuntimeSettings();
+  const runtime = getRuntimeSettings(input.ownerUserId);
   const customAdvice = runtime.customRecommendations
     .filter(
       (r) =>
@@ -545,16 +548,31 @@ export async function generateAiCodingStandard(
   let savedStandard: ReturnType<typeof createCodingStandard> | null = null;
 
   if (shouldSave) {
-    const existing = listCodingStandards().find(
-      (item) =>
-        (input.targetStandardId && item.id === input.targetStandardId) ||
-        item.fileName.toLowerCase() === resolvedFileName.toLowerCase()
-    );
+    const ownedStandards = input.ownerUserId
+      ? listOwnedCodingStandards(input.ownerUserId)
+      : listOwnedCodingStandards('');
+
+    let existing = null;
+    if (input.targetStandardId) {
+      const target = getCodingStandardById(input.targetStandardId);
+      if (!target) {
+        throw new Error('Target coding standard not found.');
+      }
+      if (input.ownerUserId && target.ownerUserId !== input.ownerUserId) {
+        throw new Error('Only the owner can update or recreate this .md file.');
+      }
+      existing = target;
+    } else {
+      existing =
+        ownedStandards.find(
+          (item) => item.fileName.toLowerCase() === resolvedFileName.toLowerCase()
+        ) || null;
+    }
 
     const description = `${preset?.tagline || `AI-generated ${normalizedLang} review standards`} (AI rev ${revisionId} via ${engineUsed})`;
 
     if (existing) {
-      savedStandard = updateCodingStandard(existing.id, {
+      const updated = updateCodingStandard(existing.id, {
         title: resolvedTitle,
         fileName: resolvedFileName,
         language: normalizedLang,
@@ -562,9 +580,13 @@ export async function generateAiCodingStandard(
         content: generatedContent,
         extractedRulesCount,
       });
+      savedStandard = updated
+        ? toPublicStandardDto(updated, input.ownerUserId)
+        : null;
     } else {
-      const hasDefaultForLang = listCodingStandards(normalizedLang).some(
-        (item) => item.isDefault
+      const hasDefaultForLang = ownedStandards.some(
+        (item) =>
+          item.language.toLowerCase() === normalizedLang && item.isDefault
       );
       savedStandard = createCodingStandard({
         title: resolvedTitle,
@@ -574,6 +596,7 @@ export async function generateAiCodingStandard(
         content: generatedContent,
         isDefault: !hasDefaultForLang,
         extractedRulesCount,
+        ownerUserId: input.ownerUserId || null,
       });
     }
   }

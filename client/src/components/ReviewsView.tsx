@@ -42,8 +42,13 @@ export function ReviewsView({
   const [sendingBulk, setSendingBulk] = useState(false);
   const [recalcMsg, setRecalcMsg] = useState('');
 
+  const ownedRepoIds = new Set(
+    repositories.filter((repo) => repo.isOwner !== false).map((repo) => repo.id)
+  );
+
   const unsentHighRiskReviews = reviews.filter(
     (r) =>
+      ownedRepoIds.has(r.repositoryId) &&
       r.status === 'completed' &&
       (r.productionVerdict !== 'SAFE_TO_DEPLOY' ||
         r.criticalCount > 0 ||
@@ -322,27 +327,29 @@ export function ReviewsView({
                     </td>
                     <td className="py-3.5 px-4 text-right">
                       <div className="inline-flex items-center gap-1.5">
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleSendOneToSlack(rev.id);
-                          }}
-                          disabled={sendingReviewId === rev.id}
-                          title="Send review report to Slack"
-                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border text-[11px] font-medium transition-colors disabled:opacity-50 ${
-                            rev.productionVerdict !== 'SAFE_TO_DEPLOY' &&
-                            rev.slackStatus !== 'delivered'
-                              ? 'bg-rose-600/20 border-rose-500/40 text-rose-200 hover:bg-rose-600 hover:text-white'
-                              : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800'
-                          }`}
-                        >
-                          <Send className="w-3 h-3" />
-                          {sendingReviewId === rev.id
-                            ? 'Sending...'
-                            : rev.slackStatus === 'delivered'
-                            ? 'Resend'
-                            : 'Slack'}
-                        </button>
+                        {ownedRepoIds.has(rev.repositoryId) && (
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleSendOneToSlack(rev.id);
+                            }}
+                            disabled={sendingReviewId === rev.id}
+                            title="Send review report to Slack"
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                              rev.productionVerdict !== 'SAFE_TO_DEPLOY' &&
+                              rev.slackStatus !== 'delivered'
+                                ? 'bg-rose-600/20 border-rose-500/40 text-rose-200 hover:bg-rose-600 hover:text-white'
+                                : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800'
+                            }`}
+                          >
+                            <Send className="w-3 h-3" />
+                            {sendingReviewId === rev.id
+                              ? 'Sending...'
+                              : rev.slackStatus === 'delivered'
+                              ? 'Resend'
+                              : 'Slack'}
+                          </button>
+                        )}
                         <button
                           onClick={(e) => {
                             e.stopPropagation();

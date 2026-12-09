@@ -15,11 +15,12 @@ import {
 import { api, getAuthToken, setAuthToken, setUnauthorizedHandler } from './api/client';
 import { AuthView } from './components/AuthView';
 import { DashboardView } from './components/DashboardView';
+import { FullScreenVsCodePage } from './components/FullScreenVsCodePage';
 import { RepoOnboardingModal } from './components/RepoOnboardingModal';
 import { RepositoriesView } from './components/RepositoriesView';
-import { ReviewDetailModal } from './components/ReviewDetailModal';
 import { ReviewsAndSlackView } from './components/ReviewsAndSlackView';
 import { SettingsView } from './components/SettingsView';
+import { clearVsCodeTabParams, getVsCodeTabParams } from './utils/vscodeLauncher';
 import {
   AuthUser,
   CodeReviewListItem,
@@ -62,7 +63,9 @@ export function App() {
   const [copiedUserCode, setCopiedUserCode] = useState(false);
 
   const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [selectedIssuesRepoId, setSelectedIssuesRepoId] = useState<string | null>(null);
   const [selectedReviewId, setSelectedReviewId] = useState<string | null>(null);
+  const [vsCodeTab, setVsCodeTab] = useState(() => getVsCodeTabParams());
   const [oauthPrefill, setOauthPrefill] = useState<{
     provider: GitProvider;
     token: string;
@@ -78,6 +81,7 @@ export function App() {
     setSlackLogs([]);
     setSettings(null);
     setStandards([]);
+    setSelectedIssuesRepoId(null);
     setSelectedReviewId(null);
     setOnboardingOpen(false);
   }, []);
@@ -154,6 +158,36 @@ export function App() {
     }
   }, [currentUser, loadAll]);
 
+  const openRepoIssuesPage = useCallback(
+    (repoId: string, reviewId: string | null = null) => {
+      setSelectedIssuesRepoId(repoId);
+      setSelectedReviewId(reviewId);
+      setActiveTab('repositories');
+    },
+    []
+  );
+
+  const inspectReviewOnIssuesPage = useCallback(
+    async (reviewId: string) => {
+      const matched = reviews.find((r) => r.id === reviewId);
+      if (matched) {
+        setSelectedIssuesRepoId(matched.repositoryId);
+        setSelectedReviewId(reviewId);
+        setActiveTab('repositories');
+        return;
+      }
+      try {
+        const res = await api.getReviewDetail(reviewId);
+        setSelectedIssuesRepoId(res.review.repositoryId);
+      } catch {
+        // Fallback: keep current repo selection if review fetch fails
+      }
+      setSelectedReviewId(reviewId);
+      setActiveTab('repositories');
+    },
+    [reviews]
+  );
+
   // Handle OAuth callback redirect or deep-link ?review=...
   useEffect(() => {
     if (!currentUser) return;
@@ -162,7 +196,7 @@ export function App() {
     const oauthSession = params.get('oauthSession');
 
     if (reviewParam) {
-      setSelectedReviewId(reviewParam);
+      inspectReviewOnIssuesPage(reviewParam);
     }
     if (oauthSession) {
       api
@@ -176,7 +210,7 @@ export function App() {
           window.history.replaceState({}, '', '/');
         });
     }
-  }, [currentUser]);
+  }, [currentUser, inspectReviewOnIssuesPage]);
 
   async function handleLogout() {
     try {
@@ -253,6 +287,21 @@ export function App() {
     );
   }
 
+  if (vsCodeTab.reviewId) {
+    return (
+      <FullScreenVsCodePage
+        reviewId={vsCodeTab.reviewId}
+        initialFilePath={vsCodeTab.filePath}
+        repositories={repositories}
+        onExitVsCode={() => {
+          clearVsCodeTabParams();
+          setVsCodeTab({ reviewId: null, filePath: null });
+        }}
+        onRefresh={loadAll}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen lg:h-screen lg:overflow-hidden bg-slate-950 text-slate-100 flex flex-col lg:flex-row">
       {/* Static Sidebar (unaffected by page height or page data) */}
@@ -271,7 +320,13 @@ export function App() {
           {primaryNavItems.map((item) => (
             <button
               key={item.id}
-              onClick={() => setActiveTab(item.id)}
+              onClick={() => {
+                if (item.id === 'repositories') {
+                  setSelectedIssuesRepoId(null);
+                  setSelectedReviewId(null);
+                }
+                setActiveTab(item.id);
+              }}
               className={`flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === item.id
                   ? 'bg-indigo-600 text-white shadow-sm'
@@ -452,8 +507,13 @@ export function App() {
                 setCustomTo(t);
               }}
               onOpenOnboarding={() => setOnboardingOpen(true)}
-              onInspectReview={(id) => setSelectedReviewId(id)}
-              onNavigateRepositories={() => setActiveTab('repositories')}
+              onInspectReview={inspectReviewOnIssuesPage}
+              onOpenRepoIssues={(repoId) => openRepoIssuesPage(repoId, null)}
+              onNavigateRepositories={() => {
+                setSelectedIssuesRepoId(null);
+                setSelectedReviewId(null);
+                setActiveTab('repositories');
+              }}
               onSeedSampleData={handleSeedSample}
               seeding={seeding}
             />
@@ -462,16 +522,25 @@ export function App() {
           {activeTab === 'repositories' && (
             <RepositoriesView
               repositories={repositories}
-              reviews={reviews}
               standards={standards}
               settings={settings}
+              selectedIssuesRepoId={selectedIssuesRepoId}
+              selectedReviewId={selectedReviewId}
               onOpenOnboarding={() => setOnboardingOpen(true)}
               onNavigateStandards={() => {
                 setSettingsSubTab('standards');
                 setActiveTab('settings');
               }}
+              onOpenRepoIssues={(repoId, reviewId) =>
+                openRepoIssuesPage(repoId, reviewId ?? null)
+              }
+              onCloseRepoIssues={() => {
+                setSelectedIssuesRepoId(null);
+                setSelectedReviewId(null);
+              }}
+              onSelectReview={(revId) => setSelectedReviewId(revId)}
               onRefresh={loadAll}
-              onInspectReview={(id) => setSelectedReviewId(id)}
+              onInspectReview={inspectReviewOnIssuesPage}
             />
           )}
 
@@ -481,7 +550,7 @@ export function App() {
               repositories={repositories}
               logs={slackLogs}
               settings={settings}
-              onInspectReview={(id) => setSelectedReviewId(id)}
+              onInspectReview={inspectReviewOnIssuesPage}
               onRefresh={loadAll}
             />
           )}
@@ -509,16 +578,8 @@ export function App() {
         }}
         onCreated={(reviewId) => {
           loadAll();
-          if (reviewId) setSelectedReviewId(reviewId);
+          if (reviewId) inspectReviewOnIssuesPage(reviewId);
         }}
-      />
-
-      <ReviewDetailModal
-        reviewId={selectedReviewId}
-        settings={settings}
-        standards={standards}
-        onClose={() => setSelectedReviewId(null)}
-        onUpdated={loadAll}
       />
     </div>
   );

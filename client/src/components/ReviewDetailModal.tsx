@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Bell,
   BookOpenCheck,
+  Code2,
   ExternalLink,
   FileCode2,
   GitCommitHorizontal,
@@ -32,11 +33,12 @@ import {
 } from './CheckOptionsBar';
 import { DiffFilesViewer } from './DiffFilesViewer';
 import { FindingsList } from './FindingsList';
-import { IssueLifecycleBanner } from './IssueLifecycleBanner';
 import { MajorChangesPanel } from './MajorChangesPanel';
 import { ModalFrame } from './ModalFrame';
 import { RiskScoreBreakdownCard } from './RiskScoreBreakdownCard';
 import { StatusBanner } from './StatusBanner';
+import { WebVsCodeReviewPanel } from './WebVsCodeReviewPanel';
+import { openWebVsCodeTab } from '../utils/vscodeLauncher';
 
 interface ReviewDetailModalProps {
   reviewId: string | null;
@@ -56,7 +58,19 @@ export function ReviewDetailModal({
   const [review, setReview] = useState<CodeReviewDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [tab, setTab] = useState<'major' | 'findings' | 'commits' | 'diff' | 'slack'>('findings');
+  const [tab, setTab] = useState<
+    'major' | 'findings' | 'vscode_fixes' | 'commits' | 'diff' | 'slack'
+  >('findings');
+  const [vsCodeFocusFile, setVsCodeFocusFile] = useState<string | null>(null);
+  const vsCodePanelRef = useRef<HTMLDivElement | null>(null);
+
+  const openVsCodeForFile = (filePath?: string | null) => {
+    setVsCodeFocusFile(filePath || null);
+    setTab('vscode_fixes');
+    setTimeout(() => {
+      vsCodePanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  };
   const [severityFilter, setSeverityFilter] = useState<'all' | SeverityLevel>('all');
   const [sendingSlack, setSendingSlack] = useState(false);
   const [rerunning, setRerunning] = useState(false);
@@ -77,9 +91,9 @@ export function ReviewDetailModal({
       .then((res) => {
         setReview(res.review);
         setTab(
-          res.review.reviewType === 'branch_diff' && res.review.majorChanges.length > 0
-            ? 'major'
-            : 'findings'
+          (res.review.suggestions?.length || 0) > 0 || res.review.findings.length > 0
+            ? 'vscode_fixes'
+            : 'diff'
         );
       })
       .catch((err) => {
@@ -188,6 +202,26 @@ export function ReviewDetailModal({
       headerExtra={
         review ? (
           <div className="flex flex-wrap items-center gap-2">
+            {(review.findings.length > 0 || (review.suggestions?.length || 0) > 0) && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => openWebVsCodeTab(review.id, vsCodeFocusFile)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-semibold text-white"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  VS Code (New Tab)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openVsCodeForFile(null)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-sky-500/40 text-xs font-semibold text-sky-200"
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  Inline VS Code
+                </button>
+              </>
+            )}
             <button
               onClick={handleSendSlack}
               disabled={sendingSlack}
@@ -306,11 +340,48 @@ export function ReviewDetailModal({
                 riskScore={review.riskScore}
               />
 
-              <IssueLifecycleBanner lifecycle={review.issueLifecycle} />
-
-              {/* Tabs */}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+              {/* Tabs (1: VS Code, 2: Diff, 3: Commits, 4: Major Changes, 5: Detailed Findings, Last: Slack) */}
+              <div
+                ref={vsCodePanelRef}
+                className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2"
+              >
                 <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={() => setTab('vscode_fixes')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                      tab === 'vscode_fixes'
+                        ? 'bg-sky-600 text-white'
+                        : 'text-sky-300 hover:text-white bg-sky-500/10 border border-sky-500/30'
+                    }`}
+                  >
+                    <Code2 className="w-3.5 h-3.5" />
+                    Web VS Code Fixes ({review.suggestions?.length || review.findings.length})
+                  </button>
+                  <button
+                    onClick={() => setTab('diff')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                      tab === 'diff'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <FileCode2 className="w-3.5 h-3.5" />
+                    {review.reviewType === 'branch_diff' ? 'Branch Diff' : 'Commit vs Parent Diff'} (
+                    {review.diffFiles.length} files)
+                  </button>
+                  {review.reviewType === 'branch_diff' && (
+                    <button
+                      onClick={() => setTab('commits')}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                        tab === 'commits'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <GitCommitHorizontal className="w-3.5 h-3.5" />
+                      Commits ({review.commits.length})
+                    </button>
+                  )}
                   {(review.reviewType === 'branch_diff' || review.majorChanges.length > 0) && (
                     <button
                       onClick={() => setTab('major')}
@@ -334,31 +405,6 @@ export function ReviewDetailModal({
                   >
                     <ShieldAlert className="w-3.5 h-3.5" />
                     Risk Findings ({review.findings.length})
-                  </button>
-                  {review.reviewType === 'branch_diff' && (
-                    <button
-                      onClick={() => setTab('commits')}
-                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
-                        tab === 'commits'
-                          ? 'bg-indigo-600 text-white'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      <GitCommitHorizontal className="w-3.5 h-3.5" />
-                      Commits ({review.commits.length})
-                    </button>
-                  )}
-                  <button
-                    onClick={() => setTab('diff')}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
-                      tab === 'diff'
-                        ? 'bg-indigo-600 text-white'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <FileCode2 className="w-3.5 h-3.5" />
-                    {review.reviewType === 'branch_diff' ? 'Branch Diff' : 'Commit vs Parent Diff'} (
-                    {review.diffFiles.length} files)
                   </button>
                   <button
                     onClick={() => setTab('slack')}
@@ -402,6 +448,24 @@ export function ReviewDetailModal({
                 <FindingsList
                   findings={filteredFindings}
                   emptyMessage="No findings match this filter. Checks passed cleanly."
+                  onOpenInVsCode={(finding) => openVsCodeForFile(finding.filePath)}
+                  onOpenAllInVsCode={() => openVsCodeForFile(null)}
+                  onOpenInNewTab={(finding) =>
+                    openWebVsCodeTab(review.id, finding?.filePath || null)
+                  }
+                />
+              )}
+
+              {tab === 'vscode_fixes' && (
+                <WebVsCodeReviewPanel
+                  review={review}
+                  focusFilePath={vsCodeFocusFile}
+                  onSuggestionsUpdated={(updated) => {
+                    setReview((prev) => (prev ? { ...prev, suggestions: updated } : prev));
+                  }}
+                  onCommitted={() => {
+                    onUpdated();
+                  }}
                 />
               )}
 

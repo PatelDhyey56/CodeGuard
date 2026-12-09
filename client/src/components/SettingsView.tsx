@@ -295,41 +295,14 @@ export function SettingsView({
 
       {subTab === 'standards' ? (
         <div className="space-y-6">
-          {/* Workflow Orientation Strip */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800">
-              <div className="text-[11px] font-bold text-emerald-400 uppercase tracking-wide">
-                Step 1 • .md Guidelines Folder
-              </div>
-              <p className="text-xs text-slate-300 mt-1">
-                Point to a local `.md` folder so reviews load all rules in that folder or a specific `.md` file across repositories.
-              </p>
-            </div>
-            <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800">
-              <div className="text-[11px] font-bold text-amber-400 uppercase tracking-wide">
-                Step 2 • Dynamic AI .md Generator
-              </div>
-              <p className="text-xs text-slate-300 mt-1">
-                Generate or recreate single-line language `.md` rulebooks freshly by AI anytime — never frozen to static templates.
-              </p>
-            </div>
-            <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800">
-              <div className="text-[11px] font-bold text-indigo-400 uppercase tracking-wide">
-                Step 3 • Custom Rules &amp; Library
-              </div>
-              <p className="text-xs text-slate-300 mt-1">
-                Upload `.md` files, manage Default Mode rules per language, or append team recommendations below.
-              </p>
-            </div>
-          </div>
-
-          <MdSuggestionsSection
+          <StandardsView
             settings={settings}
             standards={standards}
             languages={languages}
             onRefresh={onRefresh}
           />
-          <StandardsView
+          <MdSuggestionsSection
+            settings={settings}
             standards={standards}
             languages={languages}
             onRefresh={onRefresh}

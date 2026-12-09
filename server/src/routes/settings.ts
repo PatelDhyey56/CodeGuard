@@ -26,11 +26,12 @@ import {
 
 const router = Router();
 
-router.get('/', (_req: Request, res: Response) => {
+router.get('/', (req: Request, res: Response) => {
   try {
+    const userId = (req as AuthenticatedRequest).authUser?.id;
     res.json({
       settings: {
-        ...getPublicSettings(),
+        ...getPublicSettings(userId),
         modelCatalog: PROVIDER_MODEL_CATALOG,
       },
     });
@@ -43,6 +44,7 @@ router.get('/', (_req: Request, res: Response) => {
 
 router.put('/', (req: Request, res: Response) => {
   try {
+    const userId = (req as AuthenticatedRequest).authUser?.id;
     const body = req.body as {
       aiProvider?: AiProviderType;
       aiApiKey?: string;
@@ -64,7 +66,7 @@ router.put('/', (req: Request, res: Response) => {
       defaultMdFolderPath?: string;
     };
 
-    const updated = updateSettings(body);
+    const updated = updateSettings(body, userId);
     startAutoReviewScheduler();
     res.json({
       settings: {

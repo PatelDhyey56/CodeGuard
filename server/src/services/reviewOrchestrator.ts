@@ -1,10 +1,12 @@
 import {
+  canUserAccessStandard,
   completeCodeReview,
   createCodeReview,
   getCodeReviewDetail,
   getCodingStandardById,
   getRepositoryById,
   getRuntimeSettings,
+  insertCodeSuggestions,
   insertFindings,
   listAutoReviewRepositories,
   listCodeReviews,
@@ -45,6 +47,11 @@ import {
   fetchLatestCommitComparison,
 } from './gitProvider.js';
 import { fetchLocalLatestComparison } from './localFolderProvider.js';
+import { generateCodeSuggestionsForFindings } from './codeSuggestionEngine.js';
+import {
+  ensureUserReviewMemoryStandard,
+  updateUserReviewMemoryOnReview,
+} from './reviewMemoryService.js';
 import { sendReviewToSlack } from './slackService.js';
 
 const activeRepoJobs = new Set<string>();
@@ -61,8 +68,9 @@ function summarizeAnalysisWithLifecycle(params: {
     totalDeletions: number;
   };
   analysis: AnalysisResult;
+  settingsUserId?: string | null;
 }) {
-  const settings = getRuntimeSettings();
+  const settings = getRuntimeSettings(params.settingsUserId);
   const { newFindings, lifecycle } = reconcileCommitIssueTopics({
     repositoryId: params.repositoryId,
     reviewType: params.reviewType,
@@ -114,13 +122,14 @@ async function resolveStandardsForReview(
   files: DiffFile[],
   standardMode: StandardSelectionMode = 'default',
   standardIds?: string[],
-  mdFolderPath?: string
+  mdFolderPath?: string,
+  effectiveUserId?: string | null
 ): Promise<CodingStandardRecord[]> {
   if (standardMode === 'none') {
     return [];
   }
 
-  const settings = getRuntimeSettings();
+  const settings = getRuntimeSettings(effectiveUserId);
   const folderPath = (mdFolderPath || settings.defaultMdFolderPath || '').trim();
 
   if (standardMode === 'folder') {
@@ -147,7 +156,9 @@ async function resolveStandardsForReview(
         }
       } else {
         const found = getCodingStandardById(id);
-        if (found) resolved.push(found);
+        if (found && (!effectiveUserId || canUserAccessStandard(effectiveUserId, found.id))) {
+          resolved.push(found);
+        }
       }
     }
     return resolved;
@@ -164,12 +175,15 @@ async function resolveStandardsForReview(
   }
 
   if (standardMode === 'auto') {
-    const combined = [...listCodingStandards(), ...folderStandards];
+    const combined = [
+      ...listCodingStandards(undefined, effectiveUserId || undefined),
+      ...folderStandards,
+    ];
     return detectStandardsMatchingDiff(combined, files);
   }
 
   // 'default' mode: default DB standards + configured default .md folder (if set)
-  const dbDefaults = listDefaultCodingStandards();
+  const dbDefaults = listDefaultCodingStandards(effectiveUserId || undefined);
   const seen = new Set(dbDefaults.map((s) => s.fileName.toLowerCase()));
   const merged = [...dbDefaults];
   for (const fsStd of folderStandards) {
@@ -192,6 +206,7 @@ export async function runRepositoryReview(
     mdFolderPath?: string;
     aiProvider?: AiProviderType;
     aiModel?: string;
+    viewerUserId?: string;
   }
 ): Promise<CodeReviewDetailDto | null> {
   if (activeRepoJobs.has(repositoryId)) {
@@ -209,7 +224,9 @@ export async function runRepositoryReview(
 
   try {
     const branch = options?.branchOverride || repo.selectedBranch || repo.defaultBranch || 'main';
-    const settings = getRuntimeSettings();
+    const settingsOwnerUserId = repo.ownerUserId || options?.viewerUserId || null;
+    const standardsUserId = options?.viewerUserId || repo.ownerUserId || null;
+    const settings = getRuntimeSettings(settingsOwnerUserId);
 
     updateRepository(repo.id, { lastReviewStatus: 'running' });
 
@@ -271,18 +288,24 @@ export async function runRepositoryReview(
     });
     reviewId = reviewRecord.id;
 
+    if (standardsUserId) {
+      ensureUserReviewMemoryStandard(standardsUserId);
+    }
+
     const standardMode = options?.standardMode || 'default';
     const standards = await resolveStandardsForReview(
       comparison.files,
       standardMode,
       options?.standardIds,
-      options?.mdFolderPath
+      options?.mdFolderPath,
+      standardsUserId
     );
     const analysis = await analyzeCommitComparison(comparison, {
       standards,
       standardMode,
       aiProvider: options?.aiProvider,
       aiModel: options?.aiModel,
+      settingsUserId: settingsOwnerUserId,
     });
 
     const finalized = summarizeAnalysisWithLifecycle({
@@ -292,9 +315,27 @@ export async function runRepositoryReview(
       commitSha: comparison.commitSha,
       comparison,
       analysis,
+      settingsUserId: settingsOwnerUserId,
     });
 
-    insertFindings(reviewId, repo.id, finalized.newFindings);
+    const insertedFindings = insertFindings(reviewId, repo.id, finalized.newFindings);
+    const aiSuggestedCodeByFindingKey = new Map<string, string>();
+    for (const f of analysis.findings) {
+      if (f.suggestedCode && f.suggestedCode.trim()) {
+        aiSuggestedCodeByFindingKey.set(
+          `${f.filePath}:${f.lineNumber ?? 0}:${f.category}`,
+          f.suggestedCode
+        );
+      }
+    }
+    const generatedSuggestions = generateCodeSuggestionsForFindings({
+      findings: insertedFindings,
+      diffFiles: comparison.files,
+      aiSuggestedCodeByFindingKey,
+    });
+    if (generatedSuggestions.length > 0) {
+      insertCodeSuggestions(reviewId, repo.id, generatedSuggestions);
+    }
 
     const durationMs = Date.now() - startedAt;
     completeCodeReview(reviewId, {
@@ -316,6 +357,16 @@ export async function runRepositoryReview(
       appliedStandards: analysis.appliedStandards,
       issueLifecycle: finalized.lifecycle,
       durationMs,
+    });
+
+    updateUserReviewMemoryOnReview({
+      userId: standardsUserId,
+      repositoryName: repo.name,
+      branch: comparison.branch,
+      commitSha: comparison.commitSha,
+      newTopics: finalized.lifecycle.newTopics,
+      resolvedTopics: finalized.lifecycle.resolvedTopics,
+      alreadyRaisedTopics: finalized.lifecycle.alreadyRaisedTopics,
     });
 
     updateRepository(repo.id, {
@@ -423,6 +474,7 @@ export async function runBranchComparisonReview(
     mdFolderPath?: string;
     aiProvider?: AiProviderType;
     aiModel?: string;
+    viewerUserId?: string;
   }
 ): Promise<CodeReviewDetailDto> {
   const base = baseBranch.trim();
@@ -449,7 +501,9 @@ export async function runBranchComparisonReview(
   let reviewId = '';
 
   try {
-    const settings = getRuntimeSettings();
+    const settingsOwnerUserId = repo.ownerUserId || options?.viewerUserId || null;
+    const standardsUserId = options?.viewerUserId || repo.ownerUserId || null;
+    const settings = getRuntimeSettings(settingsOwnerUserId);
     const comparison = await fetchBranchComparison(repo, base, target);
 
     const scopeKey = buildScopeKey('branch_diff', comparison.branch, base, target);
@@ -493,18 +547,24 @@ export async function runBranchComparisonReview(
     });
     reviewId = reviewRecord.id;
 
-    const standardMode = options?.standardMode || 'default';
-    const standards = await resolveStandardsForReview(
+    if (standardsUserId) {
+      ensureUserReviewMemoryStandard(standardsUserId);
+    }
+
+    const standardModeBranch = options?.standardMode || 'default';
+    const standardsBranch = await resolveStandardsForReview(
       comparison.files,
-      standardMode,
+      standardModeBranch,
       options?.standardIds,
-      options?.mdFolderPath
+      options?.mdFolderPath,
+      standardsUserId
     );
     const analysis = await analyzeCommitComparison(comparison, {
-      standards,
-      standardMode,
+      standards: standardsBranch,
+      standardMode: standardModeBranch,
       aiProvider: options?.aiProvider,
       aiModel: options?.aiModel,
+      settingsUserId: settingsOwnerUserId,
     });
 
     const finalized = summarizeAnalysisWithLifecycle({
@@ -514,9 +574,27 @@ export async function runBranchComparisonReview(
       commitSha: comparison.commitSha,
       comparison,
       analysis,
+      settingsUserId: settingsOwnerUserId,
     });
 
-    insertFindings(reviewId, repo.id, finalized.newFindings);
+    const insertedBranchFindings = insertFindings(reviewId, repo.id, finalized.newFindings);
+    const branchAiSuggestedMap = new Map<string, string>();
+    for (const f of analysis.findings) {
+      if (f.suggestedCode && f.suggestedCode.trim()) {
+        branchAiSuggestedMap.set(
+          `${f.filePath}:${f.lineNumber ?? 0}:${f.category}`,
+          f.suggestedCode
+        );
+      }
+    }
+    const generatedBranchSuggestions = generateCodeSuggestionsForFindings({
+      findings: insertedBranchFindings,
+      diffFiles: comparison.files,
+      aiSuggestedCodeByFindingKey: branchAiSuggestedMap,
+    });
+    if (generatedBranchSuggestions.length > 0) {
+      insertCodeSuggestions(reviewId, repo.id, generatedBranchSuggestions);
+    }
 
     const durationMs = Date.now() - startedAt;
     completeCodeReview(reviewId, {
@@ -539,6 +617,16 @@ export async function runBranchComparisonReview(
       appliedStandards: analysis.appliedStandards,
       issueLifecycle: finalized.lifecycle,
       durationMs,
+    });
+
+    updateUserReviewMemoryOnReview({
+      userId: standardsUserId,
+      repositoryName: repo.name,
+      branch: `${base} -> ${target}`,
+      commitSha: comparison.commitSha,
+      newTopics: finalized.lifecycle.newTopics,
+      resolvedTopics: finalized.lifecycle.resolvedTopics,
+      alreadyRaisedTopics: finalized.lifecycle.alreadyRaisedTopics,
     });
 
     const isHighRisk =
@@ -601,14 +689,18 @@ export async function runBranchComparisonReview(
   }
 }
 
-export function recalculateAllReviewScores(): {
+export function recalculateAllReviewScores(viewerUserId?: string): {
   updatedCount: number;
 } {
-  const settings = getRuntimeSettings();
-  const reviews = listCodeReviews({ status: 'completed', limit: 500 });
+  const settings = getRuntimeSettings(viewerUserId);
+  const reviews = listCodeReviews({ status: 'completed', limit: 500, viewerUserId });
   let updatedCount = 0;
 
   for (const item of reviews) {
+    const repo = getRepositoryById(item.repositoryId);
+    if (viewerUserId && repo && repo.ownerUserId !== viewerUserId) {
+      continue;
+    }
     const detail = getCodeReviewDetail(item.id);
     if (!detail) continue;
 
@@ -719,6 +811,7 @@ export async function reviewAllRepositoriesWithStandards(options: {
         mdFolderPath: options.mdFolderPath,
         aiProvider: options.aiProvider,
         aiModel: options.aiModel,
+        viewerUserId: options.viewerUserId,
       });
       reviewedCount += 1;
       results.push({

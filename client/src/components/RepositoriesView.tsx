@@ -5,6 +5,7 @@ import {
   Copy,
   Edit3,
   ExternalLink,
+  Eye,
   FolderOpen,
   GitBranch,
   GitCompare,
@@ -21,7 +22,6 @@ import {
 import { api } from '../api/client';
 import { usePopup } from '../context/PopupContext';
 import {
-  CodeReviewListItem,
   CodingStandard,
   PublicSettings,
   Repository,
@@ -33,35 +33,44 @@ import {
   createInitialCheckSelection,
   resolveCheckPayload,
 } from './CheckOptionsBar';
-import { RepoBranchCompareModal } from './RepoBranchCompareModal';
+import { RepoIssuesView, RepoWorkspaceSection } from './RepoIssuesView';
 import { RepoOnboardingModal } from './RepoOnboardingModal';
 import { ShareRepoModal } from './ShareRepoModal';
 import { StatusBanner } from './StatusBanner';
 
 interface RepositoriesViewProps {
   repositories: Repository[];
-  reviews: CodeReviewListItem[];
   standards: CodingStandard[];
   settings: PublicSettings | null;
+  selectedIssuesRepoId: string | null;
+  selectedReviewId: string | null;
   onOpenOnboarding: () => void;
   onNavigateStandards: () => void;
+  onOpenRepoIssues: (repositoryId: string, reviewId?: string | null) => void;
+  onCloseRepoIssues: () => void;
+  onSelectReview: (reviewId: string | null) => void;
   onRefresh: () => void;
   onInspectReview: (reviewId: string) => void;
 }
 
 export function RepositoriesView({
   repositories,
-  reviews,
   standards,
   settings,
+  selectedIssuesRepoId,
+  selectedReviewId,
   onOpenOnboarding,
   onNavigateStandards,
+  onOpenRepoIssues,
+  onCloseRepoIssues,
+  onSelectReview,
   onRefresh,
   onInspectReview,
 }: RepositoriesViewProps) {
   const popup = usePopup();
   const [analyzingRepoId, setAnalyzingRepoId] = useState<string | null>(null);
-  const [compareModalRepo, setCompareModalRepo] = useState<Repository | null>(null);
+  const [initialRepoSection, setInitialRepoSection] =
+    useState<RepoWorkspaceSection>('past_logs');
   const [editingRepo, setEditingRepo] = useState<Repository | null>(null);
   const [actionMsg, setActionMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -208,6 +217,25 @@ export function RepositoriesView({
     setTimeout(() => setCopiedId(null), 2000);
   }
 
+  if (selectedIssuesRepoId && repositories.some((r) => r.id === selectedIssuesRepoId)) {
+    return (
+      <RepoIssuesView
+        repositories={repositories}
+        selectedRepoId={selectedIssuesRepoId}
+        selectedReviewId={selectedReviewId}
+        initialSection={selectedReviewId ? 'past_logs' : initialRepoSection}
+        standards={standards}
+        settings={settings}
+        onSelectRepo={(repoId) => onOpenRepoIssues(repoId, null)}
+        onSelectReview={onSelectReview}
+        onBack={onCloseRepoIssues}
+        onOpenOnboarding={onOpenOnboarding}
+        onNavigateStandards={onNavigateStandards}
+        onRefresh={onRefresh}
+      />
+    );
+  }
+
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-900/70 border border-slate-800 rounded-xl p-4">
@@ -330,9 +358,17 @@ export function RepositoriesView({
                       )}
                       {typeof repo.activeOpenIssuesCount === 'number' &&
                         repo.activeOpenIssuesCount > 0 && (
-                          <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setInitialRepoSection('past_logs');
+                              onOpenRepoIssues(repo.id, null);
+                            }}
+                            title="Open Past Raised Logs & Fixed Issues"
+                            className="px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 transition-colors"
+                          >
                             {repo.activeOpenIssuesCount} raised topic(s)
-                          </span>
+                          </button>
                         )}
                     </div>
 
@@ -363,13 +399,30 @@ export function RepositoriesView({
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
-                      onClick={() => setCompareModalRepo(repo)}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors"
+                      type="button"
+                      onClick={() => {
+                        setInitialRepoSection('past_logs');
+                        onOpenRepoIssues(repo.id, null);
+                      }}
+                      title="Open past raised logs, previous code review checks, and fixed issues"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-indigo-600/30 border border-indigo-500/40 text-indigo-200 text-xs font-semibold transition-colors"
                     >
-                      <GitCompare className="w-3.5 h-3.5 text-indigo-400" />
+                      <Eye className="w-3.5 h-3.5 text-indigo-400" />
+                      Past Logs &amp; Fixes
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInitialRepoSection('check_branches');
+                        onOpenRepoIssues(repo.id, null);
+                      }}
+                      title="Check code reviews on other branches or compare two branches"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-emerald-600/20 border border-emerald-500/40 text-emerald-200 text-xs font-semibold transition-colors"
+                    >
+                      <GitCompare className="w-3.5 h-3.5 text-emerald-400" />
                       {repo.provider === 'local' && !repo.localHasGit
                         ? 'Compare Folder'
-                        : 'Compare Branches'}
+                        : 'Check Other Branches'}
                     </button>
                     <button
                       onClick={() => handleAnalyzeNow(repo)}
@@ -523,19 +576,6 @@ export function RepositoriesView({
           })}
         </div>
       )}
-
-      <RepoBranchCompareModal
-        repository={compareModalRepo}
-        repositories={repositories}
-        reviews={reviews}
-        standards={standards}
-        settings={settings}
-        defaultMdFolderPath={settings?.defaultMdFolderPath}
-        onClose={() => setCompareModalRepo(null)}
-        onOpenOnboarding={onOpenOnboarding}
-        onNavigateStandards={onNavigateStandards}
-        onRefresh={onRefresh}
-      />
 
       <RepoOnboardingModal
         open={Boolean(editingRepo)}

@@ -50,6 +50,7 @@ interface DashboardViewProps {
   onCustomDateChange: (from: string, to: string) => void;
   onOpenOnboarding: () => void;
   onInspectReview: (reviewId: string) => void;
+  onOpenRepoIssues?: (repositoryId: string) => void;
   onNavigateRepositories: () => void;
   onSeedSampleData: () => void;
   seeding: boolean;
@@ -85,6 +86,7 @@ export function DashboardView({
   onCustomDateChange,
   onOpenOnboarding,
   onInspectReview,
+  onOpenRepoIssues,
   onNavigateRepositories,
   onSeedSampleData,
   seeding,
@@ -649,7 +651,12 @@ export function DashboardView({
               {analytics.attentionRepositories.map((repo) => (
                 <div
                   key={repo.id}
-                  className="p-3 rounded-lg bg-slate-950/70 border border-slate-800 space-y-2"
+                  onClick={() => onOpenRepoIssues?.(repo.id)}
+                  className={`p-3 rounded-lg bg-slate-950/70 border border-slate-800 space-y-2 ${
+                    onOpenRepoIssues
+                      ? 'cursor-pointer hover:border-indigo-500/50 hover:bg-slate-900/70 transition-colors'
+                      : ''
+                  }`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-sm font-medium text-white truncate">

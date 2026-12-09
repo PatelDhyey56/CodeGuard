@@ -8,7 +8,9 @@ import {
   CodeReviewDetailDto,
   CodeReviewListDto,
   CodeReviewRecord,
+  CodeSuggestionRecord,
   CodingStandardRecord,
+  CodingStandardShareDto,
   DiffFile,
   FindingCategory,
   FindingRecord,
@@ -20,6 +22,7 @@ import {
   ProductionVerdict,
   PublicSettingsDto,
   PublicUserDto,
+  RepoFindingHistoryItem,
   RepoIssueTopicRecord,
   RepositoryPublicDto,
   RepositoryRecord,
@@ -32,6 +35,8 @@ import {
   SeverityLevel,
   SlackDeliveryStatus,
   SlackNotificationLogRecord,
+  StandardKind,
+  SuggestionStatus,
   TriggerType,
   UserRecord,
 } from '../types/index.js';
@@ -198,6 +203,15 @@ function initializeSchema(db: DatabaseSync): void {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS user_settings (
+      user_id TEXT NOT NULL,
+      key TEXT NOT NULL,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, key),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
     CREATE TABLE IF NOT EXISTS oauth_states (
       state TEXT PRIMARY KEY,
       provider TEXT NOT NULL,
@@ -214,8 +228,44 @@ function initializeSchema(db: DatabaseSync): void {
       content TEXT NOT NULL,
       is_default INTEGER NOT NULL DEFAULT 0,
       extracted_rules_count INTEGER NOT NULL DEFAULT 0,
+      standard_kind TEXT NOT NULL DEFAULT 'manual',
+      owner_user_id TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS code_suggestions (
+      id TEXT PRIMARY KEY,
+      review_id TEXT NOT NULL,
+      repository_id TEXT NOT NULL,
+      finding_id TEXT,
+      rule_id TEXT NOT NULL,
+      severity TEXT NOT NULL CHECK(severity IN ('critical', 'high', 'medium', 'low')),
+      title TEXT NOT NULL,
+      file_path TEXT NOT NULL,
+      line_number INTEGER,
+      original_code TEXT NOT NULL,
+      suggested_code TEXT NOT NULL,
+      explanation TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'rejected', 'committed')) DEFAULT 'pending',
+      reviewed_by_user_id TEXT,
+      committed_sha TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (review_id) REFERENCES code_reviews(id) ON DELETE CASCADE,
+      FOREIGN KEY (repository_id) REFERENCES repositories(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS coding_standard_shares (
+      id TEXT PRIMARY KEY,
+      standard_id TEXT NOT NULL,
+      shared_with_user_id TEXT NOT NULL,
+      shared_by_user_id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(standard_id, shared_with_user_id),
+      FOREIGN KEY (standard_id) REFERENCES coding_standards(id) ON DELETE CASCADE,
+      FOREIGN KEY (shared_with_user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY (shared_by_user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
     CREATE TABLE IF NOT EXISTS repo_issue_topics (
@@ -251,11 +301,16 @@ function initializeSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_issue_topics_status ON repo_issue_topics(repository_id, scope_key, status);
     CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON user_sessions(token_hash);
     CREATE INDEX IF NOT EXISTS idx_repo_shares_user ON repository_shares(shared_with_user_id);
+    CREATE INDEX IF NOT EXISTS idx_standard_shares_user ON coding_standard_shares(shared_with_user_id);
+    CREATE INDEX IF NOT EXISTS idx_user_settings_user ON user_settings(user_id);
+    CREATE INDEX IF NOT EXISTS idx_suggestions_review ON code_suggestions(review_id, created_at ASC);
   `);
 
   ensureRepositoriesSchema(db);
+  ensureCodingStandardsSchema(db);
   ensureCodeReviewColumns(db);
   seedDefaultSettings(db);
+  ensureUserSettingsSchema(db);
 }
 
 function ensureRepositoriesSchema(db: DatabaseSync): void {
@@ -335,6 +390,59 @@ function ensureRepositoriesSchema(db: DatabaseSync): void {
     db.exec('ALTER TABLE repositories ADD COLUMN owner_user_id TEXT;');
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_repos_owner ON repositories(owner_user_id);');
+}
+
+function ensureCodingStandardsSchema(db: DatabaseSync): void {
+  const columns = db.prepare('PRAGMA table_info(coding_standards)').all() as Array<{
+    name: string;
+  }>;
+  const existing = new Set(columns.map((c) => c.name));
+  if (!existing.has('owner_user_id')) {
+    db.exec('ALTER TABLE coding_standards ADD COLUMN owner_user_id TEXT;');
+  }
+  if (!existing.has('standard_kind')) {
+    db.exec("ALTER TABLE coding_standards ADD COLUMN standard_kind TEXT NOT NULL DEFAULT 'manual';");
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_standards_owner ON coding_standards(owner_user_id);');
+
+  // If users already exist and legacy coding standards have no owner, assign them to the earliest user
+  const nullRow = db
+    .prepare('SELECT 1 AS has_null FROM coding_standards WHERE owner_user_id IS NULL LIMIT 1')
+    .get() as { has_null?: number } | undefined;
+  if (nullRow?.has_null) {
+    const firstUser = db
+      .prepare('SELECT id FROM users ORDER BY created_at ASC LIMIT 1')
+      .get() as { id?: string } | undefined;
+    if (firstUser?.id) {
+      db.prepare('UPDATE coding_standards SET owner_user_id = ? WHERE owner_user_id IS NULL').run(
+        firstUser.id
+      );
+    }
+  }
+}
+
+function ensureUserSettingsSchema(db: DatabaseSync): void {
+  const hasUserSettings = db
+    .prepare('SELECT 1 AS has_rows FROM user_settings LIMIT 1')
+    .get() as { has_rows?: number } | undefined;
+  if (hasUserSettings?.has_rows) return;
+
+  const firstUser = db
+    .prepare('SELECT id FROM users ORDER BY created_at ASC LIMIT 1')
+    .get() as { id?: string } | undefined;
+  if (!firstUser?.id) return;
+
+  const appRows = db.prepare('SELECT key, value, updated_at FROM app_settings').all() as Array<{
+    key: string;
+    value: string;
+    updated_at: string;
+  }>;
+  const insert = db.prepare(
+    'INSERT OR IGNORE INTO user_settings (user_id, key, value, updated_at) VALUES (?, ?, ?, ?)'
+  );
+  for (const row of appRows) {
+    insert.run(firstUser.id, row.key, row.value, row.updated_at);
+  }
 }
 
 function ensureCodeReviewColumns(db: DatabaseSync): void {
@@ -436,13 +544,42 @@ function seedDefaultSettings(db: DatabaseSync): void {
   }
 }
 
-export function getRuntimeSettings(): RuntimeSettings {
+function buildDefaultSettingsMap(): Map<string, string> {
+  return new Map<string, string>([
+    ['aiProvider', envConfig.aiProvider],
+    ['aiApiKeyEncrypted', envConfig.aiApiKey ? encryptSecret(envConfig.aiApiKey) : ''],
+    ['aiModel', envConfig.aiModel],
+    ['aiBaseUrl', envConfig.aiBaseUrl],
+    ['slackWebhookUrlEncrypted', envConfig.slackWebhookUrl ? encryptSecret(envConfig.slackWebhookUrl) : ''],
+    ['slackBotTokenEncrypted', envConfig.slackBotToken ? encryptSecret(envConfig.slackBotToken) : ''],
+    ['slackChannelName', envConfig.slackChannelName],
+    ['slackMinSeverity', 'low'],
+    ['slackEnabledGlobal', 'true'],
+    ['githubClientId', envConfig.githubClientId],
+    ['githubClientSecretEncrypted', envConfig.githubClientSecret ? encryptSecret(envConfig.githubClientSecret) : ''],
+    ['gitlabClientId', envConfig.gitlabClientId],
+    ['gitlabClientSecretEncrypted', envConfig.gitlabClientSecret ? encryptSecret(envConfig.gitlabClientSecret) : ''],
+    ['gitlabBaseUrl', envConfig.gitlabBaseUrl],
+    ['pollIntervalSeconds', String(envConfig.pollIntervalSeconds)],
+    ['riskScoringPolicyJson', JSON.stringify(DEFAULT_RISK_SCORING_POLICY)],
+    ['customRecommendationsJson', '[]'],
+    ['defaultMdFolderPath', ''],
+  ]);
+}
+
+export function getRuntimeSettings(userId?: string | null): RuntimeSettings {
   const db = getDb();
-  const rows = db.prepare('SELECT key, value FROM app_settings').all() as Array<{
-    key: string;
-    value: string;
-  }>;
-  const map = new Map<string, string>();
+  const map = buildDefaultSettingsMap();
+  const rows = userId
+    ? (db.prepare('SELECT key, value FROM user_settings WHERE user_id = ?').all(userId) as Array<{
+        key: string;
+        value: string;
+      }>)
+    : (db.prepare('SELECT key, value FROM app_settings').all() as Array<{
+        key: string;
+        value: string;
+      }>);
+
   for (const row of rows) {
     map.set(row.key, row.value);
   }
@@ -477,8 +614,8 @@ export function getRuntimeSettings(): RuntimeSettings {
   };
 }
 
-export function getPublicSettings(): PublicSettingsDto {
-  const s = getRuntimeSettings();
+export function getPublicSettings(userId?: string | null): PublicSettingsDto {
+  const s = getRuntimeSettings(userId);
   const webhookPlain = decryptSecret(s.slackWebhookUrlEncrypted);
   const botTokenPlain = decryptSecret(s.slackBotTokenEncrypted);
   const aiKeyPlain = decryptSecret(s.aiApiKeyEncrypted);
@@ -508,101 +645,108 @@ export function getPublicSettings(): PublicSettingsDto {
   };
 }
 
-export function updateSettings(updates: {
-  aiProvider?: AiProviderType;
-  aiApiKey?: string;
-  aiModel?: string;
-  aiBaseUrl?: string;
-  slackWebhookUrl?: string;
-  slackBotToken?: string;
-  slackChannelName?: string;
-  slackMinSeverity?: SeverityLevel;
-  slackEnabledGlobal?: boolean;
-  githubClientId?: string;
-  githubClientSecret?: string;
-  gitlabClientId?: string;
-  gitlabClientSecret?: string;
-  gitlabBaseUrl?: string;
-  pollIntervalSeconds?: number;
-  riskScoringPolicy?: Partial<RiskScoringPolicy>;
-  customRecommendations?: MdRecommendationItem[];
-  defaultMdFolderPath?: string;
-}): PublicSettingsDto {
+export function updateSettings(
+  updates: {
+    aiProvider?: AiProviderType;
+    aiApiKey?: string;
+    aiModel?: string;
+    aiBaseUrl?: string;
+    slackWebhookUrl?: string;
+    slackBotToken?: string;
+    slackChannelName?: string;
+    slackMinSeverity?: SeverityLevel;
+    slackEnabledGlobal?: boolean;
+    githubClientId?: string;
+    githubClientSecret?: string;
+    gitlabClientId?: string;
+    gitlabClientSecret?: string;
+    gitlabBaseUrl?: string;
+    pollIntervalSeconds?: number;
+    riskScoringPolicy?: Partial<RiskScoringPolicy>;
+    customRecommendations?: MdRecommendationItem[];
+    defaultMdFolderPath?: string;
+  },
+  userId?: string | null
+): PublicSettingsDto {
   const db = getDb();
   const now = new Date().toISOString();
-  const upsert = db.prepare(
+  const upsertGlobal = db.prepare(
     'INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
   );
+  const upsertUser = db.prepare(
+    'INSERT INTO user_settings (user_id, key, value, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+  );
+  const writeSetting = (key: string, value: string): void => {
+    if (userId) {
+      upsertUser.run(userId, key, value, now);
+    } else {
+      upsertGlobal.run(key, value, now);
+    }
+  };
 
-  if (updates.aiProvider !== undefined) upsert.run('aiProvider', updates.aiProvider, now);
+  if (updates.aiProvider !== undefined) writeSetting('aiProvider', updates.aiProvider);
   if (updates.aiApiKey !== undefined) {
-    upsert.run('aiApiKeyEncrypted', updates.aiApiKey ? encryptSecret(updates.aiApiKey) : '', now);
+    writeSetting('aiApiKeyEncrypted', updates.aiApiKey ? encryptSecret(updates.aiApiKey) : '');
   }
-  if (updates.aiModel !== undefined) upsert.run('aiModel', updates.aiModel, now);
-  if (updates.aiBaseUrl !== undefined) upsert.run('aiBaseUrl', updates.aiBaseUrl, now);
+  if (updates.aiModel !== undefined) writeSetting('aiModel', updates.aiModel);
+  if (updates.aiBaseUrl !== undefined) writeSetting('aiBaseUrl', updates.aiBaseUrl);
 
   if (updates.slackWebhookUrl !== undefined) {
-    upsert.run(
+    writeSetting(
       'slackWebhookUrlEncrypted',
-      updates.slackWebhookUrl ? encryptSecret(updates.slackWebhookUrl) : '',
-      now
+      updates.slackWebhookUrl ? encryptSecret(updates.slackWebhookUrl) : ''
     );
   }
   if (updates.slackBotToken !== undefined) {
-    upsert.run(
+    writeSetting(
       'slackBotTokenEncrypted',
-      updates.slackBotToken ? encryptSecret(updates.slackBotToken) : '',
-      now
+      updates.slackBotToken ? encryptSecret(updates.slackBotToken) : ''
     );
   }
   if (updates.slackChannelName !== undefined) {
-    upsert.run('slackChannelName', updates.slackChannelName, now);
+    writeSetting('slackChannelName', updates.slackChannelName);
   }
   if (updates.slackMinSeverity !== undefined) {
-    upsert.run('slackMinSeverity', updates.slackMinSeverity, now);
+    writeSetting('slackMinSeverity', updates.slackMinSeverity);
   }
   if (updates.slackEnabledGlobal !== undefined) {
-    upsert.run('slackEnabledGlobal', String(updates.slackEnabledGlobal), now);
+    writeSetting('slackEnabledGlobal', String(updates.slackEnabledGlobal));
   }
-  if (updates.githubClientId !== undefined) upsert.run('githubClientId', updates.githubClientId, now);
+  if (updates.githubClientId !== undefined) writeSetting('githubClientId', updates.githubClientId);
   if (updates.githubClientSecret !== undefined) {
-    upsert.run(
+    writeSetting(
       'githubClientSecretEncrypted',
-      updates.githubClientSecret ? encryptSecret(updates.githubClientSecret) : '',
-      now
+      updates.githubClientSecret ? encryptSecret(updates.githubClientSecret) : ''
     );
   }
-  if (updates.gitlabClientId !== undefined) upsert.run('gitlabClientId', updates.gitlabClientId, now);
+  if (updates.gitlabClientId !== undefined) writeSetting('gitlabClientId', updates.gitlabClientId);
   if (updates.gitlabClientSecret !== undefined) {
-    upsert.run(
+    writeSetting(
       'gitlabClientSecretEncrypted',
-      updates.gitlabClientSecret ? encryptSecret(updates.gitlabClientSecret) : '',
-      now
+      updates.gitlabClientSecret ? encryptSecret(updates.gitlabClientSecret) : ''
     );
   }
   if (updates.gitlabBaseUrl !== undefined) {
-    upsert.run('gitlabBaseUrl', updates.gitlabBaseUrl.replace(/\/+$/, ''), now);
+    writeSetting('gitlabBaseUrl', updates.gitlabBaseUrl.replace(/\/+$/, ''));
   }
   if (updates.pollIntervalSeconds !== undefined) {
-    upsert.run('pollIntervalSeconds', String(Math.max(0, updates.pollIntervalSeconds)), now);
+    const nextInterval = String(Math.max(0, updates.pollIntervalSeconds));
+    writeSetting('pollIntervalSeconds', nextInterval);
+    upsertGlobal.run('pollIntervalSeconds', nextInterval, now);
   }
   if (updates.riskScoringPolicy !== undefined) {
-    const current = getRuntimeSettings().riskScoringPolicy;
+    const current = getRuntimeSettings(userId).riskScoringPolicy;
     const nextPolicy = sanitizeRiskPolicy({ ...current, ...updates.riskScoringPolicy });
-    upsert.run('riskScoringPolicyJson', JSON.stringify(nextPolicy), now);
+    writeSetting('riskScoringPolicyJson', JSON.stringify(nextPolicy));
   }
   if (updates.customRecommendations !== undefined) {
-    upsert.run(
-      'customRecommendationsJson',
-      JSON.stringify(updates.customRecommendations),
-      now
-    );
+    writeSetting('customRecommendationsJson', JSON.stringify(updates.customRecommendations));
   }
   if (updates.defaultMdFolderPath !== undefined) {
-    upsert.run('defaultMdFolderPath', updates.defaultMdFolderPath.trim(), now);
+    writeSetting('defaultMdFolderPath', updates.defaultMdFolderPath.trim());
   }
 
-  return getPublicSettings();
+  return getPublicSettings(userId);
 }
 
 function mapRepoRow(row: Record<string, unknown>): RepositoryRecord {
@@ -1077,6 +1221,18 @@ export function updateReviewScoreAndVerdict(
   );
 }
 
+export function updateReviewIssueLifecycle(
+  reviewId: string,
+  issueLifecycle: IssueLifecycleSummary
+): void {
+  const db = getDb();
+  db.prepare(
+    `UPDATE code_reviews
+     SET issue_lifecycle_json = ?
+     WHERE id = ?`
+  ).run(JSON.stringify(issueLifecycle), reviewId);
+}
+
 export function insertFindings(
   reviewId: string,
   repositoryId: string,
@@ -1210,6 +1366,43 @@ export function getCodeReviewRecordById(id: string): CodeReviewRecord | null {
   const row = db
     .prepare('SELECT * FROM code_reviews WHERE id = ?')
     .get(id) as Record<string, unknown> | undefined;
+  return row ? mapReviewRow(row) : null;
+}
+
+export function findCompletedReviewForCommit(
+  repositoryId: string,
+  reviewType: ReviewType,
+  branch: string,
+  commitSha: string,
+  baseBranch?: string | null,
+  targetBranch?: string | null
+): CodeReviewRecord | null {
+  const db = getDb();
+  let row: Record<string, unknown> | undefined;
+
+  if (reviewType === 'branch_diff' && baseBranch && targetBranch) {
+    row = db
+      .prepare(
+        `SELECT * FROM code_reviews
+         WHERE repository_id = ? AND review_type = 'branch_diff'
+           AND base_branch = ? AND target_branch = ? AND commit_sha = ? AND status = 'completed'
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(repositoryId, baseBranch, targetBranch, commitSha) as
+      | Record<string, unknown>
+      | undefined;
+  } else {
+    row = db
+      .prepare(
+        `SELECT * FROM code_reviews
+         WHERE repository_id = ? AND review_type = 'commit'
+           AND commit_sha = ? AND status = 'completed'
+         ORDER BY CASE WHEN branch = ? THEN 0 ELSE 1 END, created_at DESC
+         LIMIT 1`
+      )
+      .get(repositoryId, commitSha, branch) as Record<string, unknown> | undefined;
+  }
+
   return row ? mapReviewRow(row) : null;
 }
 
@@ -1387,6 +1580,7 @@ export function getCodeReviewDetail(reviewId: string): CodeReviewDetailDto | nul
     appliedStandards,
     issueLifecycle,
     findings: findingRows.map(mapFindingRow),
+    suggestions: listCodeSuggestionsByReview(reviewId),
     slackLogs,
   };
 }
@@ -1834,6 +2028,11 @@ export function getDashboardAnalytics(
   };
 }
 
+const VISIBLE_STANDARD_CLAUSE = `(cs.owner_user_id = ? OR EXISTS (
+  SELECT 1 FROM coding_standard_shares css
+  WHERE css.standard_id = cs.id AND css.shared_with_user_id = ?
+))`;
+
 function mapCodingStandardRow(row: Record<string, unknown>): CodingStandardRecord {
   return {
     id: String(row.id),
@@ -1844,32 +2043,95 @@ function mapCodingStandardRow(row: Record<string, unknown>): CodingStandardRecor
     content: String(row.content || ''),
     isDefault: Boolean(row.is_default),
     extractedRulesCount: Number(row.extracted_rules_count || 0),
+    standardKind: (row.standard_kind === 'review_memory' ? 'review_memory' : 'manual') as StandardKind,
+    ownerUserId: row.owner_user_id ? String(row.owner_user_id) : null,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
 }
 
-export function listCodingStandards(language?: string): CodingStandardRecord[] {
-  const db = getDb();
-  const rows = language && language !== 'all'
-    ? (db
-        .prepare(
-          'SELECT * FROM coding_standards WHERE LOWER(language) = LOWER(?) ORDER BY is_default DESC, updated_at DESC'
-        )
-        .all(language) as Array<Record<string, unknown>>)
-    : (db
-        .prepare('SELECT * FROM coding_standards ORDER BY is_default DESC, language ASC, updated_at DESC')
-        .all() as Array<Record<string, unknown>>);
+export function toPublicStandardDto(
+  std: CodingStandardRecord,
+  viewerUserId?: string
+): CodingStandardRecord {
+  const ownerUser = std.ownerUserId ? getUserById(std.ownerUserId) : null;
+  const isOwner = viewerUserId ? std.ownerUserId === viewerUserId : true;
+  const canShare = isOwner;
+  const sharedWith = canShare ? listStandardShares(std.id) : [];
 
-  return rows.map(mapCodingStandardRow);
+  return {
+    ...std,
+    isOwner,
+    ownerUserCode: ownerUser?.userCode || null,
+    ownerDisplayName: ownerUser?.displayName || null,
+    canShare,
+    sharedWith,
+  };
 }
 
-export function listDefaultCodingStandards(): CodingStandardRecord[] {
+export function listCodingStandards(
+  language?: string,
+  viewerUserId?: string
+): CodingStandardRecord[] {
+  const db = getDb();
+  const hasLang = Boolean(language && language !== 'all');
+  let rows: Array<Record<string, unknown>>;
+
+  if (viewerUserId) {
+    rows = hasLang
+      ? (db
+          .prepare(
+            `SELECT cs.* FROM coding_standards cs
+             WHERE ${VISIBLE_STANDARD_CLAUSE} AND LOWER(cs.language) = LOWER(?)
+             ORDER BY cs.is_default DESC, cs.updated_at DESC`
+          )
+          .all(viewerUserId, viewerUserId, language!) as Array<Record<string, unknown>>)
+      : (db
+          .prepare(
+            `SELECT cs.* FROM coding_standards cs
+             WHERE ${VISIBLE_STANDARD_CLAUSE}
+             ORDER BY cs.is_default DESC, cs.language ASC, cs.updated_at DESC`
+          )
+          .all(viewerUserId, viewerUserId) as Array<Record<string, unknown>>);
+  } else {
+    rows = hasLang
+      ? (db
+          .prepare(
+            'SELECT * FROM coding_standards WHERE LOWER(language) = LOWER(?) ORDER BY is_default DESC, updated_at DESC'
+          )
+          .all(language!) as Array<Record<string, unknown>>)
+      : (db
+          .prepare('SELECT * FROM coding_standards ORDER BY is_default DESC, language ASC, updated_at DESC')
+          .all() as Array<Record<string, unknown>>);
+  }
+
+  return rows.map((r) => toPublicStandardDto(mapCodingStandardRow(r), viewerUserId));
+}
+
+export function listOwnedCodingStandards(ownerUserId: string): CodingStandardRecord[] {
   const db = getDb();
   const rows = db
-    .prepare('SELECT * FROM coding_standards WHERE is_default = 1 ORDER BY language ASC, updated_at DESC')
-    .all() as Array<Record<string, unknown>>;
-  return rows.map(mapCodingStandardRow);
+    .prepare(
+      'SELECT * FROM coding_standards WHERE owner_user_id = ? ORDER BY is_default DESC, updated_at DESC'
+    )
+    .all(ownerUserId) as Array<Record<string, unknown>>;
+  return rows.map((r) => toPublicStandardDto(mapCodingStandardRow(r), ownerUserId));
+}
+
+export function listDefaultCodingStandards(viewerUserId?: string): CodingStandardRecord[] {
+  const db = getDb();
+  const rows = viewerUserId
+    ? (db
+        .prepare(
+          `SELECT cs.* FROM coding_standards cs
+           WHERE cs.is_default = 1 AND ${VISIBLE_STANDARD_CLAUSE}
+           ORDER BY cs.language ASC, cs.updated_at DESC`
+        )
+        .all(viewerUserId, viewerUserId) as Array<Record<string, unknown>>)
+    : (db
+        .prepare('SELECT * FROM coding_standards WHERE is_default = 1 ORDER BY language ASC, updated_at DESC')
+        .all() as Array<Record<string, unknown>>);
+  return rows.map((r) => toPublicStandardDto(mapCodingStandardRow(r), viewerUserId));
 }
 
 export function getCodingStandardById(id: string): CodingStandardRecord | null {
@@ -1888,6 +2150,8 @@ export function createCodingStandard(input: {
   content: string;
   isDefault?: boolean;
   extractedRulesCount?: number;
+  standardKind?: StandardKind;
+  ownerUserId?: string | null;
 }): CodingStandardRecord {
   const db = getDb();
   const id = crypto.randomUUID();
@@ -1896,8 +2160,8 @@ export function createCodingStandard(input: {
   db.prepare(
     `INSERT INTO coding_standards (
       id, title, file_name, language, description, content, is_default,
-      extracted_rules_count, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      extracted_rules_count, standard_kind, owner_user_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     id,
     input.title.trim(),
@@ -1907,11 +2171,25 @@ export function createCodingStandard(input: {
     input.content,
     input.isDefault ? 1 : 0,
     input.extractedRulesCount ?? 0,
+    input.standardKind || 'manual',
+    input.ownerUserId || null,
     now,
     now
   );
 
-  return getCodingStandardById(id)!;
+  return toPublicStandardDto(getCodingStandardById(id)!, input.ownerUserId || undefined);
+}
+
+export function getUserReviewMemoryStandard(ownerUserId: string): CodingStandardRecord | null {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT * FROM coding_standards
+       WHERE owner_user_id = ? AND standard_kind = 'review_memory'
+       LIMIT 1`
+    )
+    .get(ownerUserId) as Record<string, unknown> | undefined;
+  return row ? toPublicStandardDto(mapCodingStandardRow(row), ownerUserId) : null;
 }
 
 export function updateCodingStandard(
@@ -2253,9 +2531,21 @@ export function createUserProfile(input: {
     now
   );
 
-  // Claim pre-existing legacy repositories only for the very first created profile
+  // Claim pre-existing legacy repositories, coding standards & settings only for the very first created profile
   if (isFirstUser) {
     db.prepare('UPDATE repositories SET owner_user_id = ? WHERE owner_user_id IS NULL').run(id);
+    db.prepare('UPDATE coding_standards SET owner_user_id = ? WHERE owner_user_id IS NULL').run(id);
+    const appRows = db.prepare('SELECT key, value, updated_at FROM app_settings').all() as Array<{
+      key: string;
+      value: string;
+      updated_at: string;
+    }>;
+    const insertSetting = db.prepare(
+      'INSERT OR IGNORE INTO user_settings (user_id, key, value, updated_at) VALUES (?, ?, ?, ?)'
+    );
+    for (const row of appRows) {
+      insertSetting.run(id, row.key, row.value, row.updated_at);
+    }
   }
 
   return getUserById(id)!;
@@ -2416,4 +2706,300 @@ export function revokeRepositoryShare(input: {
     )
     .run(repo.id, input.targetUserId);
   return Number(result.changes || 0) > 0;
+}
+
+export function canUserAccessStandard(userId: string, standardId: string): boolean {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT 1 AS allowed
+       FROM coding_standards cs
+       WHERE cs.id = ? AND ${VISIBLE_STANDARD_CLAUSE}
+       LIMIT 1`
+    )
+    .get(standardId, userId, userId) as { allowed?: number } | undefined;
+  return Boolean(row?.allowed);
+}
+
+export function listStandardShares(standardId: string): CodingStandardShareDto[] {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT
+        css.*,
+        u.user_code AS target_user_code,
+        u.username AS target_username,
+        u.display_name AS target_display_name
+       FROM coding_standard_shares css
+       JOIN users u ON u.id = css.shared_with_user_id
+       WHERE css.standard_id = ?
+       ORDER BY css.created_at DESC`
+    )
+    .all(standardId) as Array<Record<string, unknown>>;
+
+  return rows.map((row) => ({
+    id: String(row.id),
+    standardId: String(row.standard_id),
+    sharedWithUserId: String(row.shared_with_user_id),
+    sharedWithUserCode: String(row.target_user_code),
+    sharedWithUsername: String(row.target_username),
+    sharedWithDisplayName: String(row.target_display_name),
+    sharedByUserId: String(row.shared_by_user_id),
+    createdAt: String(row.created_at),
+  }));
+}
+
+export function shareStandardByUserCode(input: {
+  standardId: string;
+  ownerUserId: string;
+  targetUserCode: string;
+}): CodingStandardShareDto {
+  const db = getDb();
+  const std = getCodingStandardById(input.standardId);
+  if (!std) {
+    throw new Error('Coding standard (.md file or folder) not found.');
+  }
+  if (std.ownerUserId !== input.ownerUserId) {
+    throw new Error('Only the owner can share this .md file or folder.');
+  }
+
+  const normalizedCode = input.targetUserCode.trim().toUpperCase();
+  if (!/^[A-Z0-9]{10}$/.test(normalizedCode)) {
+    throw new Error('Share User ID must be an exact 10-character alphanumeric ID.');
+  }
+
+  const targetUser = getUserByUserCode(normalizedCode);
+  if (!targetUser) {
+    throw new Error(`No user profile found for 10-character ID "${normalizedCode}".`);
+  }
+  if (targetUser.id === input.ownerUserId) {
+    throw new Error('You already own this .md file/folder and cannot share it with yourself.');
+  }
+
+  const existing = db
+    .prepare(
+      `SELECT id FROM coding_standard_shares
+       WHERE standard_id = ? AND shared_with_user_id = ?`
+    )
+    .get(std.id, targetUser.id) as { id: string } | undefined;
+
+  if (existing) {
+    throw new Error(
+      `Already shared with ${targetUser.displayName} (${targetUser.userCode}).`
+    );
+  }
+
+  const now = new Date().toISOString();
+  const id = crypto.randomUUID();
+  db.prepare(
+    `INSERT INTO coding_standard_shares (id, standard_id, shared_with_user_id, shared_by_user_id, created_at)
+     VALUES (?, ?, ?, ?, ?)`
+  ).run(id, std.id, targetUser.id, input.ownerUserId, now);
+
+  return {
+    id,
+    standardId: std.id,
+    sharedWithUserId: targetUser.id,
+    sharedWithUserCode: targetUser.userCode,
+    sharedWithUsername: targetUser.username,
+    sharedWithDisplayName: targetUser.displayName,
+    sharedByUserId: input.ownerUserId,
+    createdAt: now,
+  };
+}
+
+export function revokeStandardShare(input: {
+  standardId: string;
+  ownerUserId: string;
+  targetUserId: string;
+}): boolean {
+  const db = getDb();
+  const std = getCodingStandardById(input.standardId);
+  if (!std) {
+    throw new Error('Coding standard (.md file or folder) not found.');
+  }
+  if (std.ownerUserId !== input.ownerUserId) {
+    throw new Error('Only the owner can revoke sharing access.');
+  }
+  const result = db
+    .prepare(
+      `DELETE FROM coding_standard_shares
+       WHERE standard_id = ? AND shared_with_user_id = ?`
+    )
+    .run(std.id, input.targetUserId);
+  return Number(result.changes || 0) > 0;
+}
+
+export function listRepoFindingsHistory(
+  repositoryId: string,
+  limit = 300
+): RepoFindingHistoryItem[] {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT
+        f.*,
+        cr.commit_sha AS commit_sha,
+        cr.branch AS branch,
+        cr.review_type AS review_type,
+        cr.created_at AS review_created_at
+       FROM findings f
+       JOIN code_reviews cr ON cr.id = f.review_id
+       WHERE f.repository_id = ?
+       ORDER BY
+         CASE f.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END,
+         f.created_at DESC
+       LIMIT ?`
+    )
+    .all(repositoryId, limit) as Array<Record<string, unknown>>;
+
+  return rows.map((row) => ({
+    ...mapFindingRow(row),
+    commitSha: String(row.commit_sha || ''),
+    branch: String(row.branch || ''),
+    reviewType: (row.review_type === 'branch_diff' ? 'branch_diff' : 'commit') as ReviewType,
+    reviewCreatedAt: String(row.review_created_at || row.created_at),
+  }));
+}
+
+function mapCodeSuggestionRow(row: Record<string, unknown>): CodeSuggestionRecord {
+  return {
+    id: String(row.id),
+    reviewId: String(row.review_id),
+    repositoryId: String(row.repository_id),
+    findingId: row.finding_id ? String(row.finding_id) : null,
+    ruleId: String(row.rule_id),
+    severity: row.severity as SeverityLevel,
+    title: String(row.title),
+    filePath: String(row.file_path),
+    lineNumber: row.line_number !== null ? Number(row.line_number) : null,
+    originalCode: String(row.original_code || ''),
+    suggestedCode: String(row.suggested_code || ''),
+    explanation: String(row.explanation || ''),
+    status: (row.status || 'pending') as SuggestionStatus,
+    reviewedByUserId: row.reviewed_by_user_id ? String(row.reviewed_by_user_id) : null,
+    committedSha: row.committed_sha ? String(row.committed_sha) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function insertCodeSuggestions(
+  reviewId: string,
+  repositoryId: string,
+  items: Array<{
+    findingId?: string | null;
+    ruleId: string;
+    severity: SeverityLevel;
+    title: string;
+    filePath: string;
+    lineNumber: number | null;
+    originalCode: string;
+    suggestedCode: string;
+    explanation: string;
+  }>
+): CodeSuggestionRecord[] {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const stmt = db.prepare(
+    `INSERT INTO code_suggestions (
+      id, review_id, repository_id, finding_id, rule_id, severity, title, file_path,
+      line_number, original_code, suggested_code, explanation, status, reviewed_by_user_id,
+      committed_sha, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)`
+  );
+
+  const inserted: CodeSuggestionRecord[] = [];
+  for (const item of items) {
+    const id = crypto.randomUUID();
+    stmt.run(
+      id,
+      reviewId,
+      repositoryId,
+      item.findingId || null,
+      item.ruleId,
+      item.severity,
+      item.title,
+      item.filePath,
+      item.lineNumber,
+      item.originalCode,
+      item.suggestedCode,
+      item.explanation,
+      now,
+      now
+    );
+    const created = getCodeSuggestionById(id);
+    if (created) inserted.push(created);
+  }
+  return inserted;
+}
+
+export function listCodeSuggestionsByReview(reviewId: string): CodeSuggestionRecord[] {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT * FROM code_suggestions
+       WHERE review_id = ?
+       ORDER BY CASE severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, created_at ASC`
+    )
+    .all(reviewId) as Array<Record<string, unknown>>;
+  return rows.map(mapCodeSuggestionRow);
+}
+
+export function getCodeSuggestionById(id: string): CodeSuggestionRecord | null {
+  const db = getDb();
+  const row = db
+    .prepare('SELECT * FROM code_suggestions WHERE id = ?')
+    .get(id) as Record<string, unknown> | undefined;
+  return row ? mapCodeSuggestionRow(row) : null;
+}
+
+export function updateCodeSuggestion(
+  id: string,
+  updates: Partial<{
+    status: SuggestionStatus;
+    suggestedCode: string;
+    reviewedByUserId: string | null;
+    committedSha: string | null;
+  }>
+): CodeSuggestionRecord | null {
+  const existing = getCodeSuggestionById(id);
+  if (!existing) return null;
+
+  const db = getDb();
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE code_suggestions SET
+      status = ?,
+      suggested_code = ?,
+      reviewed_by_user_id = ?,
+      committed_sha = ?,
+      updated_at = ?
+     WHERE id = ?`
+  ).run(
+    updates.status ?? existing.status,
+    updates.suggestedCode ?? existing.suggestedCode,
+    updates.reviewedByUserId !== undefined ? updates.reviewedByUserId : existing.reviewedByUserId,
+    updates.committedSha !== undefined ? updates.committedSha : existing.committedSha,
+    now,
+    id
+  );
+  return getCodeSuggestionById(id);
+}
+
+export function markCodeSuggestionsCommitted(
+  ids: string[],
+  committedSha: string,
+  reviewedByUserId?: string | null
+): CodeSuggestionRecord[] {
+  const updated: CodeSuggestionRecord[] = [];
+  for (const id of ids) {
+    const rec = updateCodeSuggestion(id, {
+      status: 'committed',
+      committedSha,
+      reviewedByUserId: reviewedByUserId ?? undefined,
+    });
+    if (rec) updated.push(rec);
+  }
+  return updated;
 }

@@ -9,6 +9,19 @@ export type ProductionVerdict = 'SAFE_TO_DEPLOY' | 'NEEDS_REVIEW' | 'BLOCK_PRODU
 export type AiProviderType = 'builtin' | 'openai' | 'gemini' | 'anthropic' | 'custom';
 export type SlackDeliveryStatus = 'delivered' | 'failed' | 'pending' | 'skipped';
 export type StandardSelectionMode = 'default' | 'selected' | 'auto' | 'folder' | 'none';
+export type StandardKind = 'manual' | 'review_memory';
+export type SuggestionStatus = 'pending' | 'approved' | 'rejected' | 'committed';
+
+export interface CodingStandardShareDto {
+  id: string;
+  standardId: string;
+  sharedWithUserId: string;
+  sharedWithUserCode: string;
+  sharedWithUsername: string;
+  sharedWithDisplayName: string;
+  sharedByUserId: string;
+  createdAt: string;
+}
 
 export interface CodingStandardRecord {
   id: string;
@@ -19,6 +32,13 @@ export interface CodingStandardRecord {
   content: string;
   isDefault: boolean;
   extractedRulesCount: number;
+  standardKind?: StandardKind;
+  ownerUserId: string | null;
+  isOwner?: boolean;
+  ownerUserCode?: string | null;
+  ownerDisplayName?: string | null;
+  canShare?: boolean;
+  sharedWith?: CodingStandardShareDto[];
   createdAt: string;
   updatedAt: string;
 }
@@ -233,6 +253,30 @@ export interface IssueLifecycleSummary {
   activeOpenCount: number;
 }
 
+export interface RepoFindingHistoryItem extends FindingRecord {
+  commitSha: string;
+  branch: string;
+  reviewType: ReviewType;
+  reviewCreatedAt: string;
+}
+
+export interface RepositoryIssuesOverviewDto {
+  repository: RepositoryPublicDto;
+  topics: RepoIssueTopicRecord[];
+  findings: RepoFindingHistoryItem[];
+  reviews: CodeReviewListDto[];
+  summary: {
+    openTopics: number;
+    resolvedTopics: number;
+    criticalOpen: number;
+    highOpen: number;
+    mediumOpen: number;
+    lowOpen: number;
+    totalFindings: number;
+    totalReviews: number;
+  };
+}
+
 export interface FindingRecord {
   id: string;
   reviewId: string;
@@ -314,6 +358,26 @@ export interface CodeReviewListDto
   issueLifecycle?: IssueLifecycleSummary | null;
 }
 
+export interface CodeSuggestionRecord {
+  id: string;
+  reviewId: string;
+  repositoryId: string;
+  findingId: string | null;
+  ruleId: string;
+  severity: SeverityLevel;
+  title: string;
+  filePath: string;
+  lineNumber: number | null;
+  originalCode: string;
+  suggestedCode: string;
+  explanation: string;
+  status: SuggestionStatus;
+  reviewedByUserId: string | null;
+  committedSha: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface CodeReviewDetailDto extends CodeReviewListDto {
   diffFiles: DiffFile[];
   commits: BranchCommitSummary[];
@@ -322,6 +386,7 @@ export interface CodeReviewDetailDto extends CodeReviewListDto {
   appliedStandards: AppliedCodingStandard[];
   issueLifecycle?: IssueLifecycleSummary | null;
   findings: FindingRecord[];
+  suggestions?: CodeSuggestionRecord[];
   slackLogs: SlackNotificationLogRecord[];
 }
 

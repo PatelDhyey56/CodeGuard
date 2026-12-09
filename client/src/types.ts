@@ -11,6 +11,21 @@ export type SlackDeliveryStatus = 'delivered' | 'failed' | 'pending' | 'skipped'
 export type DateRangePreset = 'today' | '7d' | '30d' | '90d' | 'custom';
 export type StandardSelectionMode = 'default' | 'selected' | 'auto' | 'folder' | 'none';
 
+export interface CodingStandardShare {
+  id: string;
+  standardId: string;
+  sharedWithUserId: string;
+  sharedWithUserCode: string;
+  sharedWithUsername: string;
+  sharedWithDisplayName: string;
+  sharedByUserId: string;
+  createdAt: string;
+}
+
+export type StandardKind = 'manual' | 'review_memory';
+
+export type SuggestionStatus = 'pending' | 'approved' | 'rejected' | 'committed';
+
 export interface CodingStandard {
   id: string;
   title: string;
@@ -19,7 +34,14 @@ export interface CodingStandard {
   description: string;
   content: string;
   isDefault: boolean;
+  standardKind?: StandardKind;
   extractedRulesCount: number;
+  ownerUserId?: string | null;
+  isOwner?: boolean;
+  ownerUserCode?: string | null;
+  ownerDisplayName?: string | null;
+  canShare?: boolean;
+  sharedWith?: CodingStandardShare[];
   createdAt: string;
   updatedAt: string;
 }
@@ -202,6 +224,30 @@ export interface IssueLifecycleSummary {
   activeOpenCount: number;
 }
 
+export interface RepoFindingHistoryItem extends Finding {
+  commitSha: string;
+  branch: string;
+  reviewType: ReviewType;
+  reviewCreatedAt: string;
+}
+
+export interface RepositoryIssuesOverview {
+  repository: Repository;
+  topics: RepoIssueTopic[];
+  findings: RepoFindingHistoryItem[];
+  reviews: CodeReviewListItem[];
+  summary: {
+    openTopics: number;
+    resolvedTopics: number;
+    criticalOpen: number;
+    highOpen: number;
+    mediumOpen: number;
+    lowOpen: number;
+    totalFindings: number;
+    totalReviews: number;
+  };
+}
+
 export interface Finding {
   id: string;
   reviewId: string;
@@ -276,6 +322,26 @@ export interface SlackLog {
   sentAt: string;
 }
 
+export interface CodeSuggestion {
+  id: string;
+  reviewId: string;
+  repositoryId: string;
+  findingId: string | null;
+  ruleId: string;
+  severity: SeverityLevel;
+  title: string;
+  filePath: string;
+  lineNumber: number | null;
+  originalCode: string;
+  suggestedCode: string;
+  explanation: string;
+  status: SuggestionStatus;
+  reviewedByUserId: string | null;
+  committedSha: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface CodeReviewDetail extends CodeReviewListItem {
   diffFiles: DiffFile[];
   commits: BranchCommitSummary[];
@@ -283,6 +349,7 @@ export interface CodeReviewDetail extends CodeReviewListItem {
   riskBreakdown: RiskScoreBreakdown | null;
   appliedStandards: AppliedCodingStandard[];
   findings: Finding[];
+  suggestions?: CodeSuggestion[];
   slackLogs: SlackLog[];
 }
 

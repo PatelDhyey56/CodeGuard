@@ -167,7 +167,8 @@ export function buildSlackReviewPayload(
 
 async function dispatchToSlack(
   payload: Record<string, unknown>,
-  channel: string
+  channel: string,
+  settingsUserId?: string | null
 ): Promise<{
   deliveryMethod: 'webhook' | 'bot_api';
   ok: boolean;
@@ -175,7 +176,7 @@ async function dispatchToSlack(
   responseBody: string;
   errorMessage: string | null;
 }> {
-  const settings = getRuntimeSettings();
+  const settings = getRuntimeSettings(settingsUserId);
   const webhookUrl = decryptSecret(settings.slackWebhookUrlEncrypted);
   const botToken = decryptSecret(settings.slackBotTokenEncrypted);
 
@@ -264,7 +265,8 @@ export async function sendReviewToSlack(
   }
 
   const repo: RepositoryRecord | null = getRepositoryById(review.repositoryId);
-  const settings = getRuntimeSettings();
+  const settingsUserId = repo?.ownerUserId || null;
+  const settings = getRuntimeSettings(settingsUserId);
   const channel =
     repo?.slackChannelOverride || settings.slackChannelName || '#prod-code-alerts';
 
@@ -305,7 +307,7 @@ export async function sendReviewToSlack(
     }
   }
 
-  const result = await dispatchToSlack(payload, channel);
+  const result = await dispatchToSlack(payload, channel, settingsUserId);
   const log = createSlackLog({
     reviewId: review.id,
     repositoryId: review.repositoryId,
@@ -332,9 +334,10 @@ export async function sendReviewToSlack(
 }
 
 export async function sendTestSlackNotification(
-  overrideChannel?: string
+  overrideChannel?: string,
+  settingsUserId?: string | null
 ): Promise<SlackNotificationLogRecord> {
-  const settings = getRuntimeSettings();
+  const settings = getRuntimeSettings(settingsUserId);
   const channel = overrideChannel || settings.slackChannelName || '#prod-code-alerts';
 
   const payload = {
@@ -359,7 +362,7 @@ export async function sendTestSlackNotification(
     ],
   };
 
-  const result = await dispatchToSlack(payload, channel);
+  const result = await dispatchToSlack(payload, channel, settingsUserId);
   return createSlackLog({
     reviewId: null,
     repositoryId: null,
@@ -385,8 +388,9 @@ export async function retrySlackNotification(
     return sendReviewToSlack(existing.reviewId, { force: true });
   }
 
+  const repo = existing.repositoryId ? getRepositoryById(existing.repositoryId) : null;
   const payload = JSON.parse(existing.payloadJson) as Record<string, unknown>;
-  const result = await dispatchToSlack(payload, existing.channel);
+  const result = await dispatchToSlack(payload, existing.channel, repo?.ownerUserId || null);
   return createSlackLog({
     reviewId: existing.reviewId,
     repositoryId: existing.repositoryId,

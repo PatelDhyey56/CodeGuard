@@ -5,6 +5,7 @@ import {
   logoutSessionToken,
   registerUserProfile,
 } from '../services/authService.js';
+import { ensureUserReviewMemoryStandard } from '../services/reviewMemoryService.js';
 
 const router = Router();
 
@@ -21,6 +22,7 @@ router.post('/register', (req: Request, res: Response) => {
       displayName: displayName || undefined,
       password: password || '',
     });
+    ensureUserReviewMemoryStandard(result.user.id);
     res.status(201).json(result);
   } catch (err) {
     res.status(400).json({

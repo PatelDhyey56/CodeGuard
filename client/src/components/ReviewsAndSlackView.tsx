@@ -92,6 +92,7 @@ export function ReviewsAndSlackView({
       ) : (
         <SlackView
           logs={logs}
+          repositories={repositories}
           settings={settings}
           onRefresh={onRefresh}
           onInspectReview={onInspectReview}

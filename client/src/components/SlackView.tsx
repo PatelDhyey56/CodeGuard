@@ -1,12 +1,13 @@
 import { useState } from 'react';
 import { Bell, CheckCircle2, Eye, RefreshCw, Send, XCircle } from 'lucide-react';
 import { api } from '../api/client';
-import { PublicSettings, SeverityLevel, SlackLog } from '../types';
+import { PublicSettings, Repository, SeverityLevel, SlackLog } from '../types';
 import { SlackStatusBadge, formatRelativeTime } from './Badges';
 import { ModalFrame } from './ModalFrame';
 
 interface SlackViewProps {
   logs: SlackLog[];
+  repositories?: Repository[];
   settings: PublicSettings | null;
   onRefresh: () => void;
   onInspectReview: (reviewId: string) => void;
@@ -14,10 +15,14 @@ interface SlackViewProps {
 
 export function SlackView({
   logs,
+  repositories = [],
   settings,
   onRefresh,
   onInspectReview,
 }: SlackViewProps) {
+  const ownedRepoIds = new Set(
+    repositories.filter((r) => r.isOwner !== false).map((r) => r.id)
+  );
   const [webhookUrl, setWebhookUrl] = useState('');
   const [botToken, setBotToken] = useState('');
   const [channelName, setChannelName] = useState(
@@ -320,20 +325,21 @@ export function SlackView({
                       >
                         <Eye className="w-3 h-3" /> Payload
                       </button>
-                      {log.status === 'failed' && (
-                        <button
-                          onClick={() => handleRetry(log.id)}
-                          disabled={retryingId === log.id}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
-                        >
-                          <RefreshCw
-                            className={`w-3 h-3 ${
-                              retryingId === log.id ? 'animate-spin' : ''
-                            }`}
-                          />
-                          Retry
-                        </button>
-                      )}
+                      {log.status === 'failed' &&
+                        (!log.repositoryId || ownedRepoIds.has(log.repositoryId)) && (
+                          <button
+                            onClick={() => handleRetry(log.id)}
+                            disabled={retryingId === log.id}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
+                          >
+                            <RefreshCw
+                              className={`w-3 h-3 ${
+                                retryingId === log.id ? 'animate-spin' : ''
+                              }`}
+                            />
+                            Retry
+                          </button>
+                        )}
                     </td>
                   </tr>
                 ))

@@ -471,6 +471,7 @@ export async function loadSingleMarkdownFileFromPath(
     content,
     isDefault: false,
     extractedRulesCount: rules.length,
+    ownerUserId: null,
     createdAt: ts,
     updatedAt: ts,
   };

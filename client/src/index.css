@@ -58,3 +58,21 @@
     background: #3f567d;
   }
 }
+
+.vscode-workbench ::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+.vscode-workbench ::-webkit-scrollbar-track {
+  background: #1e1e1e;
+}
+.vscode-workbench ::-webkit-scrollbar-thumb {
+  background: rgba(121, 121, 121, 0.4);
+  border-radius: 0;
+}
+.vscode-workbench ::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 100, 100, 0.7);
+}
+.vscode-workbench textarea:focus-visible {
+  outline: none;
+}

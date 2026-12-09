@@ -373,7 +373,13 @@ export function buildFilesystemSnapshotComparison(
 
   const hash = crypto
     .createHash('sha1')
-    .update(JSON.stringify(Object.keys(currentFiles).map((k) => [k, currentFiles[k].length])))
+    .update(
+      JSON.stringify(
+        Object.keys(currentFiles)
+          .sort()
+          .map((k) => [k, currentFiles[k]])
+      )
+    )
     .digest('hex');
 
   return {

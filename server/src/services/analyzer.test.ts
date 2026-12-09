@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { parseGitRepositoryUrl, parseUnifiedPatch } from './gitProvider.js';
 import {
   analyzeCommitComparison,
@@ -30,18 +32,39 @@ import {
 } from './localFolderProvider.js';
 import { generateAiCodingStandard } from './mdGenerator.js';
 import { decryptSecret, encryptSecret } from '../utils/crypto.js';
+import express from 'express';
 import {
+  canUserAccessRepository,
+  canUserAccessStandard,
   completeCodeReview,
   createCodeReview,
+  createCodingStandard,
   createRepository,
+  deleteCodingStandard,
   deleteRepository,
-  canUserAccessRepository,
+  getCodeReviewDetail,
   getDb,
+  getPublicSettings,
+  getUserReviewMemoryStandard,
+  insertFindings,
+  listCodingStandards,
+  listRepoFindingsHistory,
   listRepoIssueTopics,
   listRepositories,
   revokeRepositoryShare,
+  revokeStandardShare,
   shareRepositoryByUserCode,
+  shareStandardByUserCode,
+  updateSettings,
 } from '../db/database.js';
+import { requireAuth } from '../middleware/auth.js';
+import repositoriesRouter from '../routes/repositories.js';
+import reviewsRouter from '../routes/reviews.js';
+import settingsRouter from '../routes/settings.js';
+import slackRouter from '../routes/slack.js';
+import standardsRouter from '../routes/standards.js';
+import { recalculateAllReviewScores, runRepositoryReview } from './reviewOrchestrator.js';
+import { ensureUserReviewMemoryStandard } from './reviewMemoryService.js';
 import {
   authenticateSessionToken,
   loginUser,
@@ -742,6 +765,7 @@ test('bundleMarkdownFolderStandard combines folder into one standard with per-fi
     content: bundle.content,
     isDefault: true,
     extractedRulesCount: bundle.extractedRulesCount,
+    ownerUserId: null,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
@@ -919,5 +943,724 @@ test('user auth generates unique 10-char ID, supports login/logout, isolates dat
     deleteRepository(localRepo.id);
     const db = getDb();
     db.prepare('DELETE FROM users WHERE id IN (?, ?)').run(alice.user.id, bob.user.id);
+  }
+});
+
+test('md files and folders share via 10-char user ID with creator-only edits, isolated configs, and repo issues overview API', async () => {
+  const suffix = `m${Date.now().toString().slice(-6)}`;
+  const alice = registerUserProfile({
+    username: `alice_${suffix}`,
+    displayName: 'Alice Owner',
+    password: 'password123',
+  });
+  const bob = registerUserProfile({
+    username: `bob_${suffix}`,
+    displayName: 'Bob Shared',
+    password: 'password456',
+  });
+  const charlie = registerUserProfile({
+    username: `charlie_${suffix}`,
+    displayName: 'Charlie Outside',
+    password: 'password789',
+  });
+
+  const mdFile = createCodingStandard({
+    title: 'Alice TS Rules',
+    fileName: `alice-ts-${suffix}.md`,
+    language: 'typescript',
+    description: 'TS standards',
+    content: '# Alice TS Rules\n- Never use `eval()` in production.\n',
+    isDefault: true,
+    extractedRulesCount: 1,
+    ownerUserId: alice.user.id,
+  });
+
+  const mdFolder = createCodingStandard({
+    title: `team-folder-${suffix} (.md Folder • 2 files)`,
+    fileName: `team-folder-${suffix}/`,
+    language: 'general',
+    description: 'Folder standards',
+    content: '# Folder\n- Avoid `console.log()` in production.\n',
+    isDefault: false,
+    extractedRulesCount: 1,
+    ownerUserId: alice.user.id,
+  });
+
+  const repo = createRepository({
+    name: `creator-repo-${suffix}`,
+    provider: 'github',
+    url: 'https://github.com/acme/creator-repo',
+    owner: 'acme',
+    repoName: 'creator-repo',
+    visibility: 'public',
+    defaultBranch: 'main',
+    selectedBranch: 'main',
+    authMethod: 'none',
+    autoReviewEnabled: false,
+    slackEnabled: true,
+    ownerUserId: alice.user.id,
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/repositories', requireAuth, repositoriesRouter);
+  app.use('/api/standards', requireAuth, standardsRouter);
+  app.use('/api/reviews', requireAuth, reviewsRouter);
+  app.use('/api/settings', requireAuth, settingsRouter);
+  app.use('/api/slack', requireAuth, slackRouter);
+
+  const server = app.listen(0);
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Before sharing, Bob cannot see Alice's .md file or .md folder
+    assert.equal(canUserAccessStandard(bob.user.id, mdFile.id), false);
+    assert.equal(canUserAccessStandard(bob.user.id, mdFolder.id), false);
+    assert.equal(
+      listCodingStandards(undefined, bob.user.id).some((s) => s.id === mdFile.id),
+      false
+    );
+
+    // 2. Share both .md file and .md folder via Bob's 10-char User ID over HTTP API
+    const shareFileRes = await fetch(`${baseUrl}/api/standards/${mdFile.id}/share`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${alice.token}`,
+      },
+      body: JSON.stringify({ targetUserCode: bob.user.userCode }),
+    });
+    assert.equal(shareFileRes.status, 201);
+
+    const shareFolderRes = await fetch(`${baseUrl}/api/standards/${mdFolder.id}/share`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${alice.token}`,
+      },
+      body: JSON.stringify({ targetUserCode: bob.user.userCode }),
+    });
+    assert.equal(shareFolderRes.status, 201);
+
+    // Bob now sees both with isOwner: false
+    const bobListRes = await fetch(`${baseUrl}/api/standards`, {
+      headers: { Authorization: `Bearer ${bob.token}` },
+    });
+    assert.equal(bobListRes.status, 200);
+    const bobListBody = (await bobListRes.json()) as {
+      standards: CodingStandardRecord[];
+    };
+    const bobSharedFile = bobListBody.standards.find((s) => s.id === mdFile.id);
+    const bobSharedFolder = bobListBody.standards.find((s) => s.id === mdFolder.id);
+    assert.ok(bobSharedFile);
+    assert.ok(bobSharedFolder);
+    assert.equal(bobSharedFile.isOwner, false);
+    assert.equal(bobSharedFile.ownerUserCode, alice.user.userCode);
+    assert.equal(bobSharedFile.canShare, false);
+
+    // 3. Creator-only updates on .md files/folders: Bob cannot PATCH, DELETE, or AI-recreate Alice's .md
+    const bobPatchStd = await fetch(`${baseUrl}/api/standards/${mdFile.id}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bob.token}`,
+      },
+      body: JSON.stringify({ title: 'Hacked Title', isDefault: false }),
+    });
+    assert.equal(bobPatchStd.status, 403);
+
+    const bobDeleteStd = await fetch(`${baseUrl}/api/standards/${mdFolder.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${bob.token}` },
+    });
+    assert.equal(bobDeleteStd.status, 403);
+
+    const bobAiOverwrite = await fetch(`${baseUrl}/api/standards/generate-ai`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bob.token}`,
+      },
+      body: JSON.stringify({
+        language: 'typescript',
+        targetStandardId: mdFile.id,
+        saveImmediately: true,
+      }),
+    });
+    assert.equal(bobAiOverwrite.status, 403);
+
+    // 4. Share repo with Bob -> Bob can read issues-overview, NOT edit repo or notify configs
+    shareRepositoryByUserCode({
+      repositoryId: repo.id,
+      ownerUserId: alice.user.id,
+      targetUserCode: bob.user.userCode,
+    });
+
+    const bobPatchRepo = await fetch(`${baseUrl}/api/repositories/${repo.id}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bob.token}`,
+      },
+      body: JSON.stringify({ slackEnabled: false, autoReviewEnabled: true }),
+    });
+    assert.equal(bobPatchRepo.status, 403);
+
+    // 5. Create a review + finding + topic on Alice's repo & verify per-user settings isolation
+    updateSettings(
+      {
+        slackChannelName: '#alice-only-alerts',
+        riskScoringPolicy: { criticalWeight: 55, reviewThreshold: 20, blockThreshold: 60 },
+      },
+      alice.user.id
+    );
+    updateSettings(
+      {
+        slackChannelName: '#bob-only-alerts',
+        riskScoringPolicy: { criticalWeight: 30, reviewThreshold: 30, blockThreshold: 80 },
+      },
+      bob.user.id
+    );
+    assert.equal(getPublicSettings(alice.user.id).slackChannelName, '#alice-only-alerts');
+    assert.equal(getPublicSettings(bob.user.id).slackChannelName, '#bob-only-alerts');
+
+    const review = createCodeReview({
+      repositoryId: repo.id,
+      branch: 'main',
+      commitSha: 'deadbeef1234',
+      parentCommitSha: '000000000000',
+      commitMessage: 'test finding lifecycle',
+      commitAuthor: 'Alice',
+      commitAuthorEmail: null,
+      committedAt: new Date().toISOString(),
+      compareUrl: null,
+      status: 'running',
+      triggerType: 'manual',
+      analyzerEngine: 'builtin',
+    });
+
+    const findingInput: AnalyzedFindingInput = {
+      severity: 'critical',
+      category: 'security',
+      title: 'Unsafe eval()',
+      description: 'eval used on input',
+      productionImpact: 'RCE',
+      recommendation: 'Remove eval()',
+      filePath: 'src/index.ts',
+      lineNumber: 5,
+      codeSnippet: 'eval(x)',
+      ruleId: 'SEC-EVAL',
+      source: 'static_engine',
+    };
+    insertFindings(review.id, repo.id, [findingInput]);
+    const rec = reconcileCommitIssueTopics({
+      repositoryId: repo.id,
+      reviewType: 'commit',
+      scopeKey: 'commit:main',
+      commitSha: 'deadbeef1234',
+      touchedFiles: [],
+      analyzedFindings: [findingInput],
+    });
+    completeCodeReview(review.id, {
+      status: 'completed',
+      analyzerEngine: 'builtin',
+      riskScore: 55,
+      productionVerdict: 'NEEDS_REVIEW',
+      summary: 'Critical issue found',
+      filesChangedCount: 1,
+      additions: 2,
+      deletions: 0,
+      criticalCount: 1,
+      highCount: 0,
+      mediumCount: 0,
+      lowCount: 0,
+      diffFiles: [],
+      issueLifecycle: rec.lifecycle,
+      durationMs: 15,
+    });
+
+    // Bob cannot recalculate Alice's repo scores or send Slack notifications for Alice's repo
+    const recalcBob = recalculateAllReviewScores(bob.user.id);
+    assert.equal(recalcBob.updatedCount, 0);
+
+    const bobSendSlack = await fetch(`${baseUrl}/api/reviews/${review.id}/send-slack`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bob.token}` },
+    });
+    assert.equal(bobSendSlack.status, 403);
+
+    const bobCompareSlack = await fetch(
+      `${baseUrl}/api/repositories/${repo.id}/compare-branches`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${bob.token}`,
+        },
+        body: JSON.stringify({
+          baseBranch: 'main',
+          targetBranch: 'dev',
+          sendSlack: true,
+        }),
+      }
+    );
+    assert.equal(bobCompareSlack.status, 403);
+
+    // 6. Repo issues overview API returns all topics, findings, reviews & summary for owner & shared user, 403 for Charlie
+    const bobOverviewRes = await fetch(
+      `${baseUrl}/api/repositories/${repo.id}/issues-overview`,
+      { headers: { Authorization: `Bearer ${bob.token}` } }
+    );
+    assert.equal(bobOverviewRes.status, 200);
+    const overviewData = (await bobOverviewRes.json()) as {
+      topics: Array<{ id: string }>;
+      findings: Array<{ id: string }>;
+      reviews: Array<{ id: string }>;
+      summary: { openTopics: number; totalFindings: number; totalReviews: number };
+    };
+    assert.equal(overviewData.summary.openTopics, 1);
+    assert.equal(overviewData.summary.totalFindings, 1);
+    assert.equal(overviewData.summary.totalReviews, 1);
+    assert.equal(listRepoFindingsHistory(repo.id).length, 1);
+
+    const charlieOverviewRes = await fetch(
+      `${baseUrl}/api/repositories/${repo.id}/issues-overview`,
+      { headers: { Authorization: `Bearer ${charlie.token}` } }
+    );
+    assert.equal(charlieOverviewRes.status, 403);
+
+    // 7. Revoke .md share removes Bob's access
+    const revoked = revokeStandardShare({
+      standardId: mdFile.id,
+      ownerUserId: alice.user.id,
+      targetUserId: bob.user.id,
+    });
+    assert.equal(revoked, true);
+    assert.equal(canUserAccessStandard(bob.user.id, mdFile.id), false);
+  } finally {
+    server.close();
+    deleteCodingStandard(mdFile.id);
+    deleteCodingStandard(mdFolder.id);
+    deleteRepository(repo.id);
+    const db = getDb();
+    db.prepare('DELETE FROM users WHERE id IN (?, ?, ?)').run(
+      alice.user.id,
+      bob.user.id,
+      charlie.user.id
+    );
+  }
+});
+
+test('personal review-activity-memory.md auto-updates on review & fix and Web VS Code suggestions support edit/approve/download/1-commit', async () => {
+  const execFileAsync = promisify(execFile);
+  const suffix = `v${Date.now().toString().slice(-6)}`;
+  const tmpGitDir = await fs.mkdtemp(path.join(os.tmpdir(), `cg-vscode-${suffix}-`));
+
+  const alice = registerUserProfile({
+    username: `alice_v_${suffix}`,
+    displayName: 'Alice Fixer',
+    password: 'password123',
+  });
+  const bob = registerUserProfile({
+    username: `bob_v_${suffix}`,
+    displayName: 'Bob Other',
+    password: 'password456',
+  });
+
+  // 1. Ensure each user gets their own personal review-activity-memory.md
+  const aliceMemInit = ensureUserReviewMemoryStandard(alice.user.id);
+  const bobMemInit = ensureUserReviewMemoryStandard(bob.user.id);
+  assert.equal(aliceMemInit.standardKind, 'review_memory');
+  assert.equal(bobMemInit.standardKind, 'review_memory');
+  assert.notEqual(aliceMemInit.id, bobMemInit.id);
+
+  // Initialize temp git repo with 2 commits
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: tmpGitDir });
+  await execFileAsync('git', ['config', 'user.email', 'alice@example.com'], { cwd: tmpGitDir });
+  await execFileAsync('git', ['config', 'user.name', 'Alice Fixer'], { cwd: tmpGitDir });
+
+  const targetFile = path.join(tmpGitDir, 'src', 'billing.ts');
+  await fs.mkdir(path.dirname(targetFile), { recursive: true });
+  await fs.writeFile(
+    targetFile,
+    'export function chargeInvoice(amount: number): number {\n  return amount;\n}\n',
+    'utf-8'
+  );
+  await execFileAsync('git', ['add', '.'], { cwd: tmpGitDir });
+  await execFileAsync('git', ['commit', '-m', 'init billing'], { cwd: tmpGitDir });
+
+  await fs.writeFile(
+    targetFile,
+    [
+      'export function chargeInvoice(amount: number): number {',
+      "  const endpoint = 'http://payments.internal/charge';",
+      "  console.log('charging', endpoint, amount);",
+      '  return amount;',
+      '}',
+      '',
+    ].join('\n'),
+    'utf-8'
+  );
+  await execFileAsync('git', ['add', '.'], { cwd: tmpGitDir });
+  await execFileAsync('git', ['commit', '-m', 'add logging and endpoint'], { cwd: tmpGitDir });
+
+  const repo = createRepository({
+    name: `local-vscode-${suffix}`,
+    provider: 'local',
+    url: tmpGitDir,
+    owner: 'local',
+    repoName: `local-vscode-${suffix}`,
+    visibility: 'private',
+    defaultBranch: 'main',
+    selectedBranch: 'main',
+    authMethod: 'none',
+    autoReviewEnabled: false,
+    slackEnabled: false,
+    localHasGit: true,
+    ownerUserId: alice.user.id,
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/standards', requireAuth, standardsRouter);
+  app.use('/api/reviews', requireAuth, reviewsRouter);
+  const server = app.listen(0);
+  const address = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  try {
+    // 2. Standards API exposes only the logged-in user's own review memory .md file
+    const aliceStdRes = await fetch(`${baseUrl}/api/standards`, {
+      headers: { Authorization: `Bearer ${alice.token}` },
+    });
+    assert.equal(aliceStdRes.status, 200);
+    const aliceStdJson = (await aliceStdRes.json()) as {
+      standards: Array<{ id: string; standardKind?: string }>;
+    };
+    assert.ok(aliceStdJson.standards.some((s) => s.id === aliceMemInit.id));
+    assert.ok(!aliceStdJson.standards.some((s) => s.id === bobMemInit.id));
+
+    // 3. Run code review as Alice -> raises issues + generates suggestions + updates Alice's review memory
+    const review = await runRepositoryReview(repo.id, 'manual', {
+      viewerUserId: alice.user.id,
+    });
+    assert.ok(review);
+    assert.ok(review.findings.length >= 1);
+    const detailWithSuggestions = getCodeReviewDetail(review.id);
+    assert.ok(detailWithSuggestions?.suggestions && detailWithSuggestions.suggestions.length >= 1);
+
+    const aliceMemAfterRaise = getUserReviewMemoryStandard(alice.user.id);
+    const bobMemAfterRaise = getUserReviewMemoryStandard(bob.user.id);
+    assert.ok(aliceMemAfterRaise);
+    assert.ok(aliceMemAfterRaise.content.includes(repo.name));
+    assert.ok(aliceMemAfterRaise.content.includes('**[OPEN]**'));
+    assert.ok(!bobMemAfterRaise?.content.includes(repo.name));
+
+    // 4. Fetch & approve/reject suggestions via HTTP API
+    const listSugRes = await fetch(`${baseUrl}/api/reviews/${review.id}/suggestions`, {
+      headers: { Authorization: `Bearer ${alice.token}` },
+    });
+    assert.equal(listSugRes.status, 200);
+    const listSugData = (await listSugRes.json()) as {
+      suggestions: Array<{ id: string; status: string; ruleId: string; suggestedCode: string }>;
+      isOwner: boolean;
+    };
+    assert.equal(listSugData.isOwner, true);
+    assert.ok(listSugData.suggestions.length >= 1);
+
+    // Rejecting a suggestion immediately records rejection preference in user's personal review-activity-memory.md
+    const rejectRes = await fetch(
+      `${baseUrl}/api/reviews/${review.id}/suggestions/${listSugData.suggestions[0].id}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${alice.token}`,
+        },
+        body: JSON.stringify({ status: 'rejected' }),
+      }
+    );
+    assert.equal(rejectRes.status, 200);
+    const rejectData = (await rejectRes.json()) as { memoryUpdated?: boolean };
+    assert.equal(rejectData.memoryUpdated, true);
+    const memAfterReject = getUserReviewMemoryStandard(alice.user.id);
+    assert.ok(memAfterReject?.content.includes('## User Approval & Rejection Decisions'));
+    assert.ok(memAfterReject?.content.includes('**[REJECTED]**'));
+    assert.ok(memAfterReject?.content.includes('Rejected: **1**'));
+
+    // Approve ALL suggestions (switches personal review-activity-memory.md decision to APPROVED)
+    const bulkApproveRes = await fetch(
+      `${baseUrl}/api/reviews/${review.id}/suggestions/bulk-status`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${alice.token}`,
+        },
+        body: JSON.stringify({ status: 'approved' }),
+      }
+    );
+    assert.equal(bulkApproveRes.status, 200);
+    const bulkApproveData = (await bulkApproveRes.json()) as { memoryUpdated?: boolean };
+    assert.equal(bulkApproveData.memoryUpdated, true);
+    const memAfterApprove = getUserReviewMemoryStandard(alice.user.id);
+    assert.ok(memAfterApprove?.content.includes('**[APPROVED]**'));
+    assert.ok(memAfterApprove?.content.includes('Approved Fixes: **1**'));
+    assert.ok(memAfterApprove?.content.includes('Rejected: **0**'));
+
+    // Fetch full file content (upper & lower context lines + updated preview) for Web VS Code
+    const filePreviewRes = await fetch(
+      `${baseUrl}/api/reviews/${review.id}/suggestions/file-content?filePath=${encodeURIComponent('src/billing.ts')}&branch=main`,
+      { headers: { Authorization: `Bearer ${alice.token}` } }
+    );
+    assert.equal(filePreviewRes.status, 200);
+    const filePreviewData = (await filePreviewRes.json()) as {
+      filePath: string;
+      originalContent: string;
+      updatedContent: string;
+      appliedCount: number;
+      suggestionLineMap: Record<string, number>;
+    };
+    assert.equal(filePreviewData.filePath, 'src/billing.ts');
+    assert.ok(filePreviewData.originalContent.includes('export function chargeInvoice'));
+    assert.ok(filePreviewData.originalContent.includes('return amount;'));
+    assert.ok(filePreviewData.updatedContent.includes('export function chargeInvoice'));
+    assert.ok(filePreviewData.appliedCount >= 1);
+    assert.ok(Object.keys(filePreviewData.suggestionLineMap).length >= 1);
+
+    // Download updated code bundle (.zip + .patch)
+    const dlRes = await fetch(`${baseUrl}/api/reviews/${review.id}/suggestions/download`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${alice.token}`,
+      },
+      body: JSON.stringify({ branch: 'main' }),
+    });
+    assert.equal(dlRes.status, 200);
+    const dlData = (await dlRes.json()) as {
+      files: Array<{ filePath: string; updatedContent: string }>;
+      combinedPatch: string;
+      zipBase64: string;
+      zipFileName: string;
+    };
+    assert.ok(dlData.files.some((f) => f.filePath === 'src/billing.ts'));
+    assert.ok(dlData.combinedPatch.includes('src/billing.ts'));
+    assert.equal(Buffer.from(dlData.zipBase64, 'base64').subarray(0, 2).toString('utf-8'), 'PK');
+
+    // Direct user edit via customFileContents (vscode.dev full-file editor) overrides download output
+    const customEditedCode = [
+      'export function chargeInvoice(amount: number): number {',
+      '  const safeAmount = Math.max(0, amount);',
+      '  return safeAmount;',
+      '}',
+      '',
+    ].join('\n');
+    const customDlRes = await fetch(`${baseUrl}/api/reviews/${review.id}/suggestions/download`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${alice.token}`,
+      },
+      body: JSON.stringify({
+        branch: 'main',
+        customFileContents: { 'src/billing.ts': customEditedCode },
+      }),
+    });
+    assert.equal(customDlRes.status, 200);
+    const customDlData = (await customDlRes.json()) as {
+      files: Array<{ filePath: string; updatedContent: string }>;
+      combinedPatch: string;
+    };
+    assert.equal(customDlData.files[0].updatedContent, customEditedCode);
+    assert.ok(customDlData.combinedPatch.includes('+  const safeAmount = Math.max(0, amount);'));
+
+    // Bob cannot commit into Alice's repo (403)
+    const bobCommitRes = await fetch(`${baseUrl}/api/reviews/${review.id}/suggestions/commit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bob.token}`,
+      },
+      body: JSON.stringify({ branch: 'main' }),
+    });
+    assert.equal(bobCommitRes.status, 403);
+
+    // 5. Alice creates 1 commit containing all approved fixes
+    const commitRes = await fetch(`${baseUrl}/api/reviews/${review.id}/suggestions/commit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${alice.token}`,
+      },
+      body: JSON.stringify({
+        branch: 'main',
+        customFileContents: { 'src/billing.ts': customEditedCode },
+        commitMessage: 'fix: apply approved CodeGuard suggestions + vscode.dev edit',
+      }),
+    });
+    assert.equal(commitRes.status, 200);
+    const commitData = (await commitRes.json()) as {
+      commitSha: string;
+      branch: string;
+      filesUpdated: string[];
+      suggestions: Array<{ status: string; committedSha: string | null }>;
+    };
+    assert.ok(commitData.commitSha.length >= 7);
+    assert.ok(commitData.filesUpdated.includes('src/billing.ts'));
+    assert.ok(commitData.suggestions.every((s) => s.status === 'committed'));
+
+    const diskUpdated = await fs.readFile(targetFile, 'utf-8');
+    assert.equal(diskUpdated, customEditedCode);
+
+    const aliceMemAfterCommit = getUserReviewMemoryStandard(alice.user.id);
+    assert.ok(aliceMemAfterCommit?.content.includes('approved fix applied'));
+    assert.ok(aliceMemAfterCommit?.content.includes('**[FIXED]**'));
+
+    // 6. Re-reviewing after commit detects resolved topics and keeps review memory clean
+    const followUpReview = await runRepositoryReview(repo.id, 'manual', {
+      viewerUserId: alice.user.id,
+    });
+    assert.ok(followUpReview);
+    const aliceMemAfterFollowUp = getUserReviewMemoryStandard(alice.user.id);
+    assert.ok(aliceMemAfterFollowUp?.content.includes('**[FIXED]**'));
+    assert.ok(aliceMemAfterFollowUp?.content.includes('Verified Fixed: **1**'));
+
+    // 7. Already-reviewed clean branch or unchanged code commit is NEVER reviewed a second time on the same repo
+    const repeatCleanReview = await runRepositoryReview(repo.id, 'manual', {
+      viewerUserId: alice.user.id,
+    });
+    assert.equal(repeatCleanReview?.id, followUpReview.id);
+    assert.equal(repeatCleanReview?.issueLifecycle?.deduplicated, true);
+
+    await execFileAsync('git', ['branch', 'copy-branch'], { cwd: tmpGitDir });
+    const sameCodeBranchReview = await runRepositoryReview(repo.id, 'manual', {
+      branchOverride: 'copy-branch',
+      viewerUserId: alice.user.id,
+    });
+    assert.equal(sameCodeBranchReview?.id, followUpReview.id);
+    assert.equal(sameCodeBranchReview?.issueLifecycle?.deduplicated, true);
+
+    // 8. Recommended findings without codeSnippet still backfill & open in Web VS Code
+    const legacyReview = createCodeReview({
+      repositoryId: repo.id,
+      branch: 'legacy-fix',
+      commitSha: 'legacy123456',
+      parentCommitSha: null,
+      commitMessage: 'Legacy review without inline snippets',
+      commitAuthor: 'Alice',
+      commitAuthorEmail: null,
+      committedAt: new Date().toISOString(),
+      compareUrl: null,
+      status: 'running',
+      triggerType: 'manual',
+      analyzerEngine: 'builtin',
+    });
+    insertFindings(legacyReview.id, repo.id, [
+      {
+        severity: 'medium',
+        category: 'code_quality',
+        title: 'Add timeout guard',
+        description: 'External request lacks timeout',
+        productionImpact: 'Hung worker threads',
+        recommendation: 'Wrap fetch with AbortSignal.timeout(5000)',
+        filePath: 'src/billing.ts',
+        lineNumber: 3,
+        codeSnippet: null,
+        ruleId: 'MD-TIMEOUT-GUARD',
+        source: 'static_engine',
+      },
+    ]);
+    completeCodeReview(legacyReview.id, {
+      status: 'completed',
+      analyzerEngine: 'builtin',
+      riskScore: 30,
+      productionVerdict: 'NEEDS_REVIEW',
+      summary: 'Legacy review',
+      filesChangedCount: 1,
+      additions: 1,
+      deletions: 0,
+      criticalCount: 0,
+      highCount: 0,
+      mediumCount: 1,
+      lowCount: 0,
+      diffFiles: [],
+      durationMs: 5,
+    });
+
+    const backfillRes = await fetch(`${baseUrl}/api/reviews/${legacyReview.id}/suggestions`, {
+      headers: { Authorization: `Bearer ${alice.token}` },
+    });
+    assert.equal(backfillRes.status, 200);
+    const backfillData = (await backfillRes.json()) as {
+      suggestions: Array<{ id: string; filePath: string; suggestedCode: string; status: string }>;
+    };
+    assert.equal(backfillData.suggestions.length, 1);
+    assert.equal(backfillData.suggestions[0].filePath, 'src/billing.ts');
+    assert.ok(backfillData.suggestions[0].suggestedCode.includes('AbortSignal.timeout'));
+
+    // 9. Downloading .zip with Final Approval (finalApproval: true) solves open code issues & promotes pending suggestion
+    const legacyScope = buildScopeKey('commit', 'legacy-fix');
+    reconcileCommitIssueTopics({
+      repositoryId: repo.id,
+      reviewType: 'commit',
+      scopeKey: legacyScope,
+      commitSha: 'legacy123456',
+      touchedFiles: [],
+      analyzedFindings: [
+        {
+          severity: 'medium',
+          category: 'code_quality',
+          title: 'Add timeout guard',
+          description: 'External request lacks timeout',
+          productionImpact: 'Hung worker threads',
+          recommendation: 'Wrap fetch with AbortSignal.timeout(5000)',
+          filePath: 'src/billing.ts',
+          lineNumber: 3,
+          codeSnippet: null,
+          ruleId: 'MD-TIMEOUT-GUARD',
+          source: 'static_engine',
+        },
+      ],
+    });
+    assert.equal(listRepoIssueTopics(repo.id, { status: 'open' }).length, 1);
+
+    const zipFinalRes = await fetch(
+      `${baseUrl}/api/reviews/${legacyReview.id}/suggestions/download`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${alice.token}`,
+        },
+        body: JSON.stringify({
+          branch: 'main',
+          suggestionIds: [backfillData.suggestions[0].id],
+          finalApproval: true,
+          recordFixActivity: true,
+        }),
+      }
+    );
+    assert.equal(zipFinalRes.status, 200);
+    const zipFinalData = (await zipFinalRes.json()) as {
+      solvedTopicsCount: number;
+      suggestions: Array<{ status: string }>;
+      zipBase64: string;
+    };
+    assert.equal(zipFinalData.solvedTopicsCount, 1);
+    assert.equal(zipFinalData.suggestions[0].status, 'approved');
+    assert.equal(Buffer.from(zipFinalData.zipBase64, 'base64').subarray(0, 2).toString('utf-8'), 'PK');
+    assert.equal(listRepoIssueTopics(repo.id, { status: 'open' }).length, 0);
+    assert.equal(getCodeReviewDetail(legacyReview.id)?.issueLifecycle?.status, 'resolved');
+  } finally {
+    server.close();
+    deleteCodingStandard(aliceMemInit.id);
+    deleteCodingStandard(bobMemInit.id);
+    deleteRepository(repo.id);
+    const db = getDb();
+    db.prepare('DELETE FROM users WHERE id IN (?, ?)').run(alice.user.id, bob.user.id);
+    await fs.rm(tmpGitDir, { recursive: true, force: true });
   }
 });

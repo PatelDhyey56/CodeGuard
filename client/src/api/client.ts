@@ -4,21 +4,26 @@ import {
   AuthUser,
   CodeReviewDetail,
   CodeReviewListItem,
+  CodeSuggestion,
   CodingStandard,
+  CodingStandardShare,
   ConnectionTestResult,
   DashboardAnalytics,
   DateRangePreset,
   GitProvider,
   MdRecommendationItem,
   PublicSettings,
+  RepoIssueTopic,
   RepoVisibility,
   Repository,
+  RepositoryIssuesOverview,
   RepositoryShare,
   ReviewType,
   RiskScoringPolicy,
   SeverityLevel,
   SlackLog,
   StandardSelectionMode,
+  SuggestionStatus,
 } from '../types';
 
 const AUTH_TOKEN_STORAGE_KEY = 'codeguard_auth_token';
@@ -551,5 +556,133 @@ export const api = {
         method: 'DELETE',
       }
     );
+  },
+
+  shareStandard(standardId: string, targetUserCode: string) {
+    return request<{ share: CodingStandardShare; standard: CodingStandard }>(
+      `/api/standards/${standardId}/share`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ targetUserCode }),
+      }
+    );
+  },
+
+  revokeStandardShare(standardId: string, targetUserId: string) {
+    return request<{ revoked: boolean; standard: CodingStandard }>(
+      `/api/standards/${standardId}/share/${targetUserId}`,
+      {
+        method: 'DELETE',
+      }
+    );
+  },
+
+  getRepositoryIssuesOverview(repositoryId: string) {
+    return request<RepositoryIssuesOverview>(
+      `/api/repositories/${repositoryId}/issues-overview`
+    );
+  },
+
+  listReviewSuggestions(reviewId: string) {
+    return request<{
+      suggestions: CodeSuggestion[];
+      repositoryProvider: GitProvider;
+      defaultBranch: string;
+      isOwner: boolean;
+    }>(`/api/reviews/${reviewId}/suggestions`);
+  },
+
+  updateReviewSuggestion(
+    reviewId: string,
+    suggestionId: string,
+    payload: { status?: SuggestionStatus; suggestedCode?: string }
+  ) {
+    return request<{ suggestion: CodeSuggestion; memoryUpdated?: boolean }>(
+      `/api/reviews/${reviewId}/suggestions/${suggestionId}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  bulkUpdateReviewSuggestions(
+    reviewId: string,
+    payload: { status: SuggestionStatus; suggestionIds?: string[] }
+  ) {
+    return request<{ suggestions: CodeSuggestion[]; memoryUpdated?: boolean }>(
+      `/api/reviews/${reviewId}/suggestions/bulk-status`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  commitReviewSuggestions(
+    reviewId: string,
+    payload: {
+      suggestionIds?: string[];
+      customFileContents?: Record<string, string>;
+      branch?: string;
+      commitMessage?: string;
+      overrideToken?: string;
+    }
+  ) {
+    return request<{
+      commitSha: string;
+      branch: string;
+      filesUpdated: string[];
+      commitUrl: string | null;
+      suggestions: CodeSuggestion[];
+      solvedTopicsCount: number;
+      solvedTopics: RepoIssueTopic[];
+    }>(`/api/reviews/${reviewId}/suggestions/commit`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  downloadReviewSuggestions(
+    reviewId: string,
+    payload: {
+      suggestionIds?: string[];
+      customFileContents?: Record<string, string>;
+      branch?: string;
+      recordFixActivity?: boolean;
+      finalApproval?: boolean;
+    }
+  ) {
+    return request<{
+      files: Array<{
+        filePath: string;
+        originalContent: string;
+        updatedContent: string;
+        appliedCount: number;
+      }>;
+      combinedPatch: string;
+      zipBase64: string;
+      zipFileName: string;
+      suggestions?: CodeSuggestion[];
+      solvedTopicsCount: number;
+      solvedTopics: RepoIssueTopic[];
+    }>(`/api/reviews/${reviewId}/suggestions/download`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getReviewFileContent(reviewId: string, filePath: string, branch?: string) {
+    const params = new URLSearchParams({ filePath });
+    if (branch) params.set('branch', branch);
+    return request<{
+      filePath: string;
+      branch: string;
+      originalContent: string;
+      updatedContent: string;
+      appliedCount: number;
+      fromDiffFallback: boolean;
+      suggestionLineMap: Record<string, number>;
+    }>(`/api/reviews/${reviewId}/suggestions/file-content?${params.toString()}`);
   },
 };

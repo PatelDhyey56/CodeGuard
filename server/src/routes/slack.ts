@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import {
-  canUserAccessRepository,
+  getRepositoryById,
   getSlackLogById,
   listSlackLogs,
 } from '../db/database.js';
@@ -27,8 +27,9 @@ router.get('/logs', (req: Request, res: Response) => {
 
 router.post('/test', async (req: Request, res: Response) => {
   try {
+    const userId = (req as AuthenticatedRequest).authUser?.id;
     const channel = req.body?.channel ? String(req.body.channel) : undefined;
-    const log = await sendTestSlackNotification(channel);
+    const log = await sendTestSlackNotification(channel, userId);
     res.json({ log });
   } catch (err) {
     res.status(400).json({
@@ -41,13 +42,12 @@ router.post('/logs/:id/retry', async (req: Request, res: Response) => {
   try {
     const userId = (req as AuthenticatedRequest).authUser?.id;
     const existingLog = getSlackLogById(String(req.params.id));
-    if (
-      existingLog?.repositoryId &&
-      userId &&
-      !canUserAccessRepository(userId, existingLog.repositoryId)
-    ) {
-      res.status(403).json({ error: 'Access denied for this notification.' });
-      return;
+    if (existingLog?.repositoryId) {
+      const repo = getRepositoryById(existingLog.repositoryId);
+      if (!userId || !repo || repo.ownerUserId !== userId) {
+        res.status(403).json({ error: 'Only the repository creator can retry Slack notifications.' });
+        return;
+      }
     }
     const log = await retrySlackNotification(String(req.params.id));
     res.json({ log });

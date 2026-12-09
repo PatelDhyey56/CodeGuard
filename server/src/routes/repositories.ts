@@ -4,6 +4,8 @@ import {
   createRepository,
   deleteRepository,
   getRepositoryById,
+  listCodeReviews,
+  listRepoFindingsHistory,
   listRepoIssueTopics,
   listRepositories,
   revokeRepositoryShare,
@@ -271,8 +273,8 @@ router.post('/:id/upload-local', async (req: Request, res: Response) => {
       res.status(404).json({ error: 'Repository not found.' });
       return;
     }
-    if (userId && existing.ownerUserId !== userId) {
-      res.status(403).json({ error: 'Only the repository owner can update this folder.' });
+    if (!userId || existing.ownerUserId !== userId) {
+      res.status(403).json({ error: 'Only the repository creator/owner can update this folder.' });
       return;
     }
 
@@ -347,8 +349,8 @@ router.patch('/:id', async (req: Request, res: Response) => {
       res.status(404).json({ error: 'Repository not found.' });
       return;
     }
-    if (userId && existing.ownerUserId !== userId) {
-      res.status(403).json({ error: 'Only the repository owner can edit repository settings.' });
+    if (!userId || existing.ownerUserId !== userId) {
+      res.status(403).json({ error: 'Only the repository creator/owner can edit repository settings.' });
       return;
     }
 
@@ -469,8 +471,8 @@ router.delete('/:id', (req: Request, res: Response) => {
       res.status(404).json({ error: 'Repository not found.' });
       return;
     }
-    if (userId && existing.ownerUserId !== userId) {
-      res.status(403).json({ error: 'Only the repository owner can disconnect this repository.' });
+    if (!userId || existing.ownerUserId !== userId) {
+      res.status(403).json({ error: 'Only the repository creator/owner can disconnect this repository.' });
       return;
     }
     const ok = deleteRepository(id);
@@ -613,6 +615,50 @@ router.get('/:id/issue-topics', (req: Request, res: Response) => {
   }
 });
 
+router.get('/:id/issues-overview', (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id);
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    const repo = getRepositoryById(id);
+    if (!repo) {
+      res.status(404).json({ error: 'Repository not found.' });
+      return;
+    }
+    if (userId && !canUserAccessRepository(userId, id)) {
+      res.status(403).json({ error: 'Access denied for this repository.' });
+      return;
+    }
+
+    const topics = listRepoIssueTopics(id);
+    const findings = listRepoFindingsHistory(id, 400);
+    const reviews = listCodeReviews({ repositoryId: id, limit: 100, viewerUserId: userId });
+
+    const openTopicsList = topics.filter((t) => t.status === 'open');
+    const resolvedTopicsList = topics.filter((t) => t.status === 'resolved');
+
+    res.json({
+      repository: toPublicRepoDto(repo, userId),
+      topics,
+      findings,
+      reviews,
+      summary: {
+        openTopics: openTopicsList.length,
+        resolvedTopics: resolvedTopicsList.length,
+        criticalOpen: openTopicsList.filter((t) => t.severity === 'critical').length,
+        highOpen: openTopicsList.filter((t) => t.severity === 'high').length,
+        mediumOpen: openTopicsList.filter((t) => t.severity === 'medium').length,
+        lowOpen: openTopicsList.filter((t) => t.severity === 'low').length,
+        totalFindings: findings.length,
+        totalReviews: reviews.length,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Failed to load repository issues overview.',
+    });
+  }
+});
+
 router.post('/:id/analyze', async (req: Request, res: Response) => {
   try {
     const repoId = String(req.params.id);
@@ -657,6 +703,7 @@ router.post('/:id/analyze', async (req: Request, res: Response) => {
       mdFolderPath,
       aiProvider,
       aiModel,
+      viewerUserId: userId,
     });
     res.json({ review });
   } catch (err) {
@@ -716,6 +763,13 @@ router.post('/:id/compare-branches', async (req: Request, res: Response) => {
       ? [standardId]
       : undefined;
 
+    if ((sendSlack || sendSlackIfHighRisk) && (!userId || repo.ownerUserId !== userId)) {
+      res.status(403).json({
+        error: 'Only the repository creator can trigger Slack notifications.',
+      });
+      return;
+    }
+
     const review = await runBranchComparisonReview(repoId, baseBranch, targetBranch, {
       sendSlack: Boolean(sendSlack),
       sendSlackIfHighRisk: Boolean(sendSlackIfHighRisk),
@@ -724,6 +778,7 @@ router.post('/:id/compare-branches', async (req: Request, res: Response) => {
       mdFolderPath,
       aiProvider,
       aiModel,
+      viewerUserId: userId,
     });
     res.json({ review });
   } catch (err) {

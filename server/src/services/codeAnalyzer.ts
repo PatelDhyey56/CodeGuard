@@ -33,6 +33,7 @@ export interface AnalyzedFinding {
   codeSnippet: string | null;
   ruleId: string;
   source: 'static_engine' | 'ai_llm';
+  suggestedCode?: string | null;
 }
 
 export interface AnalysisResult {
@@ -693,6 +694,7 @@ interface LlmJsonOutput {
     filePath?: string;
     lineNumber?: number | null;
     codeSnippet?: string | null;
+    suggestedCode?: string | null;
   }>;
 }
 
@@ -985,8 +987,8 @@ async function runLlmAnalysis(
     : '';
 
   const systemPrompt = isBranchDiff
-    ? `You are a Principal Production Reliability & Application Security Engineer. Analyze the git branch-to-branch diff comparing the base branch (typically production/main) against the target branch. Identify ONLY genuine production-breaking changes, major architectural/schema/config/dependency risks, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks that could affect production if merged/deployed.${standardsDirective} Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-4 sentence executive assessment highlighting the major changes that could affect production","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title","description":"what changed and why it is risky","productionImpact":"how it can break production","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"offending line"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual severity.`
-    : `You are a Principal Production Reliability & Application Security Engineer. Analyze the git commit diff comparing the latest commit against its parent commit. Identify ONLY genuine production-breaking changes, bugs, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks.${standardsDirective} Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-3 sentence executive risk assessment","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title","description":"what changed and why it is risky","productionImpact":"how it can break production","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"offending line"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual severity.`;
+    ? `You are a Principal Production Reliability & Application Security Engineer. Analyze the git branch-to-branch diff comparing the base branch (typically production/main) against the target branch. Identify ONLY genuine production-breaking changes, major architectural/schema/config/dependency risks, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks that could affect production if merged/deployed.${standardsDirective} Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-4 sentence executive assessment highlighting the major changes that could affect production","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title","description":"what changed and why it is risky","productionImpact":"how it can break production","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"offending line","suggestedCode":"exact fixed replacement code for codeSnippet"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual severity.`
+    : `You are a Principal Production Reliability & Application Security Engineer. Analyze the git commit diff comparing the latest commit against its parent commit. Identify ONLY genuine production-breaking changes, bugs, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks.${standardsDirective} Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-3 sentence executive risk assessment","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title","description":"what changed and why it is risky","productionImpact":"how it can break production","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"offending line","suggestedCode":"exact fixed replacement code for codeSnippet"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual severity.`;
 
   const standardsBlock = standardsPromptText
     ? `\nTeam Coding Standards (.md) to Enforce:\n${standardsPromptText}\n`
@@ -1051,6 +1053,7 @@ ${diffText}`;
     codeSnippet: f.codeSnippet || null,
     ruleId: `AI-${normalizeCategory(f.category).toUpperCase()}`,
     source: 'ai_llm',
+    suggestedCode: typeof f.suggestedCode === 'string' && f.suggestedCode.trim() ? f.suggestedCode : null,
   }));
 
   const rawAdj =
@@ -1243,9 +1246,10 @@ export async function analyzeCommitComparison(
     standardMode?: StandardSelectionMode;
     aiProvider?: AiProviderType;
     aiModel?: string;
+    settingsUserId?: string | null;
   }
 ): Promise<AnalysisResult> {
-  const settings = getRuntimeSettings();
+  const settings = getRuntimeSettings(options?.settingsUserId);
   const effectiveProvider: AiProviderType = options?.aiProvider || settings.aiProvider;
   const effectiveModel = options?.aiModel?.trim() || settings.aiModel;
   const activeStandards = options?.standards || [];
@@ -1281,13 +1285,17 @@ export async function analyzeCommitComparison(
         engineUsed = effectiveProvider;
         aiSummary = llmResult.summary;
         aiAdjustment = llmResult.riskAdjustment;
-        const existingSignatures = new Set(
-          mergedFindings.map((f) => `${f.filePath}:${f.lineNumber ?? 0}:${f.category}`)
+        const existingBySig = new Map(
+          mergedFindings.map((f) => [`${f.filePath}:${f.lineNumber ?? 0}:${f.category}`, f])
         );
         for (const af of llmResult.findings) {
           const sig = `${af.filePath}:${af.lineNumber ?? 0}:${af.category}`;
-          if (!existingSignatures.has(sig)) {
+          const existing = existingBySig.get(sig);
+          if (!existing) {
             mergedFindings.push(af);
+            existingBySig.set(sig, af);
+          } else if (af.suggestedCode && !existing.suggestedCode) {
+            existing.suggestedCode = af.suggestedCode;
           }
         }
       }

@@ -815,9 +815,10 @@ export async function fetchBranchComparison(
 export function buildOAuthAuthorizeUrl(
   provider: GitProvider,
   state: string,
-  gitlabCustomBaseUrl?: string
+  gitlabCustomBaseUrl?: string,
+  userId?: string | null
 ): string {
-  const settings = getRuntimeSettings();
+  const settings = getRuntimeSettings(userId);
   const redirectUri = `${envConfig.apiBaseUrl}/api/oauth/${provider}/callback`;
 
   if (provider === 'github') {
@@ -852,9 +853,10 @@ export function buildOAuthAuthorizeUrl(
 
 export async function exchangeOAuthCode(
   provider: GitProvider,
-  code: string
+  code: string,
+  userId?: string | null
 ): Promise<{ accessToken: string; scopeSummary: string }> {
-  const settings = getRuntimeSettings();
+  const settings = getRuntimeSettings(userId);
   const redirectUri = `${envConfig.apiBaseUrl}/api/oauth/${provider}/callback`;
 
   if (provider === 'github') {

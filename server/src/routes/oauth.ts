@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import envConfig from '../config/env.js';
 import { consumeOAuthState, saveOAuthState } from '../db/database.js';
-import { requireAuth } from '../middleware/auth.js';
+import { AuthenticatedRequest, requireAuth } from '../middleware/auth.js';
 import { buildOAuthAuthorizeUrl, exchangeOAuthCode } from '../services/gitProvider.js';
 import { GitProvider } from '../types/index.js';
 import { decryptSecret, encryptSecret, generateRandomToken } from '../utils/crypto.js';
@@ -22,13 +22,14 @@ router.get('/:provider/start', requireAuth, (req: Request, res: Response) => {
       return;
     }
 
+    const userId = (req as AuthenticatedRequest).authUser?.id;
     const state = generateRandomToken(16);
     const gitlabBaseUrl = req.query.gitlabBaseUrl
       ? String(req.query.gitlabBaseUrl)
       : undefined;
 
-    saveOAuthState(state, provider, { createdAt: Date.now() });
-    const authorizeUrl = buildOAuthAuthorizeUrl(provider, state, gitlabBaseUrl);
+    saveOAuthState(state, provider, { createdAt: Date.now(), userId: userId || null });
+    const authorizeUrl = buildOAuthAuthorizeUrl(provider, state, gitlabBaseUrl, userId);
     res.json({ authorizeUrl, state });
   } catch (err) {
     res.status(400).json({
@@ -58,7 +59,9 @@ router.get('/:provider/callback', async (req: Request, res: Response) => {
       return;
     }
 
-    const exchanged = await exchangeOAuthCode(provider, code);
+    const stateUserId =
+      typeof storedState.payload.userId === 'string' ? storedState.payload.userId : null;
+    const exchanged = await exchangeOAuthCode(provider, code, stateUserId);
     const sessionKey = generateRandomToken(16);
 
     pendingOAuthTokens.set(sessionKey, {

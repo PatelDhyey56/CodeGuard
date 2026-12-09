@@ -1,10 +1,15 @@
 import { Router, Request, Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth.js';
 import {
+  canUserAccessStandard,
   createCodingStandard,
   deleteCodingStandard,
   getCodingStandardById,
   listCodingStandards,
+  listOwnedCodingStandards,
+  revokeStandardShare,
+  shareStandardByUserCode,
+  toPublicStandardDto,
   updateCodingStandard,
 } from '../db/database.js';
 import {
@@ -17,14 +22,19 @@ import {
 } from '../services/markdownStandardParser.js';
 import { reviewAllRepositoriesWithStandards } from '../services/reviewOrchestrator.js';
 import { generateAiCodingStandard, SUGGESTED_LANGUAGE_PROFILES } from '../services/mdGenerator.js';
+import { ensureUserReviewMemoryStandard } from '../services/reviewMemoryService.js';
 import { AiProviderType, StandardSelectionMode } from '../types/index.js';
 
 const router = Router();
 
 router.get('/', (req: Request, res: Response) => {
   try {
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    if (userId) {
+      ensureUserReviewMemoryStandard(userId);
+    }
     const language = req.query.language ? String(req.query.language) : undefined;
-    const standards = listCodingStandards(language);
+    const standards = listCodingStandards(language, userId);
     res.json({
       standards,
       languages: SUPPORTED_LANGUAGES,
@@ -42,6 +52,7 @@ router.get('/suggested-profiles', (_req: Request, res: Response) => {
 
 router.post('/generate-ai', async (req: Request, res: Response) => {
   try {
+    const userId = (req as AuthenticatedRequest).authUser?.id;
     const language = req.body?.language ? String(req.body.language).trim() : '';
     if (!language) {
       res.status(400).json({ error: 'language is required to generate an AI coding standard.' });
@@ -56,12 +67,14 @@ router.post('/generate-ai', async (req: Request, res: Response) => {
       saveImmediately:
         req.body?.saveImmediately !== undefined ? Boolean(req.body.saveImmediately) : true,
       targetStandardId: req.body?.targetStandardId ? String(req.body.targetStandardId) : undefined,
+      ownerUserId: userId,
     });
 
     res.json(result);
   } catch (err) {
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Failed to generate AI coding standard.',
+    const msg = err instanceof Error ? err.message : 'Failed to generate AI coding standard.';
+    res.status(msg.includes('Only the owner') ? 403 : 500).json({
+      error: msg,
     });
   }
 });
@@ -81,6 +94,7 @@ router.post('/upload-files', (req: Request, res: Response) => {
       return;
     }
 
+    const userId = (req as AuthenticatedRequest).authUser?.id;
     const isDefault = req.body?.isDefault !== undefined ? Boolean(req.body.isDefault) : true;
     const folderLabel = req.body?.folderLabel ? String(req.body.folderLabel).trim() : '';
     const bundleAsFolder =
@@ -88,7 +102,7 @@ router.post('/upload-files', (req: Request, res: Response) => {
         ? Boolean(req.body.bundleAsFolder)
         : Boolean(folderLabel);
 
-    const existing = listCodingStandards();
+    const existing = userId ? listOwnedCodingStandards(userId) : [];
     const validItems: Array<{
       normalizedPath: string;
       baseName: string;
@@ -169,7 +183,7 @@ router.post('/upload-files', (req: Request, res: Response) => {
           extractedRulesCount: bundle.extractedRulesCount,
         });
         if (updated) {
-          saved.push(updated);
+          saved.push(toPublicStandardDto(updated, userId));
           updatedCount = 1;
         }
       } else {
@@ -181,6 +195,7 @@ router.post('/upload-files', (req: Request, res: Response) => {
           content: bundle.content,
           isDefault,
           extractedRulesCount: bundle.extractedRulesCount,
+          ownerUserId: userId || null,
         });
         saved.push(created);
         createdCount = 1;
@@ -213,7 +228,7 @@ router.post('/upload-files', (req: Request, res: Response) => {
             extractedRulesCount: rules.length,
           });
           if (updated) {
-            saved.push(updated);
+            saved.push(toPublicStandardDto(updated, userId));
             updatedCount += 1;
           }
         } else {
@@ -225,6 +240,7 @@ router.post('/upload-files', (req: Request, res: Response) => {
             content: item.content,
             isDefault,
             extractedRulesCount: rules.length,
+            ownerUserId: userId || null,
           });
           existing.push(created);
           saved.push(created);
@@ -299,11 +315,12 @@ router.post('/import-folder', async (req: Request, res: Response) => {
       })),
     });
 
-    const existing = listCodingStandards();
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    const existing = userId ? listOwnedCodingStandards(userId) : [];
     const match = existing.find(
       (e) => e.fileName.toLowerCase() === bundle.fileName.toLowerCase()
     );
-    const saved = match
+    const savedRaw = match
       ? updateCodingStandard(match.id, {
           title: bundle.title,
           fileName: bundle.fileName,
@@ -321,7 +338,9 @@ router.post('/import-folder', async (req: Request, res: Response) => {
           content: bundle.content,
           isDefault,
           extractedRulesCount: bundle.extractedRulesCount,
+          ownerUserId: userId || null,
         });
+    const saved = savedRaw ? toPublicStandardDto(savedRaw, userId) : null;
 
     res.json({
       resolvedPath: scanned.resolvedPath,
@@ -381,9 +400,15 @@ router.post('/review-all-repos', async (req: Request, res: Response) => {
 
 router.get('/:id', (req: Request, res: Response) => {
   try {
-    const standard = getCodingStandardById(String(req.params.id));
+    const id = String(req.params.id);
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    const standard = getCodingStandardById(id);
     if (!standard) {
       res.status(404).json({ error: 'Coding standard not found.' });
+      return;
+    }
+    if (userId && !canUserAccessStandard(userId, id)) {
+      res.status(403).json({ error: 'Access denied for this coding standard.' });
       return;
     }
     const rules = extractMarkdownRules(
@@ -398,7 +423,7 @@ router.get('/:id', (req: Request, res: Response) => {
       category: r.category,
       token: r.token,
     }));
-    res.json({ standard, extractedRules: rules });
+    res.json({ standard: toPublicStandardDto(standard, userId), extractedRules: rules });
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Failed to load coding standard.',
@@ -408,6 +433,7 @@ router.get('/:id', (req: Request, res: Response) => {
 
 router.post('/', (req: Request, res: Response) => {
   try {
+    const userId = (req as AuthenticatedRequest).authUser?.id;
     const body = req.body as {
       title?: string;
       fileName?: string;
@@ -438,6 +464,7 @@ router.post('/', (req: Request, res: Response) => {
       content: body.content,
       isDefault: Boolean(body.isDefault),
       extractedRulesCount: extractedRules.length,
+      ownerUserId: userId || null,
     });
 
     res.status(201).json({
@@ -454,9 +481,16 @@ router.post('/', (req: Request, res: Response) => {
 router.patch('/:id', (req: Request, res: Response) => {
   try {
     const id = String(req.params.id);
+    const userId = (req as AuthenticatedRequest).authUser?.id;
     const existing = getCodingStandardById(id);
     if (!existing) {
       res.status(404).json({ error: 'Coding standard not found.' });
+      return;
+    }
+    if (!userId || existing.ownerUserId !== userId) {
+      res.status(403).json({
+        error: 'Only the creator/owner can update this .md file or folder.',
+      });
       return;
     }
 
@@ -492,7 +526,7 @@ router.patch('/:id', (req: Request, res: Response) => {
     });
 
     res.json({
-      standard: updated,
+      standard: updated ? toPublicStandardDto(updated, userId) : null,
       extractedRulesCount: extractedRules.length,
     });
   } catch (err) {
@@ -504,7 +538,20 @@ router.patch('/:id', (req: Request, res: Response) => {
 
 router.delete('/:id', (req: Request, res: Response) => {
   try {
-    const deleted = deleteCodingStandard(String(req.params.id));
+    const id = String(req.params.id);
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    const existing = getCodingStandardById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Coding standard not found.' });
+      return;
+    }
+    if (!userId || existing.ownerUserId !== userId) {
+      res.status(403).json({
+        error: 'Only the creator/owner can delete this .md file or folder.',
+      });
+      return;
+    }
+    const deleted = deleteCodingStandard(id);
     if (!deleted) {
       res.status(404).json({ error: 'Coding standard not found.' });
       return;
@@ -513,6 +560,58 @@ router.delete('/:id', (req: Request, res: Response) => {
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Failed to delete coding standard.',
+    });
+  }
+});
+
+router.post('/:id/share', (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id);
+    const ownerUserId = (req as AuthenticatedRequest).authUser?.id;
+    if (!ownerUserId) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const { targetUserCode } = (req.body || {}) as { targetUserCode?: string };
+    const share = shareStandardByUserCode({
+      standardId: id,
+      ownerUserId,
+      targetUserCode: targetUserCode || '',
+    });
+    const refreshed = getCodingStandardById(id)!;
+    res.status(201).json({
+      share,
+      standard: toPublicStandardDto(refreshed, ownerUserId),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to share .md file or folder.',
+    });
+  }
+});
+
+router.delete('/:id/share/:targetUserId', (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id);
+    const targetUserId = String(req.params.targetUserId);
+    const ownerUserId = (req as AuthenticatedRequest).authUser?.id;
+    if (!ownerUserId) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const revoked = revokeStandardShare({
+      standardId: id,
+      ownerUserId,
+      targetUserId,
+    });
+    const refreshed = getCodingStandardById(id)!;
+    res.json({
+      revoked,
+      standard: toPublicStandardDto(refreshed, ownerUserId),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to revoke sharing access.',
     });
   }
 });
