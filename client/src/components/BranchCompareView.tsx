@@ -3,6 +3,8 @@ import {
   ArrowLeftRight,
   Bell,
   BookOpenCheck,
+  ChevronDown,
+  ChevronUp,
   Code2,
   ExternalLink,
   FileCode2,
@@ -15,6 +17,7 @@ import {
   RefreshCw,
   Send,
   ShieldAlert,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { api } from '../api/client';
 import {
@@ -35,6 +38,7 @@ import {
   CheckOptionsBar,
   CheckSelectionState,
   createInitialCheckSelection,
+  formatCheckSelectionSummary,
   resolveCheckPayload,
 } from './CheckOptionsBar';
 import { DiffFilesViewer } from './DiffFilesViewer';
@@ -52,6 +56,8 @@ interface BranchCompareViewProps {
   defaultMdFolderPath?: string;
   initialRepoId?: string | null;
   lockedRepository?: Repository | null;
+  sharedCheckSelection?: CheckSelectionState;
+  hideCheckOptionsBar?: boolean;
   onOpenOnboarding: () => void;
   onNavigateStandards: () => void;
   onRefresh: () => void;
@@ -65,6 +71,8 @@ export function BranchCompareView({
   defaultMdFolderPath = '',
   initialRepoId,
   lockedRepository,
+  sharedCheckSelection,
+  hideCheckOptionsBar = false,
   onOpenOnboarding,
   onNavigateStandards,
   onRefresh,
@@ -82,24 +90,27 @@ export function BranchCompareView({
   const [slackNotifyMode, setSlackNotifyMode] = useState<'high_risk' | 'always' | 'none'>(
     'high_risk'
   );
-  const [checkSelection, setCheckSelection] = useState<CheckSelectionState>(() =>
+  const [internalCheckSelection, setInternalCheckSelection] = useState<CheckSelectionState>(() =>
     createInitialCheckSelection(defaultMdFolderPath)
   );
+  const checkSelection = sharedCheckSelection || internalCheckSelection;
+  const setCheckSelection = setInternalCheckSelection;
 
   useEffect(() => {
-    if (defaultMdFolderPath && !checkSelection.mdFolderPath) {
-      setCheckSelection((prev) => ({
+    if (defaultMdFolderPath && !internalCheckSelection.mdFolderPath) {
+      setInternalCheckSelection((prev) => ({
         ...prev,
         mdFolderPath: defaultMdFolderPath,
       }));
     }
-  }, [defaultMdFolderPath, checkSelection.mdFolderPath]);
+  }, [defaultMdFolderPath, internalCheckSelection.mdFolderPath]);
 
   const [comparing, setComparing] = useState(false);
   const [compareError, setCompareError] = useState('');
+  const [showCustomizeOptions, setShowCustomizeOptions] = useState(!lockedRepository);
   const [result, setResult] = useState<CodeReviewDetail | null>(null);
   const [activeSubTab, setActiveSubTab] = useState<
-    'major' | 'findings' | 'vscode_fixes' | 'commits' | 'diff'
+    'major' | 'findings' | 'vscode_fixes' | 'commits' | 'diff' | 'slack'
   >('major');
   const [vsCodeFocusFile, setVsCodeFocusFile] = useState<string | null>(null);
   const vsCodePanelRef = useRef<HTMLDivElement | null>(null);
@@ -319,80 +330,83 @@ export function BranchCompareView({
     );
   }
 
+  const quickCompareCandidates = useMemo(
+    () =>
+      branches
+        .filter((b) => b !== baseBranch)
+        .slice(0, 6),
+    [branches, baseBranch]
+  );
+
   return (
     <div className="space-y-6">
       {/* Selector Card */}
       <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <h1 className="text-xl font-bold text-white flex items-center gap-2">
+            <h2 className="text-base sm:text-lg font-bold text-white flex items-center gap-2">
               <GitCompare className="w-5 h-5 text-indigo-400" />
-              Two-Branch Diff & Production Impact Analyzer
-            </h1>
-            <p className="text-sm text-slate-400 mt-0.5">
-              Compare any two branches (e.g., <span className="font-mono text-slate-300">main</span> vs{' '}
-              <span className="font-mono text-slate-300">staging</span> or feature branch) to surface major changes that can affect production.
+              Compare Two Branches &amp; Check Production Impact
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Compare your base branch (e.g., <span className="font-mono text-slate-300">main</span>) against incoming changes (e.g., <span className="font-mono text-slate-300">staging</span> or feature branch).
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setCustomMode((prev) => !prev)}
-            className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 hover:border-slate-700 text-xs text-slate-300 shrink-0"
-          >
-            {customMode ? 'Use Branch Dropdowns' : 'Enter Custom Branch / Ref'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {selectedRepo && !(selectedRepo.provider === 'local' && !selectedRepo.localHasGit) && (
+              <button
+                type="button"
+                onClick={() => loadBranchesForRepo(selectedRepo)}
+                disabled={loadingBranches}
+                title="Refresh branch list"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 hover:border-slate-700 text-xs text-slate-300 disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${loadingBranches ? 'animate-spin' : ''}`}
+                />
+                {loadingBranches ? 'Refreshing...' : 'Refresh Branches'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setCustomMode((prev) => !prev)}
+              className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 hover:border-slate-700 text-xs text-slate-300 shrink-0"
+            >
+              {customMode ? 'Use Branch Dropdowns' : 'Type Branch / Ref'}
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
-          {/* Repository */}
-          <div className="lg:col-span-4 space-y-1.5">
-            <label className="text-xs font-medium text-slate-300">Repository</label>
-            <div className="flex gap-2">
-              {lockedRepository ? (
-                <div className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white flex items-center justify-between gap-2">
-                  <span className="font-semibold truncate">{lockedRepository.name}</span>
-                  <ProviderBadge provider={lockedRepository.provider} />
-                </div>
-              ) : (
-                <select
-                  value={selectedRepoId}
-                  onChange={(e) => setSelectedRepoId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-indigo-500"
-                >
-                  {repositories.map((repo) => (
-                    <option key={repo.id} value={repo.id}>
-                      {repo.name} ({repo.provider})
-                    </option>
-                  ))}
-                </select>
-              )}
-              {selectedRepo && (
-                <button
-                  type="button"
-                  onClick={() => loadBranchesForRepo(selectedRepo)}
-                  disabled={loadingBranches}
-                  title="Refresh branch list"
-                  className="px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800 hover:border-slate-700 text-slate-300 disabled:opacity-50"
-                >
-                  <RefreshCw
-                    className={`w-3.5 h-3.5 ${loadingBranches ? 'animate-spin' : ''}`}
-                  />
-                </button>
-              )}
+          {/* Repository (shown only when not locked to a single repo detail page) */}
+          {!lockedRepository && (
+            <div className="lg:col-span-4 space-y-1.5">
+              <label className="text-xs font-medium text-slate-300">Repository</label>
+              <select
+                value={selectedRepoId}
+                onChange={(e) => setSelectedRepoId(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-indigo-500"
+              >
+                {repositories.map((repo) => (
+                  <option key={repo.id} value={repo.id}>
+                    {repo.name} ({repo.provider})
+                  </option>
+                ))}
+              </select>
             </div>
-          </div>
+          )}
 
           {/* Base Branch */}
-          <div className="lg:col-span-3 space-y-1.5">
+          <div className={`${lockedRepository ? 'lg:col-span-5' : 'lg:col-span-3'} space-y-1.5`}>
             <label className="text-xs font-medium text-slate-300">
-              Base Branch (Production / Target)
+              Base Branch (Target / Production)
             </label>
             {!customMode && branches.length > 0 ? (
               <select
                 value={baseBranch}
                 onChange={(e) => setBaseBranch(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white focus:outline-none focus:border-indigo-500"
+                className="w-full px-3 py-2.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-indigo-500"
               >
                 {branches.map((b) => (
                   <option key={b} value={b}>
@@ -406,35 +420,36 @@ export function BranchCompareView({
                 value={baseBranch}
                 onChange={(e) => setBaseBranch(e.target.value)}
                 placeholder="e.g. main"
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                className="w-full px-3 py-2.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
               />
             )}
           </div>
 
           {/* Swap */}
-          <div className="lg:col-span-1 flex justify-center">
+          <div className={`${lockedRepository ? 'lg:col-span-2' : 'lg:col-span-1'} flex justify-center`}>
             <button
               type="button"
               onClick={handleSwapBranches}
               title="Swap base and compare branches"
-              className="p-2 rounded-lg bg-slate-950 border border-slate-800 hover:border-indigo-500/50 text-slate-300 hover:text-indigo-300 transition-colors"
+              className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg bg-slate-950 border border-slate-700 hover:border-indigo-500/50 text-xs text-slate-300 hover:text-indigo-300 transition-colors"
             >
-              <ArrowLeftRight className="w-4 h-4" />
+              <ArrowLeftRight className="w-3.5 h-3.5" />
+              {lockedRepository && <span>Swap</span>}
             </button>
           </div>
 
           {/* Compare Branch */}
-          <div className="lg:col-span-4 space-y-1.5">
+          <div className={`${lockedRepository ? 'lg:col-span-5' : 'lg:col-span-4'} space-y-1.5`}>
             <label className="text-xs font-medium text-slate-300">
-              Compare Branch (Incoming Changes)
+              Incoming Branch (Changes to Compare)
             </label>
             {!customMode && branches.length > 0 ? (
               <select
                 value={targetBranch}
                 onChange={(e) => setTargetBranch(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white focus:outline-none focus:border-indigo-500"
+                className="w-full px-3 py-2.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-indigo-500"
               >
-                <option value="">Select branch to compare...</option>
+                <option value="">Select incoming branch...</option>
                 {branches.map((b) => (
                   <option key={b} value={b}>
                     {b}
@@ -447,11 +462,35 @@ export function BranchCompareView({
                 value={targetBranch}
                 onChange={(e) => setTargetBranch(e.target.value)}
                 placeholder="e.g. staging or feature/payments"
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                className="w-full px-3 py-2.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
               />
             )}
           </div>
         </div>
+
+        {/* Quick Compare Chips */}
+        {!customMode && quickCompareCandidates.length > 0 && baseBranch && (
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="text-slate-400 mr-1">Quick Pick Incoming:</span>
+            {quickCompareCandidates.map((b) => {
+              const selected = targetBranch === b;
+              return (
+                <button
+                  key={b}
+                  type="button"
+                  onClick={() => setTargetBranch(b)}
+                  className={`px-2.5 py-1 rounded-full font-mono border transition-colors ${
+                    selected
+                      ? 'bg-indigo-600/25 border-indigo-500 text-indigo-200 font-semibold'
+                      : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-600'
+                  }`}
+                >
+                  {baseBranch} → {b}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {branchError && (
           <div className="p-2.5 rounded-lg bg-amber-950/30 border border-amber-500/30 text-xs text-amber-200">
@@ -460,30 +499,50 @@ export function BranchCompareView({
         )}
 
         {/* Coding Standards (.md) & AI Check Model Selection */}
-        <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
-              <BookOpenCheck className="w-4 h-4 text-indigo-400" />
-              AI Check Model &amp; Coding Standards (.md Guidelines)
-            </div>
-            <button
-              type="button"
-              onClick={onNavigateStandards}
-              className="text-[11px] text-indigo-400 hover:underline"
-            >
-              Manage / Upload .md Files ({standards.length})
-            </button>
-          </div>
+        {!hideCheckOptionsBar && (
+          <div className="rounded-xl bg-slate-950/70 border border-slate-800">
+            <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setShowCustomizeOptions((v) => !v)}
+                className="inline-flex items-center gap-2 text-xs font-semibold text-slate-200 hover:text-white"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-400" />
+                <span>AI Engine &amp; Coding Standards (.md)</span>
+                <span className="text-[11px] font-normal text-slate-400">
+                  ({formatCheckSelectionSummary(checkSelection, settings)})
+                </span>
+                {showCustomizeOptions ? (
+                  <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                )}
+              </button>
 
-          <CheckOptionsBar
-            standards={standards}
-            settings={settings}
-            value={checkSelection}
-            onChange={setCheckSelection}
-            onStandardsUpdated={onRefresh}
-            onError={(errMsg) => setCompareError(errMsg)}
-          />
-        </div>
+              <button
+                type="button"
+                onClick={onNavigateStandards}
+                className="text-[11px] text-indigo-400 hover:underline inline-flex items-center gap-1"
+              >
+                <BookOpenCheck className="w-3.5 h-3.5" />
+                Manage .md Files ({standards.length})
+              </button>
+            </div>
+
+            {showCustomizeOptions && (
+              <div className="px-3.5 pb-3.5 pt-2 border-t border-slate-800/80">
+                <CheckOptionsBar
+                  standards={standards}
+                  settings={settings}
+                  value={checkSelection}
+                  onChange={setCheckSelection}
+                  onStandardsUpdated={onRefresh}
+                  onError={(errMsg) => setCompareError(errMsg)}
+                />
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-slate-800/80">
           <div className="flex items-center gap-2 text-xs text-slate-300">
@@ -491,7 +550,7 @@ export function BranchCompareView({
             <span>Slack Alert:</span>
             {selectedRepo?.isOwner === false ? (
               <span className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-400">
-                Notify config &amp; alerts managed by repository creator
+                Managed by repository creator
               </span>
             ) : (
               <select
@@ -518,7 +577,7 @@ export function BranchCompareView({
               !targetBranch.trim() ||
               baseBranch.trim() === targetBranch.trim()
             }
-            className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors disabled:opacity-50"
+            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors disabled:opacity-50"
           >
             {comparing ? (
               <RefreshCw className="w-4 h-4 animate-spin" />
@@ -527,7 +586,9 @@ export function BranchCompareView({
             )}
             {comparing
               ? 'Comparing Branches & Analyzing Risks...'
-              : 'Compare Branches & Check Production Impact'}
+              : baseBranch && targetBranch
+              ? `Compare ${baseBranch} → ${targetBranch}`
+              : 'Compare Branches & Check Impact'}
           </button>
         </div>
 
@@ -743,6 +804,18 @@ export function BranchCompareView({
                 <ShieldAlert className="w-3.5 h-3.5" />
                 Line-Level Findings ({result.findings.length})
               </button>
+              <button
+                type="button"
+                onClick={() => setActiveSubTab('slack')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                  activeSubTab === 'slack'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Bell className="w-3.5 h-3.5" />
+                Slack Logs ({result.slackLogs.length})
+              </button>
             </div>
 
             {activeSubTab === 'findings' && (
@@ -829,6 +902,37 @@ export function BranchCompareView({
               diffFiles={result.diffFiles}
               emptyMessage="No file differences found between these two branches."
             />
+          )}
+
+          {activeSubTab === 'slack' && (
+            <div className="space-y-3">
+              {result.slackLogs.length === 0 ? (
+                <div className="py-10 text-center text-sm text-slate-400">
+                  No Slack notifications have been logged for this comparison.
+                </div>
+              ) : (
+                result.slackLogs.map((log) => (
+                  <div
+                    key={log.id}
+                    className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <SlackStatusBadge status={log.status} />
+                        <span className="font-mono text-slate-300">{log.channel}</span>
+                        <span className="text-slate-500 uppercase">{log.deliveryMethod}</span>
+                      </div>
+                      <span className="text-slate-500">
+                        {new Date(log.sentAt).toLocaleString()}
+                      </span>
+                    </div>
+                    {log.errorMessage && (
+                      <div className="text-rose-300">{log.errorMessage}</div>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
           )}
         </div>
       )}

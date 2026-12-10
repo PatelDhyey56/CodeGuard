@@ -1,17 +1,26 @@
 import { Router, Request, Response } from 'express';
 import {
+  activateRepositorySharePermission,
   canUserAccessRepository,
   createRepository,
   deleteRepository,
+  getDb,
+  getDecryptedUserGitCredentialToken,
   getRepositoryById,
+  getRepositoryShareForUser,
+  getUserByUserCode,
   listCodeReviews,
+  listPendingPrivateRepositoryShares,
   listRepoFindingsHistory,
   listRepoIssueTopics,
   listRepositories,
+  listUserDecryptedTokensForProvider,
   revokeRepositoryShare,
   shareRepositoryByUserCode,
   toPublicRepoDto,
   updateRepository,
+  updateUserGitCredential,
+  upsertAutoSavedGitCredential,
 } from '../db/database.js';
 import { AuthenticatedRequest } from '../middleware/auth.js';
 import {
@@ -42,7 +51,8 @@ router.get('/', (req: Request, res: Response) => {
   try {
     const userId = (req as AuthenticatedRequest).authUser?.id;
     const repos = listRepositories(userId);
-    res.json({ repositories: repos });
+    const pendingPrivateInvites = userId ? listPendingPrivateRepositoryShares(userId) : [];
+    res.json({ repositories: repos, pendingPrivateInvites });
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Failed to list repositories.',
@@ -52,10 +62,12 @@ router.get('/', (req: Request, res: Response) => {
 
 router.post('/test-connection', async (req: Request, res: Response) => {
   try {
-    const { url, provider, token } = req.body as {
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    const { url, provider, token, credentialId } = req.body as {
       url?: string;
       provider?: GitProvider;
       token?: string;
+      credentialId?: string;
     };
 
     if (!url) {
@@ -63,7 +75,15 @@ router.post('/test-connection', async (req: Request, res: Response) => {
       return;
     }
 
-    const result = await testRepositoryConnection({ url, provider, token });
+    let resolvedToken = token?.trim() || undefined;
+    if (!resolvedToken && credentialId && userId) {
+      const saved = getDecryptedUserGitCredentialToken(credentialId, userId);
+      if (saved?.token) {
+        resolvedToken = saved.token;
+      }
+    }
+
+    const result = await testRepositoryConnection({ url, provider, token: resolvedToken });
     res.json(result);
   } catch (err) {
     res.status(400).json({
@@ -84,6 +104,10 @@ router.post('/', async (req: Request, res: Response) => {
       selectedBranch?: string | null;
       authMethod?: AuthMethod;
       token?: string | null;
+      credentialId?: string | null;
+      gitUsername?: string | null;
+      credentialLabel?: string | null;
+      saveCredential?: boolean;
       tokenScopeSummary?: string | null;
       autoReviewEnabled?: boolean;
       slackEnabled?: boolean;
@@ -96,12 +120,42 @@ router.post('/', async (req: Request, res: Response) => {
       return;
     }
 
+    const userId = (req as AuthenticatedRequest).authUser?.id || null;
     const parsed = parseGitRepositoryUrl(body.url, body.provider);
     const repoName = body.name?.trim() || parsed.repoName;
     const isLocal = parsed.provider === 'local';
-    const authMethod: AuthMethod = isLocal
+
+    let resolvedPlainToken = !isLocal ? body.token?.trim() || null : null;
+    let resolvedAuthMethod: AuthMethod = isLocal
       ? 'none'
-      : body.authMethod || (body.token ? 'pat' : 'none');
+      : body.authMethod || (resolvedPlainToken ? 'pat' : 'none');
+    let resolvedGitCredentialId: string | null = null;
+    let resolvedGitUsername: string | null =
+      !isLocal && body.gitUsername?.trim()
+        ? body.gitUsername.trim().replace(/^@+/, '')
+        : null;
+
+    if (!isLocal && !resolvedPlainToken && body.credentialId && userId) {
+      const saved = getDecryptedUserGitCredentialToken(body.credentialId, userId);
+      if (!saved) {
+        res.status(400).json({ error: 'Selected saved Git account/key was not found.' });
+        return;
+      }
+      if (saved.credential.provider !== parsed.provider) {
+        res.status(400).json({
+          error: `Selected saved key is for ${saved.credential.provider}, not ${parsed.provider}.`,
+        });
+        return;
+      }
+      resolvedGitCredentialId = saved.credential.id;
+      resolvedPlainToken = saved.token || null;
+      if (resolvedPlainToken) {
+        resolvedAuthMethod = saved.credential.authType === 'oauth' ? 'oauth' : 'pat';
+      }
+      if (!resolvedGitUsername && saved.credential.gitUsername) {
+        resolvedGitUsername = saved.credential.gitUsername;
+      }
+    }
 
     let localHasGit = false;
     let resolvedVisibility: 'public' | 'private' = isLocal
@@ -110,7 +164,8 @@ router.post('/', async (req: Request, res: Response) => {
     let resolvedDefaultBranch = body.defaultBranch?.trim() || 'main';
     let resolvedScopeSummary =
       body.tokenScopeSummary ||
-      (authMethod === 'none' ? 'Public Read-Only' : 'Read-Only Token');
+      (resolvedAuthMethod === 'none' ? 'Public Read-Only' : 'Read-Only Token');
+    let verifiedHostUrl = parsed.provider === 'gitlab' ? parsed.apiBaseUrl : 'https://github.com';
 
     if (isLocal) {
       const localInfo = await testLocalFolderConnection(parsed.normalizedUrl);
@@ -118,7 +173,7 @@ router.post('/', async (req: Request, res: Response) => {
       resolvedDefaultBranch = body.defaultBranch?.trim() || localInfo.defaultBranch;
       resolvedScopeSummary = localInfo.scopeSummary;
     } else {
-      if (body.visibility === 'private' && !body.token && authMethod === 'none') {
+      if (body.visibility === 'private' && !resolvedPlainToken && resolvedAuthMethod === 'none') {
         res.status(400).json({
           error: 'Private repositories require read-only OAuth or a Personal Access Token.',
         });
@@ -131,7 +186,7 @@ router.post('/', async (req: Request, res: Response) => {
         verified = await testRepositoryConnection({
           url: parsed.normalizedUrl,
           provider: parsed.provider,
-          token: body.token || null,
+          token: resolvedPlainToken,
         });
       } catch (verifyErr) {
         const reason =
@@ -152,9 +207,60 @@ router.post('/', async (req: Request, res: Response) => {
       resolvedVisibility = verified.visibility;
       resolvedDefaultBranch = body.defaultBranch?.trim() || verified.defaultBranch || 'main';
       resolvedScopeSummary = verified.scopeSummary || resolvedScopeSummary;
+      if (!resolvedGitUsername && verified.gitUsername) {
+        resolvedGitUsername = verified.gitUsername;
+      }
+      if (verified.hostUrl) {
+        verifiedHostUrl = verified.hostUrl;
+      }
+
+      // Auto-save or update user's GitHub/GitLab username & key when provided
+      if (
+        userId &&
+        body.saveCredential !== false &&
+        (parsed.provider === 'github' || parsed.provider === 'gitlab')
+      ) {
+        if (resolvedGitCredentialId) {
+          if (body.gitUsername?.trim() || body.credentialLabel?.trim()) {
+            try {
+              updateUserGitCredential(resolvedGitCredentialId, userId, {
+                ...(body.gitUsername?.trim()
+                  ? { gitUsername: body.gitUsername.trim().replace(/^@+/, '') }
+                  : {}),
+                ...(body.credentialLabel?.trim()
+                  ? { label: body.credentialLabel.trim() }
+                  : {}),
+              });
+            } catch {
+              // Non-fatal
+            }
+          }
+        } else if (resolvedPlainToken || resolvedGitUsername) {
+          try {
+            const savedCred = upsertAutoSavedGitCredential({
+              userId,
+              provider: parsed.provider,
+              label: body.credentialLabel?.trim() || undefined,
+              gitUsername: resolvedGitUsername,
+              hostUrl: verifiedHostUrl,
+              authType: resolvedAuthMethod === 'oauth' ? 'oauth' : 'pat',
+              plainToken: resolvedPlainToken,
+              scopeSummary: resolvedScopeSummary,
+              lastVerifiedAt: resolvedPlainToken ? new Date().toISOString() : null,
+            });
+            if (savedCred) {
+              resolvedGitCredentialId = savedCred.id;
+              if (!resolvedGitUsername && savedCred.gitUsername) {
+                resolvedGitUsername = savedCred.gitUsername;
+              }
+            }
+          } catch {
+            // Non-fatal if saving credential fails
+          }
+        }
+      }
     }
 
-    const userId = (req as AuthenticatedRequest).authUser?.id || null;
     const created = createRepository({
       name: repoName,
       provider: parsed.provider,
@@ -164,14 +270,16 @@ router.post('/', async (req: Request, res: Response) => {
       visibility: resolvedVisibility,
       defaultBranch: resolvedDefaultBranch,
       selectedBranch: body.selectedBranch?.trim() || null,
-      authMethod,
-      plainToken: isLocal ? null : body.token || null,
+      authMethod: resolvedAuthMethod,
+      plainToken: isLocal ? null : resolvedPlainToken,
       tokenScopeSummary: resolvedScopeSummary,
       autoReviewEnabled: body.autoReviewEnabled ?? true,
       slackEnabled: body.slackEnabled ?? true,
       slackChannelOverride: body.slackChannelOverride?.trim() || null,
       localHasGit,
       ownerUserId: userId,
+      gitCredentialId: resolvedGitCredentialId,
+      gitUsername: resolvedGitUsername,
     });
 
     let initialReview = null;
@@ -362,6 +470,10 @@ router.patch('/:id', async (req: Request, res: Response) => {
       selectedBranch?: string | null;
       authMethod?: AuthMethod;
       token?: string | null;
+      credentialId?: string | null;
+      gitUsername?: string | null;
+      credentialLabel?: string | null;
+      saveCredential?: boolean;
       tokenScopeSummary?: string | null;
       autoReviewEnabled?: boolean;
       slackEnabled?: boolean;
@@ -380,14 +492,53 @@ router.patch('/:id', async (req: Request, res: Response) => {
       defaultBranch: string;
     }> = {};
 
+    let resolvedPatchToken = body.token;
+    let resolvedPatchAuthMethod = body.authMethod;
+    let resolvedPatchCredentialId =
+      body.credentialId !== undefined ? body.credentialId : existing.gitCredentialId;
+    let resolvedPatchGitUsername =
+      body.gitUsername !== undefined
+        ? body.gitUsername?.trim().replace(/^@+/, '') || null
+        : existing.gitUsername;
+
+    if (existing.provider !== 'local' && !resolvedPatchToken && body.credentialId && userId) {
+      const saved = getDecryptedUserGitCredentialToken(body.credentialId, userId);
+      if (!saved) {
+        res.status(400).json({ error: 'Selected saved Git account/key was not found.' });
+        return;
+      }
+      if (saved.credential.provider !== existing.provider) {
+        res.status(400).json({
+          error: `Selected saved key is for ${saved.credential.provider}, not ${existing.provider}.`,
+        });
+        return;
+      }
+      resolvedPatchToken = saved.token || undefined;
+      if (saved.token) {
+        resolvedPatchAuthMethod = saved.credential.authType === 'oauth' ? 'oauth' : 'pat';
+      }
+      if (!resolvedPatchGitUsername && saved.credential.gitUsername) {
+        resolvedPatchGitUsername = saved.credential.gitUsername;
+      }
+    }
+
     const nextTokenForCheck =
-      body.token !== undefined
-        ? body.token
+      resolvedPatchToken !== undefined
+        ? resolvedPatchToken
         : existing.encryptedToken
           ? decryptSecret(existing.encryptedToken)
           : null;
 
-    if (body.url !== undefined && body.url.trim()) {
+    let verifiedForSave: { scopeSummary?: string; gitUsername?: string | null; hostUrl?: string } | null =
+      null;
+
+    const urlChanged = Boolean(body.url && body.url.trim() && body.url.trim() !== existing.url);
+    const tokenChanged = Boolean(
+      (body.token && body.token.trim()) ||
+        (body.credentialId && body.credentialId !== existing.gitCredentialId)
+    );
+
+    if (urlChanged && body.url) {
       const parsed = parseGitRepositoryUrl(body.url, existing.provider);
       urlUpdates.url = parsed.normalizedUrl;
       urlUpdates.owner = parsed.owner;
@@ -409,6 +560,7 @@ router.patch('/:id', async (req: Request, res: Response) => {
           provider: existing.provider,
           token: nextTokenForCheck,
         });
+        verifiedForSave = verified;
         urlUpdates.visibility = verified.visibility;
         urlUpdates.tokenScopeSummary = verified.scopeSummary;
         if (!body.defaultBranch) {
@@ -423,14 +575,82 @@ router.patch('/:id', async (req: Request, res: Response) => {
       if (body.resetSnapshot) {
         urlUpdates.localSnapshotJson = 'null';
       }
-    } else if (body.token && body.token.trim()) {
+    } else if (tokenChanged && resolvedPatchToken && resolvedPatchToken.trim()) {
       const verified = await testRepositoryConnection({
         url: existing.url,
         provider: existing.provider,
-        token: body.token.trim(),
+        token: resolvedPatchToken.trim(),
       });
+      verifiedForSave = verified;
       urlUpdates.visibility = verified.visibility;
       urlUpdates.tokenScopeSummary = verified.scopeSummary;
+    }
+
+    if (existing.provider !== 'local' && userId) {
+      if (!resolvedPatchGitUsername && verifiedForSave?.gitUsername) {
+        resolvedPatchGitUsername = verifiedForSave.gitUsername;
+      }
+      const existingPlainToken = existing.encryptedToken
+        ? decryptSecret(existing.encryptedToken)
+        : '';
+      const newTokenProvided = Boolean(body.token && body.token.trim());
+      const usernameProvided = Boolean(body.gitUsername && body.gitUsername.trim());
+      const labelProvided = Boolean(body.credentialLabel && body.credentialLabel.trim());
+
+      if (body.saveCredential !== false) {
+        if (newTokenProvided) {
+          try {
+            const savedCred = upsertAutoSavedGitCredential({
+              userId,
+              provider: existing.provider,
+              label: body.credentialLabel?.trim() || undefined,
+              gitUsername: resolvedPatchGitUsername,
+              hostUrl: verifiedForSave?.hostUrl,
+              authType: resolvedPatchAuthMethod === 'oauth' ? 'oauth' : 'pat',
+              plainToken: body.token!.trim(),
+              scopeSummary:
+                urlUpdates.tokenScopeSummary || body.tokenScopeSummary || existing.tokenScopeSummary,
+              lastVerifiedAt: new Date().toISOString(),
+            });
+            if (savedCred) {
+              resolvedPatchCredentialId = savedCred.id;
+            }
+          } catch {
+            // Non-fatal
+          }
+        } else if (resolvedPatchCredentialId && (usernameProvided || labelProvided)) {
+          try {
+            updateUserGitCredential(resolvedPatchCredentialId, userId, {
+              ...(usernameProvided
+                ? { gitUsername: body.gitUsername!.trim().replace(/^@+/, '') }
+                : {}),
+              ...(labelProvided ? { label: body.credentialLabel!.trim() } : {}),
+            });
+          } catch {
+            // Non-fatal
+          }
+        } else if (usernameProvided || labelProvided) {
+          try {
+            const savedCred = upsertAutoSavedGitCredential({
+              userId,
+              provider: existing.provider,
+              label: body.credentialLabel?.trim() || undefined,
+              gitUsername: resolvedPatchGitUsername,
+              hostUrl: verifiedForSave?.hostUrl,
+              authType: resolvedPatchAuthMethod === 'oauth' ? 'oauth' : 'pat',
+              plainToken: existingPlainToken || null,
+              scopeSummary:
+                urlUpdates.tokenScopeSummary || body.tokenScopeSummary || existing.tokenScopeSummary,
+              lastVerifiedAt: existingPlainToken ? new Date().toISOString() : null,
+            });
+            if (savedCred) {
+              resolvedPatchCredentialId = savedCred.id;
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+      }
     }
 
     const updated = updateRepository(id, {
@@ -438,8 +658,8 @@ router.patch('/:id', async (req: Request, res: Response) => {
       visibility: body.visibility ?? urlUpdates.visibility,
       defaultBranch: body.defaultBranch ?? urlUpdates.defaultBranch,
       selectedBranch: body.selectedBranch,
-      authMethod: body.authMethod,
-      plainToken: body.token,
+      authMethod: resolvedPatchAuthMethod,
+      plainToken: resolvedPatchToken,
       tokenScopeSummary:
         body.tokenScopeSummary !== undefined
           ? body.tokenScopeSummary
@@ -452,6 +672,8 @@ router.patch('/:id', async (req: Request, res: Response) => {
       repoName: urlUpdates.repoName,
       localHasGit: urlUpdates.localHasGit,
       localSnapshotJson: urlUpdates.localSnapshotJson,
+      gitCredentialId: resolvedPatchCredentialId,
+      gitUsername: resolvedPatchGitUsername,
     });
 
     res.json({ repository: toPublicRepoDto(updated!, userId) });
@@ -488,7 +710,7 @@ router.delete('/:id', (req: Request, res: Response) => {
   }
 });
 
-router.post('/:id/share', (req: Request, res: Response) => {
+router.post('/:id/share', async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id);
     const ownerUserId = (req as AuthenticatedRequest).authUser?.id;
@@ -496,11 +718,55 @@ router.post('/:id/share', (req: Request, res: Response) => {
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
-    const { targetUserCode } = (req.body || {}) as { targetUserCode?: string };
+    const {
+      targetUserCode,
+      privateShareMode,
+      allowPrivateAccess,
+    } = (req.body || {}) as {
+      targetUserCode?: string;
+      privateShareMode?: 'verify_recipient' | 'owner_granted';
+      allowPrivateAccess?: boolean;
+    };
+
+    const repo = getRepositoryById(id);
+    let preVerified = false;
+    if (
+      repo &&
+      repo.visibility === 'private' &&
+      (repo.provider === 'github' || repo.provider === 'gitlab') &&
+      privateShareMode === 'verify_recipient'
+    ) {
+      const normalizedCode = (targetUserCode || '').trim().toUpperCase();
+      const targetUser = /^[A-Z0-9]{10}$/.test(normalizedCode)
+        ? getUserByUserCode(normalizedCode)
+        : null;
+      if (targetUser) {
+        const candidateTokens = listUserDecryptedTokensForProvider(targetUser.id, repo.provider);
+        for (const candidate of candidateTokens) {
+          try {
+            const check = await testRepositoryConnection({
+              url: repo.url,
+              provider: repo.provider,
+              token: candidate.token,
+            });
+            if (check.ok) {
+              preVerified = true;
+              break;
+            }
+          } catch {
+            // Try next saved token
+          }
+        }
+      }
+    }
+
     const share = shareRepositoryByUserCode({
       repositoryId: id,
       ownerUserId,
       targetUserCode: targetUserCode || '',
+      privateShareMode,
+      allowPrivateAccess,
+      preVerified,
     });
     const refreshed = getRepositoryById(id)!;
     res.status(201).json({
@@ -510,6 +776,141 @@ router.post('/:id/share', (req: Request, res: Response) => {
   } catch (err) {
     res.status(400).json({
       error: err instanceof Error ? err.message : 'Failed to share repository.',
+    });
+  }
+});
+
+router.post('/:id/verify-access', async (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id);
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    if (!userId) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const repo = getRepositoryById(id);
+    if (!repo) {
+      res.status(404).json({ error: 'Repository not found.' });
+      return;
+    }
+    if (repo.provider === 'local') {
+      res.status(403).json({ error: 'Local folders cannot be shared.' });
+      return;
+    }
+    const share = getRepositoryShareForUser(id, userId);
+    if (!share) {
+      res.status(404).json({ error: 'No pending share invitation found for your account.' });
+      return;
+    }
+    if (share.accessStatus === 'active') {
+      res.json({ unlocked: true, repository: toPublicRepoDto(repo, userId) });
+      return;
+    }
+
+    const { token, credentialId, saveCredential } = (req.body || {}) as {
+      token?: string;
+      credentialId?: string;
+      saveCredential?: boolean;
+    };
+
+    const candidateTokens: string[] = [];
+    if (token?.trim()) {
+      candidateTokens.push(token.trim());
+    } else if (credentialId) {
+      const resolved = getDecryptedUserGitCredentialToken(credentialId, userId);
+      if (!resolved?.token) {
+        res.status(400).json({ error: 'Selected saved Git key was not found or has no token.' });
+        return;
+      }
+      candidateTokens.push(resolved.token);
+    } else {
+      const savedList = listUserDecryptedTokensForProvider(userId, repo.provider);
+      for (const item of savedList) {
+        candidateTokens.push(item.token);
+      }
+    }
+
+    if (candidateTokens.length === 0) {
+      res.status(400).json({
+        error: `Please select a saved ${repo.provider === 'github' ? 'GitHub' : 'GitLab'} key or paste a token with read access to "${repo.name}" to verify your permission.`,
+      });
+      return;
+    }
+
+    let verifiedResult: Awaited<ReturnType<typeof testRepositoryConnection>> | null = null;
+    let workingToken = '';
+    let lastError = 'Access denied by repository host.';
+
+    for (const candidate of candidateTokens) {
+      try {
+        const result = await testRepositoryConnection({
+          url: repo.url,
+          provider: repo.provider,
+          token: candidate,
+        });
+        if (result.ok) {
+          verifiedResult = result;
+          workingToken = candidate;
+          break;
+        }
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : lastError;
+      }
+    }
+
+    if (!verifiedResult) {
+      res.status(403).json({
+        error: `Your ${repo.provider === 'github' ? 'GitHub' : 'GitLab'} key does not have permission to access this private repository (${lastError}).`,
+      });
+      return;
+    }
+
+    if (token?.trim() && saveCredential !== false && workingToken) {
+      try {
+        upsertAutoSavedGitCredential({
+          userId,
+          provider: repo.provider,
+          label: `${repo.name} Access Key`,
+          gitUsername: verifiedResult.gitUsername,
+          hostUrl: verifiedResult.hostUrl,
+          authType: 'pat',
+          plainToken: workingToken,
+          scopeSummary: verifiedResult.scopeSummary,
+          lastVerifiedAt: new Date().toISOString(),
+        });
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    activateRepositorySharePermission(id, userId, 'recipient_key_verified');
+    res.json({
+      unlocked: true,
+      repository: toPublicRepoDto(getRepositoryById(id)!, userId),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to verify private repository access.',
+    });
+  }
+});
+
+router.delete('/:id/decline-share', (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id);
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    if (!userId) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const db = getDb();
+    const result = db
+      .prepare('DELETE FROM repository_shares WHERE repository_id = ? AND shared_with_user_id = ?')
+      .run(id, userId);
+    res.json({ declined: Number(result.changes || 0) > 0 });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to decline repository share.',
     });
   }
 });

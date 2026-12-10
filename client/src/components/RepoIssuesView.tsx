@@ -6,7 +6,9 @@ import {
   Bell,
   BookOpenCheck,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   Code2,
   ExternalLink,
   FileCode2,
@@ -24,6 +26,7 @@ import {
   Search,
   Send,
   ShieldAlert,
+  SlidersHorizontal,
   Sparkles,
   Users,
 } from 'lucide-react';
@@ -52,6 +55,7 @@ import {
   CheckOptionsBar,
   CheckSelectionState,
   createInitialCheckSelection,
+  formatCheckSelectionSummary,
   resolveCheckPayload,
 } from './CheckOptionsBar';
 import { DiffFilesViewer } from './DiffFilesViewer';
@@ -169,6 +173,7 @@ export function RepoIssuesView({
   const [repoBranches, setRepoBranches] = useState<string[]>([]);
   const [loadingBranches, setLoadingBranches] = useState(false);
   const [targetSingleBranch, setTargetSingleBranch] = useState('');
+  const [showSingleBranchOptions, setShowSingleBranchOptions] = useState(false);
   const [singleBranchCheckSelection, setSingleBranchCheckSelection] =
     useState<CheckSelectionState>(() =>
       createInitialCheckSelection(settings?.defaultMdFolderPath || '')
@@ -596,16 +601,27 @@ export function RepoIssuesView({
                     <GitBranch className="w-3 h-3" />
                     {repoForDisplay.activeBranch}
                   </span>
-                  {!isOwner && repoForDisplay.ownerUserCode ? (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-indigo-500/15 text-indigo-200 border border-indigo-500/30">
+                  {!isOwner ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-500/20 text-indigo-200 border border-indigo-500/40">
                       <Users className="w-3 h-3 text-indigo-300" />
-                      Shared by {repoForDisplay.ownerDisplayName || 'Owner'} (
-                      {repoForDisplay.ownerUserCode})
+                      Shared With You • by {repoForDisplay.ownerDisplayName || 'Owner'}
+                      {repoForDisplay.ownerUserCode ? ` (${repoForDisplay.ownerUserCode})` : ''}
                     </span>
                   ) : (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                      Creator / Owner
-                    </span>
+                    <>
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                        Creator / Owner
+                      </span>
+                      {repoForDisplay.sharedWith && repoForDisplay.sharedWith.length > 0 && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-indigo-500/15 text-indigo-200 border border-indigo-500/30">
+                          <Users className="w-3 h-3 text-indigo-300" />
+                          Access:{' '}
+                          {repoForDisplay.sharedWith
+                            .map((s) => `${s.sharedWithDisplayName} (${s.sharedWithUserCode})`)
+                            .join(', ')}
+                        </span>
+                      )}
+                    </>
                   )}
                 </>
               )}
@@ -1245,9 +1261,8 @@ export function RepoIssuesView({
                       </div>
                     </div>
 
-                    {/* Side-by-Side Tracker: Past Raised Issues vs What Was Actually Fixed */}
-                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                      {/* Left: Raised & Unfixed Issues */}
+                    {/* Raised & unfixed issues for this check */}
+                    <div>
                       <div className="bg-slate-900/75 border border-rose-500/30 rounded-xl p-4 space-y-3">
                         <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
                           <div className="flex items-center gap-2">
@@ -1365,74 +1380,6 @@ export function RepoIssuesView({
                         )}
                       </div>
 
-                      {/* Right: What Was Actually Fixed in This Check */}
-                      <div className="bg-slate-900/75 border border-emerald-500/30 rounded-xl p-4 space-y-3">
-                        <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
-                          <div className="flex items-center gap-2">
-                            <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                            <h4 className="text-xs font-bold text-white uppercase tracking-wide">
-                              What Was Actually Fixed
-                            </h4>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300">
-                              {selectedCheckTracker.solved.length} fixed
-                            </span>
-                            {reviewDetail.diffFiles.length > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => setReportSubTab('diff')}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-950 hover:bg-slate-800 border border-slate-700 text-[10px] text-indigo-300 font-medium"
-                              >
-                                <Code2 className="w-3 h-3" />
-                                View Code Diff
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {selectedCheckTracker.solved.length === 0 ? (
-                          <div className="py-8 text-center text-xs text-slate-400 space-y-1.5">
-                            <p>No earlier issues were resolved in this specific check.</p>
-                            <p className="text-[11px] text-slate-500">
-                              Filter by <strong className="text-emerald-300">&ldquo;Has Fixes&rdquo;</strong> on the left to jump straight to checks that resolved issues.
-                            </p>
-                          </div>
-                        ) : (
-                          <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
-                            {selectedCheckTracker.solved.map((topic) => (
-                              <div
-                                key={topic.id}
-                                className="p-3 rounded-lg bg-emerald-950/20 border border-emerald-500/30 space-y-1.5 text-xs"
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <div className="flex items-center gap-2 flex-wrap">
-                                    <SeverityBadge severity={topic.severity} />
-                                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-200 text-[10px] font-bold uppercase">
-                                      Verified Fixed
-                                    </span>
-                                  </div>
-                                  <span className="font-mono text-[10px] text-emerald-300">
-                                    {topic.firstCommitSha.slice(0, 7)} →{' '}
-                                    {(topic.resolvedCommitSha || reviewDetail.commitSha).slice(0, 7)}
-                                  </span>
-                                </div>
-                                <div className="font-semibold text-white">{topic.title}</div>
-                                <div className="font-mono text-[11px] text-emerald-300/90 break-all">
-                                  {topic.filePath}
-                                  {topic.lineNumber ? `:${topic.lineNumber}` : ''}
-                                </div>
-                                <div className="text-[11px] text-slate-300">
-                                  <strong className="text-emerald-300">What changed:</strong>{' '}
-                                  {topic.recommendation
-                                    ? `Resolved rule ${topic.ruleId} (${topic.recommendation})`
-                                    : `Resolved ${topic.ruleId} issue introduced at ${topic.firstCommitSha.slice(0, 7)}.`}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
                     </div>
 
                     <RiskScoreBreakdownCard
@@ -1945,37 +1892,140 @@ export function RepoIssuesView({
       {/* ===================================================================== */}
       {workspaceSection === 'check_branches' && activeRepo && (
         <div className="space-y-5">
-          {/* Quick Single-Branch Commit Check */}
+          {/* Shared AI Engine & .md Rules Bar (Applies to both Single-Branch Check & Compare) */}
+          <div className="bg-slate-900/75 border border-slate-800 rounded-xl">
+            <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSingleBranchOptions((v) => !v)}
+                className="inline-flex items-center gap-2 text-xs font-semibold text-slate-200 hover:text-white"
+              >
+                <SlidersHorizontal className="w-4 h-4 text-indigo-400" />
+                <span>AI Engine &amp; Coding Standards (.md)</span>
+                <span className="text-[11px] font-normal text-slate-400">
+                  ({formatCheckSelectionSummary(singleBranchCheckSelection, settings)})
+                </span>
+                {showSingleBranchOptions ? (
+                  <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={onNavigateStandards}
+                className="text-[11px] text-indigo-400 hover:underline inline-flex items-center gap-1"
+              >
+                <BookOpenCheck className="w-3.5 h-3.5" />
+                Manage .md Files ({standards.length})
+              </button>
+            </div>
+            {showSingleBranchOptions && (
+              <div className="px-4 pb-4 pt-2 border-t border-slate-800/80">
+                <CheckOptionsBar
+                  compact
+                  standards={standards}
+                  settings={settings}
+                  value={singleBranchCheckSelection}
+                  onChange={setSingleBranchCheckSelection}
+                  onStandardsUpdated={onRefresh}
+                  onError={(msg) => setBanner({ type: 'err', text: msg })}
+                />
+              </div>
+            )}
+          </div>
+
+          {/* 1. Check Latest Commit on Any Single Branch */}
           {!(activeRepo.provider === 'local' && !activeRepo.localHasGit) && (
             <div className="bg-slate-900/75 border border-emerald-500/30 rounded-xl p-5 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                  <h2 className="text-base font-bold text-white flex items-center gap-2">
                     <GitBranch className="w-4 h-4 text-emerald-400" />
-                    Check Latest Commit on Any Other Branch
+                    Check Latest Commit on a Single Branch
                   </h2>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Pick any branch (e.g. <span className="font-mono text-slate-300">staging</span>,{' '}
-                    <span className="font-mono text-slate-300">develop</span>, or a feature branch) to inspect its latest commit without changing the repository&apos;s tracked branch.
+                    Pick any branch to inspect its latest commit without changing your repository&apos;s main tracked branch.
                   </p>
                 </div>
-                <span className="text-[11px] px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 shrink-0 self-start sm:self-auto">
-                  {loadingBranches
-                    ? 'Loading branches...'
-                    : `${repoBranches.length} branch(es) found`}
-                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-[11px] px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                    {loadingBranches
+                      ? 'Loading branches...'
+                      : `${repoBranches.length} branch(es)`}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={loadingBranches}
+                    onClick={() => {
+                      setLoadingBranches(true);
+                      api
+                        .fetchBranches(activeRepo.id)
+                        .then((res) => setRepoBranches(res.branches))
+                        .catch(() => {})
+                        .finally(() => setLoadingBranches(false));
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 hover:border-slate-700 text-xs text-slate-300 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${loadingBranches ? 'animate-spin' : ''}`}
+                    />
+                    Refresh
+                  </button>
+                </div>
               </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
-                <div className="lg:col-span-4 space-y-1">
+              {/* Clickable Branch Quick-Pick Chips */}
+              {repoBranches.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-slate-400 mr-1">
+                    Quick Pick:
+                  </span>
+                  {repoBranches.slice(0, 14).map((b) => {
+                    const isSelected = targetSingleBranch === b;
+                    const isDefault = b === activeRepo.activeBranch;
+                    const reviewedSha = reviewedBranchShaMap.get(b);
+                    return (
+                      <button
+                        key={b}
+                        type="button"
+                        onClick={() => setTargetSingleBranch(b)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-mono border transition-colors ${
+                          isSelected
+                            ? 'bg-emerald-600/20 border-emerald-500 text-emerald-200 font-semibold'
+                            : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-600'
+                        }`}
+                      >
+                        <GitBranch className="w-3 h-3 shrink-0" />
+                        <span>{b}</span>
+                        {isDefault && (
+                          <span className="px-1.5 py-0.2 rounded text-[9px] font-sans font-semibold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                            Default
+                          </span>
+                        )}
+                        {reviewedSha && (
+                          <span
+                            title={`Reviewed at commit ${reviewedSha.slice(0, 7)}`}
+                            className="w-1.5 h-1.5 rounded-full bg-emerald-400"
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                <div className="sm:col-span-7 space-y-1">
                   <label className="block text-xs font-medium text-slate-300">
-                    Target Branch to Check
+                    Target Branch
                   </label>
                   {repoBranches.length > 0 ? (
                     <select
                       value={targetSingleBranch}
                       onChange={(e) => setTargetSingleBranch(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white"
+                      className="w-full px-3 py-2.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-emerald-500"
                     >
                       {repoBranches.map((b) => (
                         <option key={b} value={b}>
@@ -1992,56 +2042,45 @@ export function RepoIssuesView({
                       value={targetSingleBranch}
                       onChange={(e) => setTargetSingleBranch(e.target.value)}
                       placeholder="Enter branch name (e.g. develop)"
-                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white"
+                      className="w-full px-3 py-2.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-emerald-500"
                     />
                   )}
-                  {targetSingleBranch && reviewedBranchShaMap.has(targetSingleBranch) && (
-                    <p className="text-[11px] text-amber-300/90">
-                      Already reviewed on this repo at commit{' '}
-                      <span className="font-mono">
-                        {reviewedBranchShaMap.get(targetSingleBranch)!.slice(0, 7)}
-                      </span>
-                      . Repeated checks without new commits return the existing review instead of re-reviewing.
-                    </p>
-                  )}
                 </div>
 
-                <div className="lg:col-span-8">
-                  <CheckOptionsBar
-                    compact
-                    standards={standards}
-                    settings={settings}
-                    value={singleBranchCheckSelection}
-                    onChange={setSingleBranchCheckSelection}
-                    onStandardsUpdated={onRefresh}
-                    onError={(msg) => setBanner({ type: 'err', text: msg })}
-                  />
+                <div className="sm:col-span-5 flex sm:justify-end">
+                  <button
+                    type="button"
+                    disabled={analyzing || !targetSingleBranch.trim()}
+                    onClick={() =>
+                      handleRunBranchCheck(targetSingleBranch, singleBranchCheckSelection)
+                    }
+                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors disabled:opacity-50"
+                  >
+                    {analyzing ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Play className="w-3.5 h-3.5" />
+                    )}
+                    {analyzing
+                      ? 'Running Branch Check...'
+                      : `Run Check on "${targetSingleBranch || 'branch'}"`}
+                  </button>
                 </div>
               </div>
 
-              <div className="flex justify-end">
-                <button
-                  type="button"
-                  disabled={analyzing || !targetSingleBranch.trim()}
-                  onClick={() =>
-                    handleRunBranchCheck(targetSingleBranch, singleBranchCheckSelection)
-                  }
-                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors disabled:opacity-50"
-                >
-                  {analyzing ? (
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Play className="w-3.5 h-3.5" />
-                  )}
-                  {analyzing
-                    ? 'Running Branch Check...'
-                    : `Run Check on "${targetSingleBranch || 'branch'}"`}
-                </button>
-              </div>
+              {targetSingleBranch && reviewedBranchShaMap.has(targetSingleBranch) && (
+                <div className="text-[11px] text-amber-300/90">
+                  Last reviewed at commit{' '}
+                  <span className="font-mono font-semibold">
+                    {reviewedBranchShaMap.get(targetSingleBranch)!.slice(0, 7)}
+                  </span>
+                  . Running check scans only if there is a newer commit, or opens the existing review.
+                </div>
+              )}
             </div>
           )}
 
-          {/* Full Two-Branch Comparison */}
+          {/* 2. Compare Two Branches & Check Production Impact */}
           <BranchCompareView
             repositories={repositories}
             reviews={overview?.reviews || []}
@@ -2049,6 +2088,8 @@ export function RepoIssuesView({
             settings={settings}
             defaultMdFolderPath={settings?.defaultMdFolderPath}
             lockedRepository={activeRepo}
+            sharedCheckSelection={singleBranchCheckSelection}
+            hideCheckOptionsBar
             onOpenOnboarding={onOpenOnboarding}
             onNavigateStandards={onNavigateStandards}
             onRefresh={() => {

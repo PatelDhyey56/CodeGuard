@@ -2,6 +2,7 @@ import {
   canUserAccessStandard,
   completeCodeReview,
   createCodeReview,
+  findLatestReviewForScope,
   getCodeReviewDetail,
   getCodingStandardById,
   getRepositoryById,
@@ -14,7 +15,9 @@ import {
   listDefaultCodingStandards,
   listRepositories,
   updateRepository,
+  resetCodeReviewResults,
   updateReviewScoreAndVerdict,
+  updateCodeReviewSnapshot,
 } from '../db/database.js';
 import {
   AiProviderType,
@@ -272,21 +275,41 @@ export async function runRepositoryReview(
       return duplicateReview;
     }
 
-    const reviewRecord = createCodeReview({
-      repositoryId: repo.id,
-      branch: comparison.branch,
-      commitSha: comparison.commitSha,
-      parentCommitSha: comparison.parentCommitSha,
-      commitMessage: comparison.commitMessage,
-      commitAuthor: comparison.commitAuthor,
-      commitAuthorEmail: comparison.commitAuthorEmail,
-      committedAt: comparison.committedAt,
-      compareUrl: comparison.compareUrl,
-      status: 'running',
-      triggerType,
-      analyzerEngine: options?.aiProvider || settings.aiProvider,
-    });
-    reviewId = reviewRecord.id;
+    const latestBranchReview = findLatestReviewForScope(
+      repo.id,
+      'commit',
+      comparison.branch
+    );
+    if (latestBranchReview && latestBranchReview.commitSha !== comparison.commitSha) {
+      updateCodeReviewSnapshot(latestBranchReview.id, {
+        branch: comparison.branch,
+        commitSha: comparison.commitSha,
+        parentCommitSha: comparison.parentCommitSha,
+        commitMessage: comparison.commitMessage,
+        commitAuthor: comparison.commitAuthor,
+        commitAuthorEmail: comparison.commitAuthorEmail,
+        committedAt: comparison.committedAt,
+        compareUrl: comparison.compareUrl,
+        triggerType,
+      });
+      reviewId = latestBranchReview.id;
+    } else {
+      const reviewRecord = createCodeReview({
+        repositoryId: repo.id,
+        branch: comparison.branch,
+        commitSha: comparison.commitSha,
+        parentCommitSha: comparison.parentCommitSha,
+        commitMessage: comparison.commitMessage,
+        commitAuthor: comparison.commitAuthor,
+        commitAuthorEmail: comparison.commitAuthorEmail,
+        committedAt: comparison.committedAt,
+        compareUrl: comparison.compareUrl,
+        status: 'running',
+        triggerType,
+        analyzerEngine: options?.aiProvider || settings.aiProvider,
+      });
+      reviewId = reviewRecord.id;
+    }
 
     if (standardsUserId) {
       ensureUserReviewMemoryStandard(standardsUserId);
@@ -318,6 +341,7 @@ export async function runRepositoryReview(
       settingsUserId: settingsOwnerUserId,
     });
 
+    resetCodeReviewResults(reviewId);
     const insertedFindings = insertFindings(reviewId, repo.id, finalized.newFindings);
     const aiSuggestedCodeByFindingKey = new Map<string, string>();
     for (const f of analysis.findings) {
@@ -527,25 +551,50 @@ export async function runBranchComparisonReview(
       return duplicateReview;
     }
 
-    const reviewRecord = createCodeReview({
-      repositoryId: repo.id,
-      reviewType: 'branch_diff',
-      branch: comparison.branch,
-      baseBranch: base,
-      targetBranch: target,
-      commitsCount: comparison.commitsCount ?? comparison.commits?.length ?? 0,
-      commitSha: comparison.commitSha,
-      parentCommitSha: comparison.parentCommitSha,
-      commitMessage: comparison.commitMessage,
-      commitAuthor: comparison.commitAuthor,
-      commitAuthorEmail: comparison.commitAuthorEmail,
-      committedAt: comparison.committedAt,
-      compareUrl: comparison.compareUrl,
-      status: 'running',
-      triggerType: 'manual',
-      analyzerEngine: options?.aiProvider || settings.aiProvider,
-    });
-    reviewId = reviewRecord.id;
+    const latestBranchReview = findLatestReviewForScope(
+      repo.id,
+      'branch_diff',
+      comparison.branch,
+      base,
+      target
+    );
+    if (latestBranchReview && latestBranchReview.commitSha !== comparison.commitSha) {
+      updateCodeReviewSnapshot(latestBranchReview.id, {
+        branch: comparison.branch,
+        baseBranch: base,
+        targetBranch: target,
+        commitsCount: comparison.commitsCount ?? comparison.commits?.length ?? 0,
+        commitSha: comparison.commitSha,
+        parentCommitSha: comparison.parentCommitSha,
+        commitMessage: comparison.commitMessage,
+        commitAuthor: comparison.commitAuthor,
+        commitAuthorEmail: comparison.commitAuthorEmail,
+        committedAt: comparison.committedAt,
+        compareUrl: comparison.compareUrl,
+        triggerType: 'manual',
+      });
+      reviewId = latestBranchReview.id;
+    } else {
+      const reviewRecord = createCodeReview({
+        repositoryId: repo.id,
+        reviewType: 'branch_diff',
+        branch: comparison.branch,
+        baseBranch: base,
+        targetBranch: target,
+        commitsCount: comparison.commitsCount ?? comparison.commits?.length ?? 0,
+        commitSha: comparison.commitSha,
+        parentCommitSha: comparison.parentCommitSha,
+        commitMessage: comparison.commitMessage,
+        commitAuthor: comparison.commitAuthor,
+        commitAuthorEmail: comparison.commitAuthorEmail,
+        committedAt: comparison.committedAt,
+        compareUrl: comparison.compareUrl,
+        status: 'running',
+        triggerType: 'manual',
+        analyzerEngine: options?.aiProvider || settings.aiProvider,
+      });
+      reviewId = reviewRecord.id;
+    }
 
     if (standardsUserId) {
       ensureUserReviewMemoryStandard(standardsUserId);
@@ -577,6 +626,7 @@ export async function runBranchComparisonReview(
       settingsUserId: settingsOwnerUserId,
     });
 
+    resetCodeReviewResults(reviewId);
     const insertedBranchFindings = insertFindings(reviewId, repo.id, finalized.newFindings);
     const branchAiSuggestedMap = new Map<string, string>();
     for (const f of analysis.findings) {

@@ -36,6 +36,19 @@ export interface ConnectionTestResult {
   scopeSummary: string;
   hasExcessiveWriteScopes: boolean;
   hasGit?: boolean;
+  gitUsername?: string | null;
+  hostUrl?: string;
+  warnings: string[];
+}
+
+export interface GitAccountVerificationResult {
+  ok: boolean;
+  provider: 'github' | 'gitlab';
+  gitUsername: string;
+  displayName: string | null;
+  hostUrl: string;
+  scopeSummary: string;
+  hasExcessiveWriteScopes: boolean;
   warnings: string[];
 }
 
@@ -276,6 +289,138 @@ async function fetchJsonWithTimeout<T>(
   }
 }
 
+async function resolveAuthenticatedGitUsername(params: {
+  provider: 'github' | 'gitlab';
+  apiBaseUrl: string;
+  token: string;
+}): Promise<{ gitUsername: string | null; displayName: string | null; scopesHeader: string }> {
+  if (params.provider === 'github') {
+    const headers = buildGithubHeaders(params.token);
+    const resp = await fetchJsonWithTimeout<{ login?: string; name?: string | null }>(
+      `${params.apiBaseUrl}/user`,
+      headers
+    );
+    return {
+      gitUsername: resp.data.login || null,
+      displayName: resp.data.name || null,
+      scopesHeader: resp.headers.get('x-oauth-scopes') || '',
+    };
+  }
+
+  const headers = buildGitlabHeaders(params.token);
+  const resp = await fetchJsonWithTimeout<{ username?: string; name?: string | null }>(
+    `${params.apiBaseUrl}/api/v4/user`,
+    headers
+  );
+  return {
+    gitUsername: resp.data.username || null,
+    displayName: resp.data.name || null,
+    scopesHeader: '',
+  };
+}
+
+export async function verifyGitAccountToken(params: {
+  provider: 'github' | 'gitlab';
+  token: string;
+  hostUrl?: string;
+}): Promise<GitAccountVerificationResult> {
+  const token = params.token.trim();
+  if (!token) {
+    throw new Error('Access token / key is required to verify.');
+  }
+  const warnings: string[] = [];
+
+  if (params.provider === 'github') {
+    const hostUrl = 'https://github.com';
+    const profile = await resolveAuthenticatedGitUsername({
+      provider: 'github',
+      apiBaseUrl: 'https://api.github.com',
+      token,
+    });
+    const scopes = profile.scopesHeader
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const writeOrAdminScopes = scopes.filter((s) =>
+      ['admin:org', 'delete_repo', 'admin:repo_hook', 'admin:public_key', 'write:org'].includes(s)
+    );
+
+    let scopeSummary = 'Read-Only Verified (Fine-Grained / GitHub App Token)';
+    let hasExcessiveWriteScopes = false;
+    if (writeOrAdminScopes.length > 0) {
+      hasExcessiveWriteScopes = true;
+      scopeSummary = `Warning: Excessive scopes (${scopes.join(', ')})`;
+      warnings.push(
+        `Token has administrative/write scopes (${writeOrAdminScopes.join(', ')}).`
+      );
+    } else if (scopes.length > 0) {
+      scopeSummary = `Scopes: ${scopes.join(', ')}`;
+      if (scopes.includes('repo')) {
+        warnings.push(
+          'Classic "repo" scope includes write access on GitHub (helpful for direct commits, optional for read-only scanning).'
+        );
+      }
+    }
+
+    return {
+      ok: true,
+      provider: 'github',
+      gitUsername: profile.gitUsername || '',
+      displayName: profile.displayName,
+      hostUrl,
+      scopeSummary,
+      hasExcessiveWriteScopes,
+      warnings,
+    };
+  }
+
+  const hostUrl = (params.hostUrl || 'https://gitlab.com').trim().replace(/\/+$/, '') || 'https://gitlab.com';
+  const normalizedHost =
+    hostUrl.startsWith('http://') || hostUrl.startsWith('https://')
+      ? hostUrl
+      : `https://${hostUrl}`;
+  const profile = await resolveAuthenticatedGitUsername({
+    provider: 'gitlab',
+    apiBaseUrl: normalizedHost,
+    token,
+  });
+
+  let scopeSummary = 'GitLab Token Verified (read_repository / read_api)';
+  let hasExcessiveWriteScopes = false;
+  try {
+    const tokenInfo = await fetchJsonWithTimeout<{ scopes?: string[] }>(
+      `${normalizedHost}/api/v4/personal_access_tokens/self`,
+      buildGitlabHeaders(token)
+    );
+    const scopes = tokenInfo.data.scopes || [];
+    const forbidden = scopes.filter((s) =>
+      ['api', 'write_repository', 'sudo', 'admin_mode'].includes(s)
+    );
+    if (forbidden.length > 0) {
+      hasExcessiveWriteScopes = true;
+      scopeSummary = `Scopes: ${scopes.join(', ')}`;
+      warnings.push(
+        `GitLab token includes write/admin scopes (${forbidden.join(', ')}).`
+      );
+    } else if (scopes.length > 0) {
+      scopeSummary = `Read-Only Verified (${scopes.join(', ')})`;
+    }
+  } catch {
+    // OAuth or restricted PATs may not allow /personal_access_tokens/self; /user already verified it
+  }
+
+  return {
+    ok: true,
+    provider: 'gitlab',
+    gitUsername: profile.gitUsername || '',
+    displayName: profile.displayName,
+    hostUrl: normalizedHost,
+    scopeSummary,
+    hasExcessiveWriteScopes,
+    warnings,
+  };
+}
+
 export async function testRepositoryConnection(params: {
   url: string;
   provider?: GitProvider;
@@ -351,6 +496,20 @@ export async function testRepositoryConnection(params: {
       headers
     );
 
+    let gitUsername: string | null = null;
+    if (token) {
+      try {
+        const identity = await resolveAuthenticatedGitUsername({
+          provider: 'github',
+          apiBaseUrl: parsed.apiBaseUrl,
+          token,
+        });
+        gitUsername = identity.gitUsername;
+      } catch {
+        // Fine-grained PATs scoped only to a repo may not grant /user access
+      }
+    }
+
     return {
       ok: true,
       message: `Connected to GitHub repository ${parsed.fullPath}`,
@@ -359,6 +518,8 @@ export async function testRepositoryConnection(params: {
       branches: branchesResp.data.map((b) => b.name),
       scopeSummary,
       hasExcessiveWriteScopes,
+      gitUsername,
+      hostUrl: 'https://github.com',
       warnings,
     };
   }
@@ -402,6 +563,20 @@ export async function testRepositoryConnection(params: {
     headers
   );
 
+  let gitUsername: string | null = null;
+  if (token) {
+    try {
+      const identity = await resolveAuthenticatedGitUsername({
+        provider: 'gitlab',
+        apiBaseUrl: parsed.apiBaseUrl,
+        token,
+      });
+      gitUsername = identity.gitUsername;
+    } catch {
+      // Token may restrict /user endpoint
+    }
+  }
+
   return {
     ok: true,
     message: `Connected to GitLab project ${parsed.fullPath}`,
@@ -410,6 +585,8 @@ export async function testRepositoryConnection(params: {
     branches: branchesResp.data.map((b) => b.name),
     scopeSummary,
     hasExcessiveWriteScopes,
+    gitUsername,
+    hostUrl: parsed.apiBaseUrl,
     warnings,
   };
 }
@@ -855,7 +1032,12 @@ export async function exchangeOAuthCode(
   provider: GitProvider,
   code: string,
   userId?: string | null
-): Promise<{ accessToken: string; scopeSummary: string }> {
+): Promise<{
+  accessToken: string;
+  scopeSummary: string;
+  gitUsername: string | null;
+  hostUrl: string;
+}> {
   const settings = getRuntimeSettings(userId);
   const redirectUri = `${envConfig.apiBaseUrl}/api/oauth/${provider}/callback`;
 
@@ -885,9 +1067,22 @@ export async function exchangeOAuthCode(
     if (!data.access_token) {
       throw new Error(data.error_description || 'GitHub OAuth token exchange failed.');
     }
+    let gitUsername: string | null = null;
+    try {
+      const identity = await resolveAuthenticatedGitUsername({
+        provider: 'github',
+        apiBaseUrl: 'https://api.github.com',
+        token: data.access_token,
+      });
+      gitUsername = identity.gitUsername;
+    } catch {
+      // Optional identity lookup
+    }
     return {
       accessToken: data.access_token,
       scopeSummary: `OAuth Read-Only (${data.scope || 'read:user'})`,
+      gitUsername,
+      hostUrl: 'https://github.com',
     };
   }
 
@@ -918,9 +1113,22 @@ export async function exchangeOAuthCode(
   if (!data.access_token) {
     throw new Error(data.error_description || 'GitLab OAuth token exchange failed.');
   }
+  let gitUsername: string | null = null;
+  try {
+    const identity = await resolveAuthenticatedGitUsername({
+      provider: 'gitlab',
+      apiBaseUrl: baseUrl,
+      token: data.access_token,
+    });
+    gitUsername = identity.gitUsername;
+  } catch {
+    // Optional identity lookup
+  }
   return {
     accessToken: data.access_token,
     scopeSummary: `OAuth Read-Only (${data.scope || 'read_repository read_api'})`,
+    gitUsername,
+    hostUrl: baseUrl,
   };
 }
 

@@ -10,8 +10,11 @@ import {
   ConnectionTestResult,
   DashboardAnalytics,
   DateRangePreset,
+  GitCredential,
+  GitCredentialProvider,
   GitProvider,
   MdRecommendationItem,
+  PendingPrivateRepoInvite,
   PublicSettings,
   RepoIssueTopic,
   RepoVisibility,
@@ -106,10 +109,18 @@ export const api = {
   },
 
   listRepositories() {
-    return request<{ repositories: Repository[] }>('/api/repositories');
+    return request<{
+      repositories: Repository[];
+      pendingPrivateInvites?: PendingPrivateRepoInvite[];
+    }>('/api/repositories');
   },
 
-  testConnection(payload: { url: string; provider?: GitProvider; token?: string }) {
+  testConnection(payload: {
+    url: string;
+    provider?: GitProvider;
+    token?: string;
+    credentialId?: string;
+  }) {
     return request<ConnectionTestResult>('/api/repositories/test-connection', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -125,6 +136,10 @@ export const api = {
     selectedBranch: string | null;
     authMethod: AuthMethod;
     token?: string | null;
+    credentialId?: string | null;
+    gitUsername?: string | null;
+    credentialLabel?: string | null;
+    saveCredential?: boolean;
     tokenScopeSummary?: string | null;
     autoReviewEnabled: boolean;
     slackEnabled: boolean;
@@ -192,6 +207,10 @@ export const api = {
       slackEnabled: boolean;
       slackChannelOverride: string | null;
       token: string | null;
+      credentialId: string | null;
+      gitUsername: string | null;
+      credentialLabel: string | null;
+      saveCredential: boolean;
       authMethod: AuthMethod;
       resetSnapshot: boolean;
     }>
@@ -534,17 +553,122 @@ export const api = {
   },
 
   consumeOAuthSession(key: string) {
-    return request<{ provider: GitProvider; token: string; scopeSummary: string }>(
-      `/api/oauth/session/${key}`
+    return request<{
+      provider: GitProvider;
+      token: string;
+      scopeSummary: string;
+      gitUsername?: string | null;
+      credentialId?: string | null;
+    }>(`/api/oauth/session/${key}`);
+  },
+
+  listGitCredentials(provider?: GitCredentialProvider) {
+    const params = new URLSearchParams();
+    if (provider) params.set('provider', provider);
+    const suffix = params.toString() ? `?${params.toString()}` : '';
+    return request<{ credentials: GitCredential[] }>(`/api/git-credentials${suffix}`);
+  },
+
+  createGitCredential(payload: {
+    provider: GitCredentialProvider;
+    label?: string;
+    gitUsername?: string;
+    hostUrl?: string;
+    token?: string;
+    isDefault?: boolean;
+    verify?: boolean;
+  }) {
+    return request<{ credential: GitCredential; warnings?: string[] }>(
+      '/api/git-credentials',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
     );
   },
 
-  shareRepository(repositoryId: string, targetUserCode: string) {
+  updateGitCredential(
+    id: string,
+    payload: {
+      label?: string;
+      gitUsername?: string;
+      hostUrl?: string;
+      token?: string;
+      isDefault?: boolean;
+      verify?: boolean;
+    }
+  ) {
+    return request<{ credential: GitCredential; warnings?: string[] }>(
+      `/api/git-credentials/${id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  verifyGitCredential(id: string) {
+    return request<{
+      ok: boolean;
+      credential: GitCredential;
+      verification: {
+        gitUsername: string;
+        scopeSummary: string;
+        warnings: string[];
+      };
+    }>(`/api/git-credentials/${id}/verify`, { method: 'POST' });
+  },
+
+  setDefaultGitCredential(id: string) {
+    return request<{ credential: GitCredential }>(`/api/git-credentials/${id}/default`, {
+      method: 'POST',
+    });
+  },
+
+  deleteGitCredential(id: string) {
+    return request<{ deleted: boolean }>(`/api/git-credentials/${id}`, {
+      method: 'DELETE',
+    });
+  },
+
+  shareRepository(
+    repositoryId: string,
+    targetUserCode: string,
+    options?: {
+      privateShareMode?: 'verify_recipient' | 'owner_granted';
+      allowPrivateAccess?: boolean;
+    }
+  ) {
     return request<{ share: RepositoryShare; repository: Repository }>(
       `/api/repositories/${repositoryId}/share`,
       {
         method: 'POST',
-        body: JSON.stringify({ targetUserCode }),
+        body: JSON.stringify({
+          targetUserCode,
+          ...(options || {}),
+        }),
+      }
+    );
+  },
+
+  verifySharedRepoAccess(
+    repositoryId: string,
+    payload: { token?: string; credentialId?: string; saveCredential?: boolean }
+  ) {
+    return request<{ unlocked: boolean; repository: Repository }>(
+      `/api/repositories/${repositoryId}/verify-access`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  declineSharedRepoInvite(repositoryId: string) {
+    return request<{ declined: boolean }>(
+      `/api/repositories/${repositoryId}/decline-share`,
+      {
+        method: 'DELETE',
       }
     );
   },
@@ -627,6 +751,9 @@ export const api = {
       branch?: string;
       commitMessage?: string;
       overrideToken?: string;
+      credentialId?: string;
+      saveCredential?: boolean;
+      credentialLabel?: string;
     }
   ) {
     return request<{

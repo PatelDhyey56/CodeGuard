@@ -41,6 +41,8 @@ import { api } from '../api/client';
 import {
   CodeReviewDetail,
   CodeSuggestion,
+  GitCredential,
+  GitCredentialProvider,
   Repository,
   SuggestionStatus,
 } from '../types';
@@ -247,6 +249,9 @@ export function WebVsCodeReviewPanel({
   const [commitBranch, setCommitBranch] = useState<string>(defaultBranch);
   const [commitMessage, setCommitMessage] = useState<string>('');
   const [overrideToken, setOverrideToken] = useState<string>('');
+  const [selectedCredentialId, setSelectedCredentialId] = useState<string>('');
+  const [saveWriteKey, setSaveWriteKey] = useState<boolean>(true);
+  const [savedGitCreds, setSavedGitCreds] = useState<GitCredential[]>([]);
   const [showTokenInput, setShowTokenInput] = useState(false);
   const [finalApprovalModal, setFinalApprovalModal] = useState<'zip' | 'commit' | null>(null);
   const [includePendingOnFinalApproval, setIncludePendingOnFinalApproval] =
@@ -273,6 +278,17 @@ export function WebVsCodeReviewPanel({
     const ts = new Date().toLocaleTimeString();
     setOutputLogs((prev) => [`[${ts}] ${msg}`, ...prev.slice(0, 49)]);
   }, []);
+
+  useEffect(() => {
+    if (repoProvider === 'local') {
+      setSavedGitCreds([]);
+      return;
+    }
+    api
+      .listGitCredentials(repoProvider as GitCredentialProvider)
+      .then((res) => setSavedGitCreds(res.credentials))
+      .catch(() => setSavedGitCreds([]));
+  }, [repoProvider]);
 
   useEffect(() => {
     setSuggestions(review.suggestions || []);
@@ -382,6 +398,17 @@ export function WebVsCodeReviewPanel({
   }, []);
 
   useEffect(() => {
+    if (repoProvider === 'local') {
+      setSavedGitCreds([]);
+      return;
+    }
+    api
+      .listGitCredentials(repoProvider as GitCredentialProvider)
+      .then((res) => setSavedGitCreds(res.credentials))
+      .catch(() => setSavedGitCreds([]));
+  }, [repoProvider]);
+
+  useEffect(() => {
     if (focusFilePath) {
       selectFileTab(focusFilePath);
     } else if (activeFilePath && openTabs.length === 0) {
@@ -417,6 +444,17 @@ export function WebVsCodeReviewPanel({
         .join('|'),
     [activeFileSuggestions]
   );
+
+  useEffect(() => {
+    if (repoProvider === 'local') {
+      setSavedGitCreds([]);
+      return;
+    }
+    api
+      .listGitCredentials(repoProvider as GitCredentialProvider)
+      .then((res) => setSavedGitCreds(res.credentials))
+      .catch(() => setSavedGitCreds([]));
+  }, [repoProvider]);
 
   useEffect(() => {
     if (!activeFilePath) {
@@ -490,6 +528,17 @@ export function WebVsCodeReviewPanel({
     counts.pending > 0 ||
     counts.committed > 0 ||
     editedFilesCount > 0;
+
+  useEffect(() => {
+    if (repoProvider === 'local') {
+      setSavedGitCreds([]);
+      return;
+    }
+    api
+      .listGitCredentials(repoProvider as GitCredentialProvider)
+      .then((res) => setSavedGitCreds(res.credentials))
+      .catch(() => setSavedGitCreds([]));
+  }, [repoProvider]);
 
   useEffect(() => {
     const changeCount = Math.max(1, counts.approved + editedFilesCount);
@@ -728,6 +777,8 @@ export function WebVsCodeReviewPanel({
         branch: commitBranch.trim() || defaultBranch,
         commitMessage: commitMessage.trim() || undefined,
         overrideToken: overrideToken.trim() || undefined,
+        credentialId: !overrideToken.trim() && selectedCredentialId ? selectedCredentialId : undefined,
+        saveCredential: Boolean(overrideToken.trim()) && saveWriteKey,
       });
       setSuggestions(res.suggestions);
       onSuggestionsUpdated?.(res.suggestions);
@@ -997,6 +1048,17 @@ export function WebVsCodeReviewPanel({
   };
 
   // Global VS Code keyboard shortcuts inside the page/panel
+  useEffect(() => {
+    if (repoProvider === 'local') {
+      setSavedGitCreds([]);
+      return;
+    }
+    api
+      .listGitCredentials(repoProvider as GitCredentialProvider)
+      .then((res) => setSavedGitCreds(res.credentials))
+      .catch(() => setSavedGitCreds([]));
+  }, [repoProvider]);
+
   useEffect(() => {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
@@ -1916,13 +1978,47 @@ export function WebVsCodeReviewPanel({
                         {showTokenInput ? 'Hide write token' : 'Optional write PAT'}
                       </button>
                       {showTokenInput && (
-                        <input
-                          type="password"
-                          value={overrideToken}
-                          onChange={(e) => setOverrideToken(e.target.value)}
-                          placeholder={`${repoProvider.toUpperCase()} write PAT`}
-                          className="mt-1 w-full rounded bg-[#3c3c3c] border border-amber-500/40 px-2.5 py-1 text-xs text-white"
-                        />
+                        <div className="mt-1.5 space-y-1.5">
+                          {savedGitCreds.length > 0 && (
+                            <select
+                              value={selectedCredentialId}
+                              onChange={(e) => {
+                                setSelectedCredentialId(e.target.value);
+                                if (e.target.value) setOverrideToken('');
+                              }}
+                              className="w-full rounded bg-[#3c3c3c] border border-[#555555] px-2 py-1 text-[11px] text-white"
+                            >
+                              <option value="">Use repo default or paste new PAT below</option>
+                              {savedGitCreds.map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  {c.label}
+                                  {c.gitUsername ? ` (@${c.gitUsername})` : ''}
+                                  {c.maskedToken ? ` • ${c.maskedToken}` : ''}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                          <input
+                            type="password"
+                            value={overrideToken}
+                            onChange={(e) => {
+                              setOverrideToken(e.target.value);
+                              if (e.target.value.trim()) setSelectedCredentialId('');
+                            }}
+                            placeholder={`${repoProvider.toUpperCase()} write PAT`}
+                            className="w-full rounded bg-[#3c3c3c] border border-amber-500/40 px-2.5 py-1 text-xs text-white"
+                          />
+                          {overrideToken.trim() && (
+                            <label className="flex items-center gap-1.5 text-[10px] text-[#cccccc] cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={saveWriteKey}
+                                onChange={(e) => setSaveWriteKey(e.target.checked)}
+                              />
+                              Save key to my Git Accounts
+                            </label>
+                          )}
+                        </div>
                       )}
                     </div>
                   )}

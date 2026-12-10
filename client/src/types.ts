@@ -1,4 +1,5 @@
 export type GitProvider = 'github' | 'gitlab' | 'local';
+export type GitCredentialProvider = 'github' | 'gitlab';
 export type RepoVisibility = 'public' | 'private';
 export type AuthMethod = 'none' | 'pat' | 'oauth';
 export type ReviewStatus = 'queued' | 'running' | 'completed' | 'failed';
@@ -144,6 +145,13 @@ export interface AuthUser {
   createdAt: string;
 }
 
+export type ShareAccessStatus = 'active' | 'pending_verification';
+export type SharePermissionMethod =
+  | 'public'
+  | 'recipient_key_verified'
+  | 'owner_granted'
+  | 'pending';
+
 export interface RepositoryShare {
   id: string;
   repositoryId: string;
@@ -152,6 +160,20 @@ export interface RepositoryShare {
   sharedWithUsername: string;
   sharedWithDisplayName: string;
   sharedByUserId: string;
+  accessStatus: ShareAccessStatus;
+  permissionMethod: SharePermissionMethod;
+  verifiedAt: string | null;
+  createdAt: string;
+}
+
+export interface PendingPrivateRepoInvite {
+  shareId: string;
+  repositoryId: string;
+  repositoryName: string;
+  provider: GitProvider;
+  url: string;
+  ownerDisplayName: string;
+  ownerUserCode: string;
   createdAt: string;
 }
 
@@ -186,7 +208,36 @@ export interface Repository {
   ownerUserCode?: string | null;
   ownerDisplayName?: string | null;
   canShare?: boolean;
+  shareAccessStatus?: ShareAccessStatus | null;
+  sharePermissionMethod?: SharePermissionMethod | null;
   sharedWith?: RepositoryShare[];
+  gitCredentialId?: string | null;
+  gitUsername?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GitCredentialLinkedRepo {
+  id: string;
+  name: string;
+  url: string;
+  visibility: RepoVisibility;
+}
+
+export interface GitCredential {
+  id: string;
+  userId: string;
+  provider: GitCredentialProvider;
+  label: string;
+  gitUsername: string;
+  hostUrl: string;
+  authType: 'pat' | 'oauth';
+  maskedToken: string;
+  hasToken: boolean;
+  scopeSummary: string;
+  isDefault: boolean;
+  lastVerifiedAt: string | null;
+  linkedRepositories: GitCredentialLinkedRepo[];
   createdAt: string;
   updatedAt: string;
 }
@@ -443,6 +494,7 @@ export interface PublicSettings {
   aiModel: string;
   aiBaseUrl: string;
   hasAiApiKey: boolean;
+  aiCredentials: Array<{ provider: AiProviderType; maskedKey: string }>;
   modelCatalog?: Record<AiProviderType, AiModelOption[]>;
   slackChannelName: string;
   slackMinSeverity: SeverityLevel;
@@ -471,5 +523,7 @@ export interface ConnectionTestResult {
   scopeSummary?: string;
   hasExcessiveWriteScopes?: boolean;
   hasGit?: boolean;
+  gitUsername?: string | null;
+  hostUrl?: string;
   warnings?: string[];
 }

@@ -4,6 +4,7 @@ import {
   Copy,
   FolderGit2,
   GitPullRequest,
+  KeyRound,
   LayoutDashboard,
   LogOut,
   Plus,
@@ -19,7 +20,7 @@ import { FullScreenVsCodePage } from './components/FullScreenVsCodePage';
 import { RepoOnboardingModal } from './components/RepoOnboardingModal';
 import { RepositoriesView } from './components/RepositoriesView';
 import { ReviewsAndSlackView } from './components/ReviewsAndSlackView';
-import { SettingsView } from './components/SettingsView';
+import { SettingsSectionTab, SettingsView } from './components/SettingsView';
 import { clearVsCodeTabParams, getVsCodeTabParams } from './utils/vscodeLauncher';
 import {
   AuthUser,
@@ -27,7 +28,9 @@ import {
   CodingStandard,
   DashboardAnalytics,
   DateRangePreset,
+  GitCredential,
   GitProvider,
+  PendingPrivateRepoInvite,
   PublicSettings,
   Repository,
   SlackLog,
@@ -37,7 +40,7 @@ type ActiveTab = 'dashboard' | 'repositories' | 'reviews' | 'settings';
 
 export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
-  const [settingsSubTab, setSettingsSubTab] = useState<'general' | 'standards'>('general');
+  const [settingsSubTab, setSettingsSubTab] = useState<'general' | SettingsSectionTab>('general');
   const [dateRange, setDateRange] = useState<DateRangePreset>('30d');
   const [customFrom, setCustomFrom] = useState(() => {
     const d = new Date();
@@ -48,10 +51,12 @@ export function App() {
 
   const [analytics, setAnalytics] = useState<DashboardAnalytics | null>(null);
   const [repositories, setRepositories] = useState<Repository[]>([]);
+  const [pendingPrivateInvites, setPendingPrivateInvites] = useState<PendingPrivateRepoInvite[]>([]);
   const [reviews, setReviews] = useState<CodeReviewListItem[]>([]);
   const [slackLogs, setSlackLogs] = useState<SlackLog[]>([]);
   const [settings, setSettings] = useState<PublicSettings | null>(null);
   const [standards, setStandards] = useState<CodingStandard[]>([]);
+  const [gitCredentials, setGitCredentials] = useState<GitCredential[]>([]);
   const [standardLanguages, setStandardLanguages] = useState<
     Array<{ value: string; label: string }>
   >([]);
@@ -70,6 +75,8 @@ export function App() {
     provider: GitProvider;
     token: string;
     scopeSummary: string;
+    gitUsername?: string | null;
+    credentialId?: string | null;
   } | null>(null);
 
   const resetSessionState = useCallback(() => {
@@ -77,10 +84,12 @@ export function App() {
     setCurrentUser(null);
     setAnalytics(null);
     setRepositories([]);
+    setPendingPrivateInvites([]);
     setReviews([]);
     setSlackLogs([]);
     setSettings(null);
     setStandards([]);
+    setGitCredentials([]);
     setSelectedIssuesRepoId(null);
     setSelectedReviewId(null);
     setOnboardingOpen(false);
@@ -127,6 +136,7 @@ export function App() {
         slackData,
         settingsData,
         standardsData,
+        gitCredsData,
       ] = await Promise.all([
         api.getAnalytics(
           dateRange,
@@ -138,15 +148,18 @@ export function App() {
         api.listSlackLogs(),
         api.getSettings(),
         api.listStandards(),
+        api.listGitCredentials(),
       ]);
 
       setAnalytics(analyticsData);
       setRepositories(reposData.repositories);
+      setPendingPrivateInvites(reposData.pendingPrivateInvites || []);
       setReviews(reviewsData.reviews);
       setSlackLogs(slackData.logs);
       setSettings(settingsData.settings);
       setStandards(standardsData.standards);
       setStandardLanguages(standardsData.languages);
+      setGitCredentials(gitCredsData.credentials);
     } finally {
       setLoading(false);
     }
@@ -225,7 +238,7 @@ export function App() {
     if (!currentUser?.userCode) return;
     navigator.clipboard?.writeText(currentUser.userCode);
     setCopiedUserCode(true);
-    setTimeout(() => setCopiedUserCode(false), 1800);
+    setTimeout(() => setCopiedUserCode(false), 2400);
   }
 
   async function handleSeedSample() {
@@ -255,7 +268,7 @@ export function App() {
       id: 'repositories',
       label: 'Git Repositories',
       icon: <FolderGit2 className="w-4 h-4" />,
-      badge: repositories.length,
+      badge: repositories.length + pendingPrivateInvites.length,
     },
     {
       id: 'reviews',
@@ -392,10 +405,15 @@ export function App() {
 
           <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-2 text-xs">
             <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-slate-300 font-semibold truncate">
-                <User className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                {currentUser.displayName}
-              </span>
+              <div className="min-w-0">
+                <span className="inline-flex items-center gap-1.5 text-slate-200 font-semibold truncate max-w-full">
+                  <User className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                  <span className="truncate">{currentUser.displayName}</span>
+                </span>
+                <div className="text-[10px] text-slate-400 font-mono pl-5 truncate">
+                  @{currentUser.username}
+                </div>
+              </div>
               <button
                 type="button"
                 onClick={handleLogout}
@@ -410,14 +428,48 @@ export function App() {
               type="button"
               onClick={handleCopyUserCode}
               title="Click to copy your 10-character User ID for repository sharing"
-              className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/30 text-indigo-200 font-mono text-[11px] transition-colors"
+              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg border font-mono text-[11px] transition-colors ${
+                copiedUserCode
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                  : 'bg-indigo-500/10 hover:bg-indigo-500/20 border-indigo-500/30 text-indigo-200'
+              }`}
             >
-              <span>ID: {currentUser.userCode}</span>
-              {copiedUserCode ? (
-                <Check className="w-3.5 h-3.5 text-emerald-400" />
-              ) : (
-                <Copy className="w-3.5 h-3.5 text-indigo-300" />
-              )}
+              <span className="truncate">ID: {currentUser.userCode}</span>
+              <span className="inline-flex items-center gap-1 text-[10px] font-sans font-semibold shrink-0">
+                {copiedUserCode ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    <span className="text-emerald-300">Copied!</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5 text-indigo-300" />
+                    <span className="text-indigo-200">Copy</span>
+                  </>
+                )}
+              </span>
+            </button>
+            {copiedUserCode && (
+              <div className="text-[10px] text-emerald-300 bg-emerald-950/40 border border-emerald-500/30 rounded-md px-2 py-1">
+                User ID copied! Share it with teammates so they can grant you repo access.
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setSettingsSubTab('oauth');
+                setActiveTab('settings');
+              }}
+              title="View and manage your saved GitHub & GitLab usernames and keys"
+              className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-200 text-[11px] transition-colors"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <KeyRound className="w-3.5 h-3.5 text-emerald-400" />
+                Git Accounts &amp; Keys
+              </span>
+              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-semibold bg-slate-800 text-indigo-300">
+                {gitCredentials.length}
+              </span>
             </button>
           </div>
 
@@ -460,13 +512,23 @@ export function App() {
               type="button"
               onClick={handleCopyUserCode}
               title="Copy your 10-character User ID"
-              className="lg:hidden inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-[11px] font-mono text-indigo-200"
+              className={`lg:hidden inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-mono ${
+                copiedUserCode
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                  : 'bg-indigo-500/15 border-indigo-500/30 text-indigo-200'
+              }`}
             >
-              {currentUser.userCode}
+              <span>{currentUser.userCode}</span>
               {copiedUserCode ? (
-                <Check className="w-3 h-3 text-emerald-400" />
+                <span className="inline-flex items-center gap-1 font-sans font-semibold text-emerald-300">
+                  <Check className="w-3 h-3 text-emerald-400" />
+                  Copied!
+                </span>
               ) : (
-                <Copy className="w-3 h-3" />
+                <span className="inline-flex items-center gap-1 font-sans font-semibold text-indigo-200">
+                  <Copy className="w-3 h-3" />
+                  Copy
+                </span>
               )}
             </button>
             <button
@@ -522,11 +584,17 @@ export function App() {
           {activeTab === 'repositories' && (
             <RepositoriesView
               repositories={repositories}
+              pendingPrivateInvites={pendingPrivateInvites}
               standards={standards}
               settings={settings}
+              gitCredentials={gitCredentials}
               selectedIssuesRepoId={selectedIssuesRepoId}
               selectedReviewId={selectedReviewId}
               onOpenOnboarding={() => setOnboardingOpen(true)}
+              onOpenGitAccounts={() => {
+                setSettingsSubTab('oauth');
+                setActiveTab('settings');
+              }}
               onNavigateStandards={() => {
                 setSettingsSubTab('standards');
                 setActiveTab('settings');
@@ -559,8 +627,10 @@ export function App() {
             <SettingsView
               settings={settings}
               standards={standards}
+              gitCredentials={gitCredentials}
               languages={standardLanguages}
               initialSubTab={settingsSubTab}
+              onOpenRepoIssues={(repoId) => openRepoIssuesPage(repoId, null)}
               onRefresh={loadAll}
             />
           )}
@@ -571,6 +641,7 @@ export function App() {
       <RepoOnboardingModal
         open={onboardingOpen}
         settings={settings}
+        gitCredentials={gitCredentials}
         oauthPrefill={oauthPrefill}
         onClose={() => {
           setOnboardingOpen(false);

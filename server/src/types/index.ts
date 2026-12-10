@@ -1,4 +1,5 @@
 export type GitProvider = 'github' | 'gitlab' | 'local';
+export type GitCredentialProvider = 'github' | 'gitlab';
 export type RepoVisibility = 'public' | 'private';
 export type AuthMethod = 'none' | 'pat' | 'oauth';
 export type ReviewStatus = 'queued' | 'running' | 'completed' | 'failed';
@@ -161,6 +162,13 @@ export interface PublicUserDto {
   createdAt: string;
 }
 
+export type ShareAccessStatus = 'active' | 'pending_verification';
+export type SharePermissionMethod =
+  | 'public'
+  | 'recipient_key_verified'
+  | 'owner_granted'
+  | 'pending';
+
 export interface RepositoryShareDto {
   id: string;
   repositoryId: string;
@@ -169,6 +177,20 @@ export interface RepositoryShareDto {
   sharedWithUsername: string;
   sharedWithDisplayName: string;
   sharedByUserId: string;
+  accessStatus: ShareAccessStatus;
+  permissionMethod: SharePermissionMethod;
+  verifiedAt: string | null;
+  createdAt: string;
+}
+
+export interface PendingPrivateRepoInviteDto {
+  shareId: string;
+  repositoryId: string;
+  repositoryName: string;
+  provider: GitProvider;
+  url: string;
+  ownerDisplayName: string;
+  ownerUserCode: string;
   createdAt: string;
 }
 
@@ -195,6 +217,50 @@ export interface RepositoryRecord {
   localHasGit: boolean;
   localSnapshotJson: string;
   ownerUserId: string | null;
+  gitCredentialId?: string | null;
+  gitUsername?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GitCredentialRecord {
+  id: string;
+  userId: string;
+  provider: GitCredentialProvider;
+  label: string;
+  gitUsername: string;
+  hostUrl: string;
+  authType: 'pat' | 'oauth';
+  encryptedToken: string;
+  tokenFingerprint: string;
+  scopeSummary: string;
+  isDefault: boolean;
+  lastVerifiedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GitCredentialLinkedRepoDto {
+  id: string;
+  name: string;
+  url: string;
+  visibility: RepoVisibility;
+}
+
+export interface GitCredentialPublicDto {
+  id: string;
+  userId: string;
+  provider: GitCredentialProvider;
+  label: string;
+  gitUsername: string;
+  hostUrl: string;
+  authType: 'pat' | 'oauth';
+  maskedToken: string;
+  hasToken: boolean;
+  scopeSummary: string;
+  isDefault: boolean;
+  lastVerifiedAt: string | null;
+  linkedRepositories: GitCredentialLinkedRepoDto[];
   createdAt: string;
   updatedAt: string;
 }
@@ -215,6 +281,8 @@ export interface RepositoryPublicDto
   ownerUserCode?: string | null;
   ownerDisplayName?: string | null;
   canShare?: boolean;
+  shareAccessStatus?: ShareAccessStatus | null;
+  sharePermissionMethod?: SharePermissionMethod | null;
   sharedWith?: RepositoryShareDto[];
 }
 
@@ -441,6 +509,7 @@ export interface MdRecommendationItem {
 export interface RuntimeSettings {
   aiProvider: AiProviderType;
   aiApiKeyEncrypted: string;
+  aiCredentialsEncryptedJson: string;
   aiModel: string;
   aiBaseUrl: string;
   slackWebhookUrlEncrypted: string;
@@ -464,6 +533,7 @@ export interface PublicSettingsDto {
   aiModel: string;
   aiBaseUrl: string;
   hasAiApiKey: boolean;
+  aiCredentials: Array<{ provider: AiProviderType; maskedKey: string }>;
   slackChannelName: string;
   slackMinSeverity: SeverityLevel;
   slackEnabledGlobal: boolean;

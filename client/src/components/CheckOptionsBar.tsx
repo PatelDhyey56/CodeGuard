@@ -27,6 +27,23 @@ export function createInitialCheckSelection(
   };
 }
 
+export function formatCheckSelectionSummary(
+  selection: CheckSelectionState,
+  settings: PublicSettings | null
+): string {
+  const resolved = resolveCheckPayload(selection);
+  const engine = resolved.aiProvider || settings?.aiProvider || 'builtin';
+  const rulesLabel =
+    resolved.standardMode === 'none'
+      ? 'No .md'
+      : resolved.standardMode === 'default'
+      ? 'Default .md'
+      : resolved.standardMode === 'selected'
+      ? 'Custom .md'
+      : resolved.standardMode;
+  return `${engine} • ${rulesLabel}`;
+}
+
 export function resolveCheckPayload(selection: CheckSelectionState): {
   standardMode: StandardSelectionMode;
   standardIds?: string[];

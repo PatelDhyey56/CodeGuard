@@ -1,9 +1,13 @@
 import { Router, Request, Response } from 'express';
 import envConfig from '../config/env.js';
-import { consumeOAuthState, saveOAuthState } from '../db/database.js';
+import {
+  consumeOAuthState,
+  saveOAuthState,
+  upsertAutoSavedGitCredential,
+} from '../db/database.js';
 import { AuthenticatedRequest, requireAuth } from '../middleware/auth.js';
 import { buildOAuthAuthorizeUrl, exchangeOAuthCode } from '../services/gitProvider.js';
-import { GitProvider } from '../types/index.js';
+import { GitCredentialProvider, GitProvider } from '../types/index.js';
 import { decryptSecret, encryptSecret, generateRandomToken } from '../utils/crypto.js';
 
 const router = Router();
@@ -11,7 +15,14 @@ const router = Router();
 // Temporary in-memory handoff map for browser redirect -> frontend onboarding modal (expires in 5 min)
 const pendingOAuthTokens = new Map<
   string,
-  { provider: GitProvider; encryptedToken: string; scopeSummary: string; expiresAt: number }
+  {
+    provider: GitProvider;
+    encryptedToken: string;
+    scopeSummary: string;
+    gitUsername: string | null;
+    credentialId: string | null;
+    expiresAt: number;
+  }
 >();
 
 router.get('/:provider/start', requireAuth, (req: Request, res: Response) => {
@@ -64,10 +75,31 @@ router.get('/:provider/callback', async (req: Request, res: Response) => {
     const exchanged = await exchangeOAuthCode(provider, code, stateUserId);
     const sessionKey = generateRandomToken(16);
 
+    let savedCredentialId: string | null = null;
+    if (stateUserId && (provider === 'github' || provider === 'gitlab')) {
+      try {
+        const saved = upsertAutoSavedGitCredential({
+          userId: stateUserId,
+          provider: provider as GitCredentialProvider,
+          gitUsername: exchanged.gitUsername,
+          hostUrl: exchanged.hostUrl,
+          authType: 'oauth',
+          plainToken: exchanged.accessToken,
+          scopeSummary: exchanged.scopeSummary,
+          lastVerifiedAt: new Date().toISOString(),
+        });
+        savedCredentialId = saved?.id || null;
+      } catch {
+        // Non-fatal if auto-save fails
+      }
+    }
+
     pendingOAuthTokens.set(sessionKey, {
       provider,
       encryptedToken: encryptSecret(exchanged.accessToken),
       scopeSummary: exchanged.scopeSummary,
+      gitUsername: exchanged.gitUsername,
+      credentialId: savedCredentialId,
       expiresAt: Date.now() + 5 * 60 * 1000,
     });
 
@@ -95,6 +127,8 @@ router.get('/session/:key', requireAuth, (req: Request, res: Response) => {
     provider: entry.provider,
     token: decryptSecret(entry.encryptedToken),
     scopeSummary: entry.scopeSummary,
+    gitUsername: entry.gitUsername,
+    credentialId: entry.credentialId,
   });
 });
 

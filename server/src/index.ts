@@ -14,6 +14,7 @@ import webhooksRoutes from './routes/webhooks.js';
 import settingsRoutes from './routes/settings.js';
 import standardsRoutes from './routes/standards.js';
 import authRoutes from './routes/auth.js';
+import gitCredentialsRoutes from './routes/gitCredentials.js';
 import { requireAuth } from './middleware/auth.js';
 import { startAutoReviewScheduler, stopAutoReviewScheduler } from './services/scheduler.js';
 import logger from './utils/logger.js';
@@ -53,6 +54,7 @@ app.use('/api/oauth', oauthRoutes);
 app.use('/api/webhooks', webhooksRoutes);
 app.use('/api/settings', requireAuth, settingsRoutes);
 app.use('/api/standards', requireAuth, standardsRoutes);
+app.use('/api/git-credentials', requireAuth, gitCredentialsRoutes);
 
 // Serve built client in production if present
 const clientDist = path.resolve(process.cwd(), '../client/dist');

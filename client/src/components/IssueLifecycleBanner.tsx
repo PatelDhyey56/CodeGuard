@@ -1,4 +1,4 @@
-import { AlertTriangle, CheckCircle2, Info, Sparkles } from 'lucide-react';
+import { AlertTriangle, Info, Sparkles } from 'lucide-react';
 import { IssueLifecycleSummary } from '../types';
 import { SeverityBadge } from './Badges';
 
@@ -32,9 +32,7 @@ export function IssueLifecycleBanner({ lifecycle }: IssueLifecycleBannerProps) {
 
   const Icon = isDedup
     ? AlertTriangle
-    : isResolved
-      ? CheckCircle2
-      : hasNewOnlyWithPrior
+    : hasNewOnlyWithPrior
         ? Info
         : Sparkles;
 
@@ -47,7 +45,7 @@ export function IssueLifecycleBanner({ lifecycle }: IssueLifecycleBannerProps) {
             {isDedup
               ? 'Already Raised Earlier — Code Not Fixed Yet (No Duplicate Issues Created)'
               : isResolved
-                ? 'Previously Raised Issues Fixed & Removed'
+                ? 'Issue Check Updated'
                 : lifecycle.status === 'new_issues'
                   ? hasNewOnlyWithPrior
                     ? 'New Commit Issues Only (Earlier Issues Kept Separate)'
@@ -62,25 +60,6 @@ export function IssueLifecycleBanner({ lifecycle }: IssueLifecycleBannerProps) {
       </div>
 
       <p className="text-[11px] opacity-95">{lifecycle.message}</p>
-
-      {lifecycle.resolvedTopics.length > 0 && (
-        <div className="space-y-1.5 pt-2 border-t border-white/10">
-          <div className="text-[11px] font-semibold text-emerald-300">
-            Fixed &amp; Removed ({lifecycle.resolvedTopics.length}):
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            {lifecycle.resolvedTopics.map((topic) => (
-              <span
-                key={topic.id}
-                className="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-emerald-950/60 border border-emerald-500/30 text-[11px] text-emerald-200 line-through"
-              >
-                <span className="font-mono text-emerald-300">{topic.filePath}</span>
-                <span>• {topic.title}</span>
-              </span>
-            ))}
-          </div>
-        </div>
-      )}
 
       {lifecycle.alreadyRaisedTopics.length > 0 && (
         <div className="space-y-1.5 pt-2 border-t border-white/10">

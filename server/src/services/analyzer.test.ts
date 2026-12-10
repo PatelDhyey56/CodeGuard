@@ -34,6 +34,7 @@ import { generateAiCodingStandard } from './mdGenerator.js';
 import { decryptSecret, encryptSecret } from '../utils/crypto.js';
 import express from 'express';
 import {
+  activateRepositorySharePermission,
   canUserAccessRepository,
   canUserAccessStandard,
   completeCodeReview,
@@ -44,20 +45,26 @@ import {
   deleteRepository,
   getCodeReviewDetail,
   getDb,
+  getDecryptedUserGitCredentialToken,
   getPublicSettings,
+  getRuntimeSettings,
   getUserReviewMemoryStandard,
   insertFindings,
   listCodingStandards,
+  listPendingPrivateRepositoryShares,
   listRepoFindingsHistory,
   listRepoIssueTopics,
   listRepositories,
+  listUserGitCredentials,
   revokeRepositoryShare,
   revokeStandardShare,
   shareRepositoryByUserCode,
   shareStandardByUserCode,
   updateSettings,
+  upsertAutoSavedGitCredential,
 } from '../db/database.js';
 import { requireAuth } from '../middleware/auth.js';
+import gitCredentialsRouter from '../routes/gitCredentials.js';
 import repositoriesRouter from '../routes/repositories.js';
 import reviewsRouter from '../routes/reviews.js';
 import settingsRouter from '../routes/settings.js';
@@ -843,10 +850,26 @@ test('user auth generates unique 10-char ID, supports login/logout, isolates dat
     url: 'https://github.com/acme/shared-remote',
     owner: 'acme',
     repoName: 'shared-remote',
-    visibility: 'private',
+    visibility: 'public',
     defaultBranch: 'main',
     selectedBranch: 'main',
     authMethod: 'none',
+    autoReviewEnabled: false,
+    slackEnabled: false,
+    ownerUserId: alice.user.id,
+  });
+
+  const privateRemoteRepo = createRepository({
+    name: `private-remote-${suffix}`,
+    provider: 'github',
+    url: 'https://github.com/acme/private-remote',
+    owner: 'acme',
+    repoName: 'private-remote',
+    visibility: 'private',
+    defaultBranch: 'main',
+    selectedBranch: 'main',
+    authMethod: 'pat',
+    plainToken: 'github_pat_private_owner_only',
     autoReviewEnabled: false,
     slackEnabled: false,
     ownerUserId: alice.user.id,
@@ -892,7 +915,7 @@ test('user auth generates unique 10-char ID, supports login/logout, isolates dat
     assert.equal(bobReposBefore.some((r) => r.id === remoteRepo.id), false);
     assert.equal(canUserAccessRepository(bob.user.id, remoteRepo.id), false);
 
-    // 3. Share remote repo strictly via 10-char userCode
+    // 3. Share public remote repo strictly via 10-char userCode
     assert.throws(
       () =>
         shareRepositoryByUserCode({
@@ -909,6 +932,8 @@ test('user auth generates unique 10-char ID, supports login/logout, isolates dat
       targetUserCode: bob.user.userCode.toLowerCase(),
     });
     assert.equal(share.sharedWithUserCode, bob.user.userCode);
+    assert.equal(share.accessStatus, 'active');
+    assert.equal(share.permissionMethod, 'public');
 
     const bobReposAfter = listRepositories(bob.user.id);
     const sharedDto = bobReposAfter.find((r) => r.id === remoteRepo.id);
@@ -916,9 +941,56 @@ test('user auth generates unique 10-char ID, supports login/logout, isolates dat
     assert.equal(sharedDto.isOwner, false);
     assert.equal(sharedDto.ownerUserCode, alice.user.userCode);
     assert.equal(sharedDto.canShare, false);
+    assert.equal(sharedDto.sharePermissionMethod, 'public');
     assert.equal(canUserAccessRepository(bob.user.id, remoteRepo.id), true);
 
-    // 4. Local files must NEVER be shareable
+    // Sender sees who has access to the repository
+    const aliceRepos = listRepositories(alice.user.id);
+    const aliceSharedRepo = aliceRepos.find((r) => r.id === remoteRepo.id);
+    assert.ok(aliceSharedRepo?.sharedWith?.some((s) => s.sharedWithUserId === bob.user.id));
+
+    // 4. Private repo cannot be shared openly without explicit permission/verification
+    assert.throws(
+      () =>
+        shareRepositoryByUserCode({
+          repositoryId: privateRemoteRepo.id,
+          ownerUserId: alice.user.id,
+          targetUserCode: bob.user.userCode,
+        }),
+      /Private repositories cannot be shared openly/
+    );
+
+    // 4b. Private repo shared with 'verify_recipient' stays hidden until proper access permission is verified
+    const pendingShare = shareRepositoryByUserCode({
+      repositoryId: privateRemoteRepo.id,
+      ownerUserId: alice.user.id,
+      targetUserCode: bob.user.userCode,
+      privateShareMode: 'verify_recipient',
+    });
+    assert.equal(pendingShare.accessStatus, 'pending_verification');
+    assert.equal(canUserAccessRepository(bob.user.id, privateRemoteRepo.id), false);
+    assert.equal(
+      listRepositories(bob.user.id).some((r) => r.id === privateRemoteRepo.id),
+      false
+    );
+    assert.equal(listPendingPrivateRepositoryShares(bob.user.id).length, 1);
+
+    // Once recipient verifies proper access permission, private repo becomes visible
+    activateRepositorySharePermission(
+      privateRemoteRepo.id,
+      bob.user.id,
+      'recipient_key_verified'
+    );
+    assert.equal(canUserAccessRepository(bob.user.id, privateRemoteRepo.id), true);
+    const bobPrivateDto = listRepositories(bob.user.id).find(
+      (r) => r.id === privateRemoteRepo.id
+    );
+    assert.ok(bobPrivateDto);
+    assert.equal(bobPrivateDto.isOwner, false);
+    assert.equal(bobPrivateDto.sharePermissionMethod, 'recipient_key_verified');
+    assert.equal(listPendingPrivateRepositoryShares(bob.user.id).length, 0);
+
+    // 5. Local files must NEVER be shareable
     assert.throws(
       () =>
         shareRepositoryByUserCode({
@@ -930,7 +1002,7 @@ test('user auth generates unique 10-char ID, supports login/logout, isolates dat
     );
     assert.equal(canUserAccessRepository(bob.user.id, localRepo.id), false);
 
-    // 5. Revoke remote share
+    // 6. Revoke remote share
     const revoked = revokeRepositoryShare({
       repositoryId: remoteRepo.id,
       ownerUserId: alice.user.id,
@@ -940,6 +1012,7 @@ test('user auth generates unique 10-char ID, supports login/logout, isolates dat
     assert.equal(canUserAccessRepository(bob.user.id, remoteRepo.id), false);
   } finally {
     deleteRepository(remoteRepo.id);
+    deleteRepository(privateRemoteRepo.id);
     deleteRepository(localRepo.id);
     const db = getDb();
     db.prepare('DELETE FROM users WHERE id IN (?, ?)').run(alice.user.id, bob.user.id);
@@ -1123,6 +1196,37 @@ test('md files and folders share via 10-char user ID with creator-only edits, is
       },
       bob.user.id
     );
+    const aliceOpenAiKey = 'sk-alice-provider-key-123456';
+    const aliceGeminiKey = 'AIza-alice-gemini-key-654321';
+    const bobOpenAiKey = 'sk-bob-provider-key-abcdef';
+    updateSettings(
+      { aiProvider: 'openai', aiApiKey: aliceOpenAiKey },
+      alice.user.id
+    );
+    updateSettings(
+      { aiProvider: 'gemini', aiApiKey: aliceGeminiKey },
+      alice.user.id
+    );
+    updateSettings(
+      { aiProvider: 'openai', aiApiKey: bobOpenAiKey },
+      bob.user.id
+    );
+    const aliceSettings = getPublicSettings(alice.user.id);
+    const bobSettings = getPublicSettings(bob.user.id);
+    assert.deepEqual(
+      aliceSettings.aiCredentials.map((credential) => credential.provider).sort(),
+      ['gemini', 'openai']
+    );
+    assert.deepEqual(
+      bobSettings.aiCredentials.map((credential) => credential.provider),
+      ['openai']
+    );
+    assert.ok(aliceSettings.aiCredentials.every((credential) => credential.maskedKey));
+    assert.equal(JSON.stringify(aliceSettings).includes(aliceOpenAiKey), false);
+    assert.equal(JSON.stringify(aliceSettings).includes(aliceGeminiKey), false);
+    assert.equal(decryptSecret(getRuntimeSettings(alice.user.id).aiApiKeyEncrypted), aliceGeminiKey);
+    updateSettings({ aiProvider: 'builtin' }, alice.user.id);
+    updateSettings({ aiProvider: 'builtin' }, bob.user.id);
     assert.equal(getPublicSettings(alice.user.id).slackChannelName, '#alice-only-alerts');
     assert.equal(getPublicSettings(bob.user.id).slackChannelName, '#bob-only-alerts');
 
@@ -1662,5 +1766,195 @@ test('personal review-activity-memory.md auto-updates on review & fix and Web VS
     const db = getDb();
     db.prepare('DELETE FROM users WHERE id IN (?, ?)').run(alice.user.id, bob.user.id);
     await fs.rm(tmpGitDir, { recursive: true, force: true });
+  }
+});
+
+test('user GitHub & GitLab accounts/keys save encrypted, deduplicate, isolate per user, and track linked repos', async () => {
+  const stamp = Date.now().toString(36);
+  const alice = registerUserProfile({
+    username: `git_alice_${stamp}`,
+    displayName: 'Git Alice',
+    password: 'password123',
+  });
+  const bob = registerUserProfile({
+    username: `git_bob_${stamp}`,
+    displayName: 'Git Bob',
+    password: 'password123',
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/git-credentials', requireAuth, gitCredentialsRouter);
+  app.use('/api/repositories', requireAuth, repositoriesRouter);
+
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, () => resolve(s));
+  });
+  const port = (server.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  let createdRepoId = '';
+
+  try {
+    // 1. Alice saves a GitHub username + PAT (verify: false for offline test)
+    const createGhRes = await fetch(`${baseUrl}/api/git-credentials`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${alice.token}`,
+      },
+      body: JSON.stringify({
+        provider: 'github',
+        label: 'Work GitHub',
+        gitUsername: '@alice-gh',
+        token: 'github_pat_11AABBCCDDEEFF00112233',
+        verify: false,
+      }),
+    });
+    assert.equal(createGhRes.status, 201);
+    const ghData = (await createGhRes.json()) as {
+      credential: {
+        id: string;
+        gitUsername: string;
+        maskedToken: string;
+        hasToken: boolean;
+        isDefault: boolean;
+      };
+    };
+    assert.equal(ghData.credential.gitUsername, 'alice-gh');
+    assert.equal(ghData.credential.hasToken, true);
+    assert.ok(!ghData.credential.maskedToken.includes('11AABBCCDDEEFF'));
+    assert.ok(ghData.credential.maskedToken.includes('••••'));
+    assert.equal(ghData.credential.isDefault, true);
+
+    // 2. Alice saves a second GitLab account (username + PAT)
+    const createGlRes = await fetch(`${baseUrl}/api/git-credentials`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${alice.token}`,
+      },
+      body: JSON.stringify({
+        provider: 'gitlab',
+        label: 'Company GitLab',
+        gitUsername: 'alice.gl',
+        hostUrl: 'https://gitlab.company.internal',
+        token: 'glpat-secret-token-99887766',
+        verify: false,
+      }),
+    });
+    assert.equal(createGlRes.status, 201);
+
+    // 3. Auto-save deduplicates identical token and updates label/scope cleanly
+    const dedup = upsertAutoSavedGitCredential({
+      userId: alice.user.id,
+      provider: 'github',
+      gitUsername: 'alice-gh',
+      plainToken: 'github_pat_11AABBCCDDEEFF00112233',
+      scopeSummary: 'Read-Only Verified',
+    });
+    assert.equal(dedup?.id, ghData.credential.id);
+    assert.equal(listUserGitCredentials(alice.user.id).length, 2);
+
+    // 4. Linked repository appears under the matching saved credential
+    const linkedRepo = createRepository({
+      name: 'alice-api',
+      provider: 'github',
+      url: 'https://github.com/alice-gh/alice-api',
+      owner: 'alice-gh',
+      repoName: 'alice-api',
+      visibility: 'private',
+      defaultBranch: 'main',
+      selectedBranch: null,
+      authMethod: 'pat',
+      plainToken: 'github_pat_11AABBCCDDEEFF00112233',
+      autoReviewEnabled: false,
+      slackEnabled: false,
+      ownerUserId: alice.user.id,
+      gitCredentialId: ghData.credential.id,
+      gitUsername: 'alice-gh',
+    });
+    createdRepoId = linkedRepo.id;
+
+    const aliceListRes = await fetch(`${baseUrl}/api/git-credentials`, {
+      headers: { Authorization: `Bearer ${alice.token}` },
+    });
+    assert.equal(aliceListRes.status, 200);
+    const aliceListData = (await aliceListRes.json()) as {
+      credentials: Array<{
+        id: string;
+        linkedRepositories: Array<{ id: string; name: string }>;
+      }>;
+    };
+    const ghListed = aliceListData.credentials.find((c) => c.id === ghData.credential.id);
+    assert.ok(ghListed?.linkedRepositories.some((r) => r.id === linkedRepo.id));
+
+    // 5. Decrypted token resolution works for Alice and blocks Bob
+    const resolvedAlice = getDecryptedUserGitCredentialToken(ghData.credential.id, alice.user.id);
+    assert.equal(resolvedAlice?.token, 'github_pat_11AABBCCDDEEFF00112233');
+    assert.equal(getDecryptedUserGitCredentialToken(ghData.credential.id, bob.user.id), null);
+
+    // 6. Bob sees zero credentials and cannot patch/delete Alice's credentials
+    const bobListRes = await fetch(`${baseUrl}/api/git-credentials`, {
+      headers: { Authorization: `Bearer ${bob.token}` },
+    });
+    assert.equal(bobListRes.status, 200);
+    const bobListData = (await bobListRes.json()) as { credentials: unknown[] };
+    assert.equal(bobListData.credentials.length, 0);
+
+    const bobDeleteRes = await fetch(`${baseUrl}/api/git-credentials/${ghData.credential.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${bob.token}` },
+    });
+    assert.equal(bobDeleteRes.status, 404);
+
+    // 7. Editing linked repo with updated gitUsername & credentialLabel syncs back to Access Tokens section
+    const repoPatchRes = await fetch(`${baseUrl}/api/repositories/${linkedRepo.id}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${alice.token}`,
+      },
+      body: JSON.stringify({
+        credentialId: ghData.credential.id,
+        gitUsername: '@alice-from-popup',
+        credentialLabel: 'Synced From Repo Popup',
+        saveCredential: true,
+      }),
+    });
+    assert.equal(repoPatchRes.status, 200);
+    const syncedGhCred = listUserGitCredentials(alice.user.id, 'github').find(
+      (c) => c.id === ghData.credential.id
+    );
+    assert.equal(syncedGhCred?.gitUsername, 'alice-from-popup');
+    assert.equal(syncedGhCred?.label, 'Synced From Repo Popup');
+
+    // 8. Alice updates label & username directly, then deletes the GitHub credential cleanly
+    const patchRes = await fetch(`${baseUrl}/api/git-credentials/${ghData.credential.id}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${alice.token}`,
+      },
+      body: JSON.stringify({ label: 'Personal GitHub Updated', gitUsername: 'alice-updated' }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patchData = (await patchRes.json()) as {
+      credential: { label: string; gitUsername: string };
+    };
+    assert.equal(patchData.credential.label, 'Personal GitHub Updated');
+    assert.equal(patchData.credential.gitUsername, 'alice-updated');
+
+    const delRes = await fetch(`${baseUrl}/api/git-credentials/${ghData.credential.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${alice.token}` },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(listUserGitCredentials(alice.user.id, 'github').length, 0);
+  } finally {
+    server.close();
+    if (createdRepoId) deleteRepository(createdRepoId);
+    const db = getDb();
+    db.prepare('DELETE FROM users WHERE id IN (?, ?)').run(alice.user.id, bob.user.id);
   }
 });

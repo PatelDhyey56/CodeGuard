@@ -3,13 +3,16 @@ import {
   canUserAccessRepository,
   getCodeReviewDetail,
   getCodeSuggestionById,
+  getDecryptedUserGitCredentialToken,
   getRepositoryById,
   insertCodeSuggestions,
   listCodeReviews,
   listCodeSuggestionsByReview,
   markCodeSuggestionsCommitted,
   updateCodeSuggestion,
+  upsertAutoSavedGitCredential,
 } from '../db/database.js';
+import { verifyGitAccountToken } from '../services/gitProvider.js';
 import { AuthenticatedRequest } from '../middleware/auth.js';
 import {
   buildUpdatedCodeBundle,
@@ -450,7 +453,18 @@ router.post('/:id/suggestions/commit', async (req: Request, res: Response) => {
       branch?: string;
       commitMessage?: string;
       overrideToken?: string;
+      credentialId?: string;
+      saveCredential?: boolean;
+      credentialLabel?: string;
     };
+
+    let resolvedOverrideToken = body.overrideToken?.trim() || undefined;
+    if (!resolvedOverrideToken && body.credentialId && userId) {
+      const saved = getDecryptedUserGitCredentialToken(body.credentialId, userId);
+      if (saved?.token) {
+        resolvedOverrideToken = saved.token;
+      }
+    }
 
     const customFileContents =
       body.customFileContents && typeof body.customFileContents === 'object'
@@ -483,8 +497,45 @@ router.post('/:id/suggestions/commit', async (req: Request, res: Response) => {
       customFileContents,
       branch: body.branch,
       commitMessage: body.commitMessage,
-      overrideToken: body.overrideToken,
+      overrideToken: resolvedOverrideToken,
     });
+
+    if (
+      userId &&
+      body.overrideToken?.trim() &&
+      body.saveCredential &&
+      (auth.repo.provider === 'github' || auth.repo.provider === 'gitlab')
+    ) {
+      try {
+        let verifiedUser: string | null = null;
+        let scopeSummary = 'Write PAT (Commit Fixes)';
+        let hostUrl: string | undefined;
+        try {
+          const check = await verifyGitAccountToken({
+            provider: auth.repo.provider,
+            token: body.overrideToken.trim(),
+          });
+          verifiedUser = check.gitUsername || null;
+          scopeSummary = check.scopeSummary;
+          hostUrl = check.hostUrl;
+        } catch {
+          // Still save token even if /user lookup fails
+        }
+        upsertAutoSavedGitCredential({
+          userId,
+          provider: auth.repo.provider,
+          label: body.credentialLabel?.trim() || `${auth.repo.name} Write Key`,
+          gitUsername: verifiedUser || auth.repo.gitUsername || null,
+          hostUrl,
+          authType: 'pat',
+          plainToken: body.overrideToken.trim(),
+          scopeSummary,
+          lastVerifiedAt: new Date().toISOString(),
+        });
+      } catch {
+        // Non-fatal
+      }
+    }
 
     if (approvedToCommit.length > 0) {
       markCodeSuggestionsCommitted(

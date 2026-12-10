@@ -14,11 +14,16 @@ import {
   DiffFile,
   FindingCategory,
   FindingRecord,
+  GitCredentialLinkedRepoDto,
+  GitCredentialProvider,
+  GitCredentialPublicDto,
+  GitCredentialRecord,
   GitProvider,
   IssueLifecycleSummary,
   IssueTopicStatus,
   MajorProductionChange,
   MdRecommendationItem,
+  PendingPrivateRepoInviteDto,
   ProductionVerdict,
   PublicSettingsDto,
   PublicUserDto,
@@ -33,6 +38,8 @@ import {
   RiskScoringPolicy,
   RuntimeSettings,
   SeverityLevel,
+  ShareAccessStatus,
+  SharePermissionMethod,
   SlackDeliveryStatus,
   SlackNotificationLogRecord,
   StandardKind,
@@ -86,6 +93,8 @@ function initializeSchema(db: DatabaseSync): void {
       local_has_git INTEGER NOT NULL DEFAULT 0,
       local_snapshot_json TEXT NOT NULL DEFAULT 'null',
       owner_user_id TEXT,
+      git_credential_id TEXT,
+      git_username TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -114,6 +123,9 @@ function initializeSchema(db: DatabaseSync): void {
       repository_id TEXT NOT NULL,
       shared_with_user_id TEXT NOT NULL,
       shared_by_user_id TEXT NOT NULL,
+      access_status TEXT NOT NULL DEFAULT 'active',
+      permission_method TEXT NOT NULL DEFAULT 'public',
+      verified_at TEXT,
       created_at TEXT NOT NULL,
       UNIQUE(repository_id, shared_with_user_id),
       FOREIGN KEY (repository_id) REFERENCES repositories(id) ON DELETE CASCADE,
@@ -212,6 +224,24 @@ function initializeSchema(db: DatabaseSync): void {
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS user_git_credentials (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      provider TEXT NOT NULL CHECK(provider IN ('github', 'gitlab')),
+      label TEXT NOT NULL,
+      git_username TEXT NOT NULL DEFAULT '',
+      host_url TEXT NOT NULL,
+      auth_type TEXT NOT NULL CHECK(auth_type IN ('pat', 'oauth')) DEFAULT 'pat',
+      encrypted_token TEXT NOT NULL DEFAULT '',
+      token_fingerprint TEXT NOT NULL DEFAULT '',
+      scope_summary TEXT NOT NULL DEFAULT '',
+      is_default INTEGER NOT NULL DEFAULT 0,
+      last_verified_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
     CREATE TABLE IF NOT EXISTS oauth_states (
       state TEXT PRIMARY KEY,
       provider TEXT NOT NULL,
@@ -303,10 +333,12 @@ function initializeSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_repo_shares_user ON repository_shares(shared_with_user_id);
     CREATE INDEX IF NOT EXISTS idx_standard_shares_user ON coding_standard_shares(shared_with_user_id);
     CREATE INDEX IF NOT EXISTS idx_user_settings_user ON user_settings(user_id);
+    CREATE INDEX IF NOT EXISTS idx_user_git_creds_user ON user_git_credentials(user_id, provider);
     CREATE INDEX IF NOT EXISTS idx_suggestions_review ON code_suggestions(review_id, created_at ASC);
   `);
 
   ensureRepositoriesSchema(db);
+  ensureRepositorySharesSchema(db);
   ensureCodingStandardsSchema(db);
   ensureCodeReviewColumns(db);
   seedDefaultSettings(db);
@@ -346,6 +378,8 @@ function ensureRepositoriesSchema(db: DatabaseSync): void {
           local_has_git INTEGER NOT NULL DEFAULT 0,
           local_snapshot_json TEXT NOT NULL DEFAULT 'null',
           owner_user_id TEXT,
+          git_credential_id TEXT,
+          git_username TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL
         );
@@ -389,7 +423,29 @@ function ensureRepositoriesSchema(db: DatabaseSync): void {
   if (!existing.has('owner_user_id')) {
     db.exec('ALTER TABLE repositories ADD COLUMN owner_user_id TEXT;');
   }
+  if (!existing.has('git_credential_id')) {
+    db.exec('ALTER TABLE repositories ADD COLUMN git_credential_id TEXT;');
+  }
+  if (!existing.has('git_username')) {
+    db.exec('ALTER TABLE repositories ADD COLUMN git_username TEXT;');
+  }
   db.exec('CREATE INDEX IF NOT EXISTS idx_repos_owner ON repositories(owner_user_id);');
+}
+
+function ensureRepositorySharesSchema(db: DatabaseSync): void {
+  const columns = db.prepare('PRAGMA table_info(repository_shares)').all() as Array<{
+    name: string;
+  }>;
+  const existing = new Set(columns.map((c) => c.name));
+  if (!existing.has('access_status')) {
+    db.exec("ALTER TABLE repository_shares ADD COLUMN access_status TEXT NOT NULL DEFAULT 'active';");
+  }
+  if (!existing.has('permission_method')) {
+    db.exec("ALTER TABLE repository_shares ADD COLUMN permission_method TEXT NOT NULL DEFAULT 'public';");
+  }
+  if (!existing.has('verified_at')) {
+    db.exec('ALTER TABLE repository_shares ADD COLUMN verified_at TEXT;');
+  }
 }
 
 function ensureCodingStandardsSchema(db: DatabaseSync): void {
@@ -567,6 +623,27 @@ function buildDefaultSettingsMap(): Map<string, string> {
   ]);
 }
 
+const AI_CREDENTIAL_PROVIDERS: Exclude<AiProviderType, 'builtin'>[] = [
+  'openai',
+  'gemini',
+  'anthropic',
+  'custom',
+];
+
+function parseAiCredentials(
+  raw: string
+): Partial<Record<AiProviderType, string>> {
+  const parsed = safeJsonParse<Record<string, unknown>>(raw || '{}', {});
+  const credentials: Partial<Record<AiProviderType, string>> = {};
+  for (const provider of AI_CREDENTIAL_PROVIDERS) {
+    const encryptedKey = parsed[provider];
+    if (typeof encryptedKey === 'string' && encryptedKey) {
+      credentials[provider] = encryptedKey;
+    }
+  }
+  return credentials;
+}
+
 export function getRuntimeSettings(userId?: string | null): RuntimeSettings {
   const db = getDb();
   const map = buildDefaultSettingsMap();
@@ -584,9 +661,18 @@ export function getRuntimeSettings(userId?: string | null): RuntimeSettings {
     map.set(row.key, row.value);
   }
 
+  const aiProvider = (map.get('aiProvider') as AiProviderType) || 'builtin';
+  const aiCredentialsEncryptedJson = map.get('aiCredentialsEncryptedJson') || '';
+  const aiCredentialsEncrypted = parseAiCredentials(aiCredentialsEncryptedJson);
+  const legacyAiApiKeyEncrypted = map.get('aiApiKeyEncrypted') || '';
+  const aiApiKeyEncrypted =
+    aiCredentialsEncrypted[aiProvider] ||
+    (Object.keys(aiCredentialsEncrypted).length === 0 ? legacyAiApiKeyEncrypted : '');
+
   return {
-    aiProvider: (map.get('aiProvider') as AiProviderType) || 'builtin',
-    aiApiKeyEncrypted: map.get('aiApiKeyEncrypted') || '',
+    aiProvider,
+    aiApiKeyEncrypted,
+    aiCredentialsEncryptedJson,
     aiModel: map.get('aiModel') || 'default',
     aiBaseUrl: map.get('aiBaseUrl') || '',
     slackWebhookUrlEncrypted: map.get('slackWebhookUrlEncrypted') || '',
@@ -619,6 +705,22 @@ export function getPublicSettings(userId?: string | null): PublicSettingsDto {
   const webhookPlain = decryptSecret(s.slackWebhookUrlEncrypted);
   const botTokenPlain = decryptSecret(s.slackBotTokenEncrypted);
   const aiKeyPlain = decryptSecret(s.aiApiKeyEncrypted);
+  const aiCredentials = Object.entries(parseAiCredentials(s.aiCredentialsEncryptedJson))
+    .map(([provider, encryptedKey]) => ({
+      provider: provider as AiProviderType,
+      maskedKey: maskSecret(decryptSecret(encryptedKey)),
+    }))
+    .filter((credential) => Boolean(credential.maskedKey));
+  if (
+    aiCredentials.length === 0 &&
+    aiKeyPlain &&
+    s.aiProvider !== 'builtin'
+  ) {
+    aiCredentials.push({
+      provider: s.aiProvider,
+      maskedKey: maskSecret(aiKeyPlain),
+    });
+  }
   const ghSecretPlain = decryptSecret(s.githubClientSecretEncrypted);
   const glSecretPlain = decryptSecret(s.gitlabClientSecretEncrypted);
 
@@ -627,6 +729,7 @@ export function getPublicSettings(userId?: string | null): PublicSettingsDto {
     aiModel: s.aiModel,
     aiBaseUrl: s.aiBaseUrl,
     hasAiApiKey: Boolean(aiKeyPlain),
+    aiCredentials,
     slackChannelName: s.slackChannelName,
     slackMinSeverity: s.slackMinSeverity,
     slackEnabledGlobal: s.slackEnabledGlobal,
@@ -684,9 +787,29 @@ export function updateSettings(
     }
   };
 
+  const currentSettings = getRuntimeSettings(userId);
+  const nextAiProvider = updates.aiProvider ?? currentSettings.aiProvider;
   if (updates.aiProvider !== undefined) writeSetting('aiProvider', updates.aiProvider);
-  if (updates.aiApiKey !== undefined) {
-    writeSetting('aiApiKeyEncrypted', updates.aiApiKey ? encryptSecret(updates.aiApiKey) : '');
+  if (updates.aiProvider !== undefined || updates.aiApiKey !== undefined) {
+    const credentials = parseAiCredentials(currentSettings.aiCredentialsEncryptedJson);
+    if (
+      Object.keys(credentials).length === 0 &&
+      currentSettings.aiApiKeyEncrypted &&
+      currentSettings.aiProvider !== 'builtin'
+    ) {
+      credentials[currentSettings.aiProvider] = currentSettings.aiApiKeyEncrypted;
+    }
+
+    if (updates.aiApiKey !== undefined && nextAiProvider !== 'builtin') {
+      if (updates.aiApiKey) {
+        credentials[nextAiProvider] = encryptSecret(updates.aiApiKey);
+      } else {
+        delete credentials[nextAiProvider];
+      }
+    }
+
+    writeSetting('aiCredentialsEncryptedJson', JSON.stringify(credentials));
+    writeSetting('aiApiKeyEncrypted', credentials[nextAiProvider] || '');
   }
   if (updates.aiModel !== undefined) writeSetting('aiModel', updates.aiModel);
   if (updates.aiBaseUrl !== undefined) writeSetting('aiBaseUrl', updates.aiBaseUrl);
@@ -773,6 +896,8 @@ function mapRepoRow(row: Record<string, unknown>): RepositoryRecord {
     localHasGit: Boolean(row.local_has_git),
     localSnapshotJson: String(row.local_snapshot_json || 'null'),
     ownerUserId: row.owner_user_id ? String(row.owner_user_id) : null,
+    gitCredentialId: row.git_credential_id ? String(row.git_credential_id) : null,
+    gitUsername: row.git_username ? String(row.git_username) : null,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
@@ -780,7 +905,9 @@ function mapRepoRow(row: Record<string, unknown>): RepositoryRecord {
 
 const VISIBLE_REPO_CLAUSE = `(r.owner_user_id = ? OR (r.provider != 'local' AND EXISTS (
   SELECT 1 FROM repository_shares rs
-  WHERE rs.repository_id = r.id AND rs.shared_with_user_id = ?
+  WHERE rs.repository_id = r.id
+    AND rs.shared_with_user_id = ?
+    AND rs.access_status = 'active'
 )))`;
 
 export function toPublicRepoDto(
@@ -819,6 +946,26 @@ export function toPublicRepoDto(
   const canShare = repo.provider !== 'local' && isOwner;
   const sharedWith = canShare ? listRepositoryShares(repo.id) : [];
 
+  let shareAccessStatus: ShareAccessStatus | null = null;
+  let sharePermissionMethod: SharePermissionMethod | null = null;
+  if (!isOwner && viewerUserId) {
+    const shareRow = db
+      .prepare(
+        `SELECT access_status, permission_method
+         FROM repository_shares
+         WHERE repository_id = ? AND shared_with_user_id = ?
+         LIMIT 1`
+      )
+      .get(repo.id, viewerUserId) as
+      | { access_status?: string; permission_method?: string }
+      | undefined;
+    if (shareRow) {
+      shareAccessStatus =
+        shareRow.access_status === 'pending_verification' ? 'pending_verification' : 'active';
+      sharePermissionMethod = (shareRow.permission_method || 'public') as SharePermissionMethod;
+    }
+  }
+
   const useTopicCounts = Number(stats.lifecycle_count || 0) > 0;
   const { encryptedToken, webhookSecret: _ws, localSnapshotJson: _ls, ...rest } = repo;
   return {
@@ -841,6 +988,8 @@ export function toPublicRepoDto(
     ownerUserCode: ownerUser?.userCode || null,
     ownerDisplayName: ownerUser?.displayName || null,
     canShare,
+    shareAccessStatus,
+    sharePermissionMethod,
     sharedWith,
   };
 }
@@ -894,6 +1043,8 @@ export function createRepository(input: {
   slackChannelOverride?: string | null;
   localHasGit?: boolean;
   ownerUserId?: string | null;
+  gitCredentialId?: string | null;
+  gitUsername?: string | null;
 }): RepositoryRecord {
   const db = getDb();
   const now = new Date().toISOString();
@@ -905,8 +1056,9 @@ export function createRepository(input: {
     `INSERT INTO repositories (
       id, name, provider, url, owner, repo_name, visibility, default_branch, selected_branch,
       auth_method, encrypted_token, token_scope_summary, auto_review_enabled, slack_enabled,
-      slack_channel_override, webhook_secret, last_review_status, local_has_git, owner_user_id, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'never', ?, ?, ?, ?)`
+      slack_channel_override, webhook_secret, last_review_status, local_has_git, owner_user_id,
+      git_credential_id, git_username, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'never', ?, ?, ?, ?, ?, ?)`
   ).run(
     id,
     input.name,
@@ -926,6 +1078,8 @@ export function createRepository(input: {
     webhookSecret,
     input.localHasGit ? 1 : 0,
     input.ownerUserId || null,
+    input.gitCredentialId || null,
+    input.gitUsername || null,
     now,
     now
   );
@@ -954,6 +1108,8 @@ export function updateRepository(
     lastReviewAt: string | null;
     localHasGit: boolean;
     localSnapshotJson: string;
+    gitCredentialId: string | null;
+    gitUsername: string | null;
   }>
 ): RepositoryRecord | null {
   const existing = getRepositoryById(id);
@@ -989,6 +1145,8 @@ export function updateRepository(
       last_review_at = ?,
       local_has_git = ?,
       local_snapshot_json = ?,
+      git_credential_id = ?,
+      git_username = ?,
       updated_at = ?
     WHERE id = ?`
   ).run(
@@ -1036,6 +1194,12 @@ export function updateRepository(
     updates.localSnapshotJson !== undefined
       ? updates.localSnapshotJson
       : existing.localSnapshotJson,
+    updates.gitCredentialId !== undefined
+      ? updates.gitCredentialId
+      : existing.gitCredentialId || null,
+    updates.gitUsername !== undefined
+      ? updates.gitUsername
+      : existing.gitUsername || null,
     now,
     id
   );
@@ -1404,6 +1568,99 @@ export function findCompletedReviewForCommit(
   }
 
   return row ? mapReviewRow(row) : null;
+}
+
+export function findLatestReviewForScope(
+  repositoryId: string,
+  reviewType: ReviewType,
+  branch: string,
+  baseBranch?: string | null,
+  targetBranch?: string | null
+): CodeReviewRecord | null {
+  const db = getDb();
+  let row: Record<string, unknown> | undefined;
+
+  if (reviewType === 'branch_diff' && baseBranch && targetBranch) {
+    row = db
+      .prepare(
+        `SELECT * FROM code_reviews
+         WHERE repository_id = ? AND review_type = 'branch_diff'
+           AND base_branch = ? AND target_branch = ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(repositoryId, baseBranch, targetBranch) as
+      | Record<string, unknown>
+      | undefined;
+  } else {
+    row = db
+      .prepare(
+        `SELECT * FROM code_reviews
+         WHERE repository_id = ? AND review_type = 'commit' AND branch = ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(repositoryId, branch) as Record<string, unknown> | undefined;
+  }
+
+  return row ? mapReviewRow(row) : null;
+}
+
+export function updateCodeReviewSnapshot(
+  reviewId: string,
+  snapshot: {
+    branch: string;
+    baseBranch?: string | null;
+    targetBranch?: string | null;
+    commitsCount?: number;
+    commitSha: string;
+    parentCommitSha: string | null;
+    commitMessage: string;
+    commitAuthor: string;
+    commitAuthorEmail: string | null;
+    committedAt: string;
+    compareUrl: string | null;
+    triggerType: TriggerType;
+  }
+): void {
+  const db = getDb();
+  db.prepare(
+    `UPDATE code_reviews SET
+      branch = ?,
+      base_branch = ?,
+      target_branch = ?,
+      commits_count = ?,
+      commit_sha = ?,
+      parent_commit_sha = ?,
+      commit_message = ?,
+      commit_author = ?,
+      commit_author_email = ?,
+      committed_at = ?,
+      compare_url = ?,
+      status = 'running',
+      trigger_type = ?,
+      error_message = NULL,
+      completed_at = NULL
+    WHERE id = ?`
+  ).run(
+    snapshot.branch,
+    snapshot.baseBranch ?? null,
+    snapshot.targetBranch ?? null,
+    snapshot.commitsCount ?? 1,
+    snapshot.commitSha,
+    snapshot.parentCommitSha,
+    snapshot.commitMessage,
+    snapshot.commitAuthor,
+    snapshot.commitAuthorEmail,
+    snapshot.committedAt,
+    snapshot.compareUrl,
+    snapshot.triggerType,
+    reviewId
+  );
+}
+
+export function resetCodeReviewResults(reviewId: string): void {
+  const db = getDb();
+  db.prepare('DELETE FROM code_suggestions WHERE review_id = ?').run(reviewId);
+  db.prepare('DELETE FROM findings WHERE review_id = ?').run(reviewId);
 }
 
 export function listCodeReviews(filters?: {
@@ -2620,14 +2877,130 @@ export function listRepositoryShares(repositoryId: string): RepositoryShareDto[]
     sharedWithUsername: String(row.target_username),
     sharedWithDisplayName: String(row.target_display_name),
     sharedByUserId: String(row.shared_by_user_id),
+    accessStatus: (
+      row.access_status === 'pending_verification' ? 'pending_verification' : 'active'
+    ) as ShareAccessStatus,
+    permissionMethod: (row.permission_method || 'public') as SharePermissionMethod,
+    verifiedAt: row.verified_at ? String(row.verified_at) : null,
     createdAt: String(row.created_at),
   }));
+}
+
+export function listPendingPrivateRepositoryShares(
+  userId: string
+): PendingPrivateRepoInviteDto[] {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT
+        rs.id AS share_id,
+        rs.created_at AS share_created_at,
+        r.id AS repository_id,
+        r.name AS repository_name,
+        r.provider AS provider,
+        r.url AS url,
+        u.display_name AS owner_display_name,
+        u.user_code AS owner_user_code
+       FROM repository_shares rs
+       JOIN repositories r ON r.id = rs.repository_id
+       LEFT JOIN users u ON u.id = r.owner_user_id
+       WHERE rs.shared_with_user_id = ?
+         AND rs.access_status = 'pending_verification'
+         AND r.provider != 'local'
+       ORDER BY rs.created_at DESC`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+
+  return rows.map((row) => ({
+    shareId: String(row.share_id),
+    repositoryId: String(row.repository_id),
+    repositoryName: String(row.repository_name),
+    provider: row.provider as GitProvider,
+    url: String(row.url),
+    ownerDisplayName: String(row.owner_display_name || 'Owner'),
+    ownerUserCode: String(row.owner_user_code || ''),
+    createdAt: String(row.share_created_at),
+  }));
+}
+
+export function getRepositoryShareForUser(
+  repositoryId: string,
+  userId: string
+): RepositoryShareDto | null {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT
+        rs.*,
+        u.user_code AS target_user_code,
+        u.username AS target_username,
+        u.display_name AS target_display_name
+       FROM repository_shares rs
+       JOIN users u ON u.id = rs.shared_with_user_id
+       WHERE rs.repository_id = ? AND rs.shared_with_user_id = ?
+       LIMIT 1`
+    )
+    .get(repositoryId, userId) as Record<string, unknown> | undefined;
+
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    repositoryId: String(row.repository_id),
+    sharedWithUserId: String(row.shared_with_user_id),
+    sharedWithUserCode: String(row.target_user_code),
+    sharedWithUsername: String(row.target_username),
+    sharedWithDisplayName: String(row.target_display_name),
+    sharedByUserId: String(row.shared_by_user_id),
+    accessStatus: (
+      row.access_status === 'pending_verification' ? 'pending_verification' : 'active'
+    ) as ShareAccessStatus,
+    permissionMethod: (row.permission_method || 'public') as SharePermissionMethod,
+    verifiedAt: row.verified_at ? String(row.verified_at) : null,
+    createdAt: String(row.created_at),
+  };
+}
+
+export function activateRepositorySharePermission(
+  repositoryId: string,
+  userId: string,
+  permissionMethod: SharePermissionMethod = 'recipient_key_verified'
+): RepositoryShareDto | null {
+  const db = getDb();
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE repository_shares
+     SET access_status = 'active', permission_method = ?, verified_at = ?
+     WHERE repository_id = ? AND shared_with_user_id = ?`
+  ).run(permissionMethod, now, repositoryId, userId);
+  return getRepositoryShareForUser(repositoryId, userId);
+}
+
+export function listUserDecryptedTokensForProvider(
+  userId: string,
+  provider: GitCredentialProvider
+): Array<{ id: string; token: string }> {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT id, encrypted_token
+       FROM user_git_credentials
+       WHERE user_id = ? AND provider = ? AND encrypted_token != ''
+       ORDER BY is_default DESC, updated_at DESC`
+    )
+    .all(userId, provider) as Array<{ id: string; encrypted_token: string }>;
+
+  return rows
+    .map((r) => ({ id: r.id, token: decryptSecret(r.encrypted_token) }))
+    .filter((item) => Boolean(item.token));
 }
 
 export function shareRepositoryByUserCode(input: {
   repositoryId: string;
   ownerUserId: string;
   targetUserCode: string;
+  privateShareMode?: 'verify_recipient' | 'owner_granted';
+  allowPrivateAccess?: boolean;
+  preVerified?: boolean;
 }): RepositoryShareDto {
   const db = getDb();
   const repo = getRepositoryById(input.repositoryId);
@@ -2639,6 +3012,31 @@ export function shareRepositoryByUserCode(input: {
   }
   if (repo.provider === 'local') {
     throw new Error('Local files and local repositories are strictly private and cannot be shared.');
+  }
+
+  let accessStatus: ShareAccessStatus = 'active';
+  let permissionMethod: SharePermissionMethod = 'public';
+  let verifiedAt: string | null = new Date().toISOString();
+
+  if (repo.visibility === 'private') {
+    const mode =
+      input.privateShareMode || (input.allowPrivateAccess ? 'owner_granted' : undefined);
+    if (!mode) {
+      throw new Error(
+        'Private repositories cannot be shared openly. Select recipient access verification or explicitly grant private access permission.'
+      );
+    }
+    if (mode === 'owner_granted') {
+      accessStatus = 'active';
+      permissionMethod = 'owner_granted';
+    } else if (input.preVerified) {
+      accessStatus = 'active';
+      permissionMethod = 'recipient_key_verified';
+    } else {
+      accessStatus = 'pending_verification';
+      permissionMethod = 'pending';
+      verifiedAt = null;
+    }
   }
 
   const normalizedCode = input.targetUserCode.trim().toUpperCase();
@@ -2670,9 +3068,20 @@ export function shareRepositoryByUserCode(input: {
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
   db.prepare(
-    `INSERT INTO repository_shares (id, repository_id, shared_with_user_id, shared_by_user_id, created_at)
-     VALUES (?, ?, ?, ?, ?)`
-  ).run(id, repo.id, targetUser.id, input.ownerUserId, now);
+    `INSERT INTO repository_shares (
+      id, repository_id, shared_with_user_id, shared_by_user_id,
+      access_status, permission_method, verified_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    repo.id,
+    targetUser.id,
+    input.ownerUserId,
+    accessStatus,
+    permissionMethod,
+    verifiedAt,
+    now
+  );
 
   return {
     id,
@@ -2682,6 +3091,9 @@ export function shareRepositoryByUserCode(input: {
     sharedWithUsername: targetUser.username,
     sharedWithDisplayName: targetUser.displayName,
     sharedByUserId: input.ownerUserId,
+    accessStatus,
+    permissionMethod,
+    verifiedAt,
     createdAt: now,
   };
 }
@@ -3002,4 +3414,392 @@ export function markCodeSuggestionsCommitted(
     if (rec) updated.push(rec);
   }
   return updated;
+}
+
+function normalizeGitHostUrl(provider: GitCredentialProvider, rawHost?: string): string {
+  const fallback = provider === 'github' ? 'https://github.com' : 'https://gitlab.com';
+  const trimmed = (rawHost || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return fallback;
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) return trimmed;
+  return `https://${trimmed}`;
+}
+
+function computeTokenFingerprint(plainToken: string): string {
+  const trimmed = plainToken.trim();
+  if (!trimmed) return '';
+  return crypto.createHash('sha256').update(trimmed).digest('hex');
+}
+
+function mapGitCredentialRow(row: Record<string, unknown>): GitCredentialRecord {
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    provider: row.provider as GitCredentialProvider,
+    label: String(row.label || ''),
+    gitUsername: String(row.git_username || ''),
+    hostUrl: String(row.host_url || ''),
+    authType: (row.auth_type === 'oauth' ? 'oauth' : 'pat') as 'pat' | 'oauth',
+    encryptedToken: String(row.encrypted_token || ''),
+    tokenFingerprint: String(row.token_fingerprint || ''),
+    scopeSummary: String(row.scope_summary || ''),
+    isDefault: Boolean(row.is_default),
+    lastVerifiedAt: row.last_verified_at ? String(row.last_verified_at) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function toPublicGitCredentialDto(record: GitCredentialRecord): GitCredentialPublicDto {
+  const db = getDb();
+  const plainToken = decryptSecret(record.encryptedToken);
+  const linkedRows = db
+    .prepare(
+      `SELECT id, name, url, visibility
+       FROM repositories
+       WHERE owner_user_id = ? AND provider = ? AND (
+         git_credential_id = ?
+         OR (? != '' AND LOWER(COALESCE(git_username, '')) = LOWER(?))
+         OR (? != '' AND LOWER(owner) = LOWER(?))
+       )
+       ORDER BY created_at DESC`
+    )
+    .all(
+      record.userId,
+      record.provider,
+      record.id,
+      record.gitUsername,
+      record.gitUsername,
+      record.gitUsername,
+      record.gitUsername
+    ) as Array<Record<string, unknown>>;
+
+  const linkedRepositories: GitCredentialLinkedRepoDto[] = linkedRows.map((r) => ({
+    id: String(r.id),
+    name: String(r.name),
+    url: String(r.url),
+    visibility: r.visibility as GitCredentialLinkedRepoDto['visibility'],
+  }));
+
+  return {
+    id: record.id,
+    userId: record.userId,
+    provider: record.provider,
+    label: record.label,
+    gitUsername: record.gitUsername,
+    hostUrl: record.hostUrl,
+    authType: record.authType,
+    maskedToken: plainToken ? maskSecret(plainToken) : '',
+    hasToken: Boolean(plainToken),
+    scopeSummary: record.scopeSummary,
+    isDefault: record.isDefault,
+    lastVerifiedAt: record.lastVerifiedAt,
+    linkedRepositories,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
+export function listUserGitCredentials(
+  userId: string,
+  provider?: GitCredentialProvider
+): GitCredentialPublicDto[] {
+  const db = getDb();
+  const rows = provider
+    ? (db
+        .prepare(
+          `SELECT * FROM user_git_credentials
+           WHERE user_id = ? AND provider = ?
+           ORDER BY is_default DESC, updated_at DESC`
+        )
+        .all(userId, provider) as Array<Record<string, unknown>>)
+    : (db
+        .prepare(
+          `SELECT * FROM user_git_credentials
+           WHERE user_id = ?
+           ORDER BY is_default DESC, updated_at DESC`
+        )
+        .all(userId) as Array<Record<string, unknown>>);
+
+  return rows.map((row) => toPublicGitCredentialDto(mapGitCredentialRow(row)));
+}
+
+export function getUserGitCredentialById(id: string): GitCredentialRecord | null {
+  const db = getDb();
+  const row = db
+    .prepare('SELECT * FROM user_git_credentials WHERE id = ?')
+    .get(id) as Record<string, unknown> | undefined;
+  return row ? mapGitCredentialRow(row) : null;
+}
+
+export function getDecryptedUserGitCredentialToken(
+  id: string,
+  userId: string
+): { token: string; credential: GitCredentialRecord } | null {
+  const record = getUserGitCredentialById(id);
+  if (!record || record.userId !== userId) return null;
+  return {
+    token: decryptSecret(record.encryptedToken),
+    credential: record,
+  };
+}
+
+function clearDefaultForProvider(
+  userId: string,
+  provider: GitCredentialProvider,
+  exceptId?: string
+): void {
+  const db = getDb();
+  if (exceptId) {
+    db.prepare(
+      'UPDATE user_git_credentials SET is_default = 0 WHERE user_id = ? AND provider = ? AND id != ?'
+    ).run(userId, provider, exceptId);
+  } else {
+    db.prepare(
+      'UPDATE user_git_credentials SET is_default = 0 WHERE user_id = ? AND provider = ?'
+    ).run(userId, provider);
+  }
+}
+
+export function createUserGitCredential(input: {
+  userId: string;
+  provider: GitCredentialProvider;
+  label?: string;
+  gitUsername?: string;
+  hostUrl?: string;
+  authType?: 'pat' | 'oauth';
+  plainToken?: string | null;
+  scopeSummary?: string;
+  isDefault?: boolean;
+  lastVerifiedAt?: string | null;
+}): GitCredentialPublicDto {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const plainToken = (input.plainToken || '').trim();
+  const gitUsername = (input.gitUsername || '').trim().replace(/^@+/, '');
+  if (!plainToken && !gitUsername) {
+    throw new Error('Provide at least a GitHub/GitLab username or an access token/key.');
+  }
+
+  const hostUrl = normalizeGitHostUrl(input.provider, input.hostUrl);
+  const authType = input.authType === 'oauth' ? 'oauth' : 'pat';
+  const defaultLabel =
+    (input.label || '').trim() ||
+    (gitUsername
+      ? `${input.provider === 'github' ? 'GitHub' : 'GitLab'} (@${gitUsername})`
+      : `${input.provider === 'github' ? 'GitHub' : 'GitLab'} Key`);
+
+  const hasExistingForProvider = Boolean(
+    db
+      .prepare('SELECT 1 AS has_one FROM user_git_credentials WHERE user_id = ? AND provider = ? LIMIT 1')
+      .get(input.userId, input.provider)
+  );
+  const shouldBeDefault = input.isDefault !== undefined ? input.isDefault : !hasExistingForProvider;
+
+  const id = crypto.randomUUID();
+  if (shouldBeDefault) {
+    clearDefaultForProvider(input.userId, input.provider);
+  }
+
+  db.prepare(
+    `INSERT INTO user_git_credentials (
+      id, user_id, provider, label, git_username, host_url, auth_type,
+      encrypted_token, token_fingerprint, scope_summary, is_default, last_verified_at,
+      created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    input.userId,
+    input.provider,
+    defaultLabel,
+    gitUsername,
+    hostUrl,
+    authType,
+    plainToken ? encryptSecret(plainToken) : '',
+    plainToken ? computeTokenFingerprint(plainToken) : '',
+    (input.scopeSummary || '').trim() || (plainToken ? 'Saved Token' : 'Username Only (No Key)'),
+    shouldBeDefault ? 1 : 0,
+    input.lastVerifiedAt ?? null,
+    now,
+    now
+  );
+
+  return toPublicGitCredentialDto(getUserGitCredentialById(id)!);
+}
+
+export function updateUserGitCredential(
+  id: string,
+  userId: string,
+  updates: Partial<{
+    label: string;
+    gitUsername: string;
+    hostUrl: string;
+    authType: 'pat' | 'oauth';
+    plainToken: string;
+    scopeSummary: string;
+    isDefault: boolean;
+    lastVerifiedAt: string | null;
+  }>
+): GitCredentialPublicDto | null {
+  const existing = getUserGitCredentialById(id);
+  if (!existing || existing.userId !== userId) return null;
+
+  const db = getDb();
+  const now = new Date().toISOString();
+  const nextPlain =
+    updates.plainToken !== undefined ? updates.plainToken.trim() : undefined;
+  const nextEncrypted =
+    nextPlain !== undefined
+      ? nextPlain
+        ? encryptSecret(nextPlain)
+        : ''
+      : existing.encryptedToken;
+  const nextFingerprint =
+    nextPlain !== undefined
+      ? nextPlain
+        ? computeTokenFingerprint(nextPlain)
+        : ''
+      : existing.tokenFingerprint;
+  const nextUsername =
+    updates.gitUsername !== undefined
+      ? updates.gitUsername.trim().replace(/^@+/, '')
+      : existing.gitUsername;
+  const nextHost =
+    updates.hostUrl !== undefined
+      ? normalizeGitHostUrl(existing.provider, updates.hostUrl)
+      : existing.hostUrl;
+  const nextLabel =
+    updates.label !== undefined ? updates.label.trim() || existing.label : existing.label;
+
+  if (updates.isDefault) {
+    clearDefaultForProvider(userId, existing.provider, id);
+  }
+
+  db.prepare(
+    `UPDATE user_git_credentials SET
+      label = ?,
+      git_username = ?,
+      host_url = ?,
+      auth_type = ?,
+      encrypted_token = ?,
+      token_fingerprint = ?,
+      scope_summary = ?,
+      is_default = ?,
+      last_verified_at = ?,
+      updated_at = ?
+     WHERE id = ? AND user_id = ?`
+  ).run(
+    nextLabel,
+    nextUsername,
+    nextHost,
+    updates.authType ?? existing.authType,
+    nextEncrypted,
+    nextFingerprint,
+    updates.scopeSummary !== undefined ? updates.scopeSummary : existing.scopeSummary,
+    updates.isDefault !== undefined ? (updates.isDefault ? 1 : 0) : existing.isDefault ? 1 : 0,
+    updates.lastVerifiedAt !== undefined ? updates.lastVerifiedAt : existing.lastVerifiedAt,
+    now,
+    id,
+    userId
+  );
+
+  return toPublicGitCredentialDto(getUserGitCredentialById(id)!);
+}
+
+export function setDefaultUserGitCredential(
+  userId: string,
+  id: string
+): GitCredentialPublicDto | null {
+  return updateUserGitCredential(id, userId, { isDefault: true });
+}
+
+export function deleteUserGitCredential(userId: string, id: string): boolean {
+  const existing = getUserGitCredentialById(id);
+  if (!existing || existing.userId !== userId) return false;
+  const db = getDb();
+  db.prepare('UPDATE repositories SET git_credential_id = NULL WHERE git_credential_id = ?').run(id);
+  const res = db
+    .prepare('DELETE FROM user_git_credentials WHERE id = ? AND user_id = ?')
+    .run(id, userId);
+
+  if (existing.isDefault) {
+    const nextRow = db
+      .prepare(
+        `SELECT id FROM user_git_credentials
+         WHERE user_id = ? AND provider = ?
+         ORDER BY updated_at DESC LIMIT 1`
+      )
+      .get(userId, existing.provider) as { id?: string } | undefined;
+    if (nextRow?.id) {
+      db.prepare('UPDATE user_git_credentials SET is_default = 1 WHERE id = ?').run(nextRow.id);
+    }
+  }
+
+  return Number(res.changes || 0) > 0;
+}
+
+export function upsertAutoSavedGitCredential(input: {
+  userId: string;
+  provider: GitCredentialProvider;
+  label?: string;
+  gitUsername?: string | null;
+  hostUrl?: string;
+  authType?: 'pat' | 'oauth';
+  plainToken?: string | null;
+  scopeSummary?: string | null;
+  lastVerifiedAt?: string | null;
+}): GitCredentialPublicDto | null {
+  const plainToken = (input.plainToken || '').trim();
+  const gitUsername = (input.gitUsername || '').trim().replace(/^@+/, '');
+  if (!plainToken && !gitUsername) return null;
+
+  const db = getDb();
+  const hostUrl = normalizeGitHostUrl(input.provider, input.hostUrl);
+  const fingerprint = plainToken ? computeTokenFingerprint(plainToken) : '';
+
+  let existingRow: Record<string, unknown> | undefined;
+  if (fingerprint) {
+    existingRow = db
+      .prepare(
+        `SELECT * FROM user_git_credentials
+         WHERE user_id = ? AND provider = ? AND token_fingerprint = ?
+         LIMIT 1`
+      )
+      .get(input.userId, input.provider, fingerprint) as Record<string, unknown> | undefined;
+  }
+  if (!existingRow && gitUsername) {
+    existingRow = db
+      .prepare(
+        `SELECT * FROM user_git_credentials
+         WHERE user_id = ? AND provider = ? AND host_url = ? AND LOWER(git_username) = LOWER(?)
+         LIMIT 1`
+      )
+      .get(input.userId, input.provider, hostUrl, gitUsername) as
+      | Record<string, unknown>
+      | undefined;
+  }
+
+  if (existingRow) {
+    const existing = mapGitCredentialRow(existingRow);
+    return updateUserGitCredential(existing.id, input.userId, {
+      label: input.label?.trim() || existing.label,
+      gitUsername: gitUsername || existing.gitUsername,
+      hostUrl,
+      authType: input.authType ?? existing.authType,
+      ...(plainToken ? { plainToken } : {}),
+      scopeSummary: input.scopeSummary?.trim() || existing.scopeSummary,
+      lastVerifiedAt: input.lastVerifiedAt ?? existing.lastVerifiedAt,
+    });
+  }
+
+  return createUserGitCredential({
+    userId: input.userId,
+    provider: input.provider,
+    label: input.label,
+    gitUsername,
+    hostUrl,
+    authType: input.authType,
+    plainToken: plainToken || null,
+    scopeSummary: input.scopeSummary || undefined,
+    lastVerifiedAt: input.lastVerifiedAt ?? null,
+  });
 }
