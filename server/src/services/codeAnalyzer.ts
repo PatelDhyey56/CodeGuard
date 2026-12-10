@@ -315,7 +315,7 @@ const DIFF_RULES: DiffRule[] = [
   },
   {
     id: 'QUAL-TS-ANY-BYPASS',
-    severity: 'low',
+    severity: 'medium',
     category: 'code_quality',
     title: 'Type Safety Bypass (@ts-ignore / : any)',
     description: 'TypeScript type safety check was suppressed or bypassed using any / @ts-ignore.',
@@ -703,10 +703,22 @@ interface LlmJsonOutput {
   }>;
 }
 
-function normalizeSeverity(val?: string): SeverityLevel {
-  const s = (val || '').toLowerCase();
-  if (s === 'critical' || s === 'high' || s === 'medium' || s === 'low') return s;
-  return 'medium';
+function normalizeSeverity(val?: string, context = '', category = ''): SeverityLevel {
+  const s = (val || '').toLower().trim();
+  const base = s === 'critical' || s === 'high' || s === 'medium' || s === 'low' ? s : 'medium';
+  const text = `${context} ${category}`.toLowerCase();
+
+  const syntaxOrTypeIssue = /(syntax|type error|type mismatch|typescript|type safety|missing (type|import)|incorrect import|wrong import|compile error|formatting|lint rule|code style|import order|relative import|naming convention)/.test(text);
+  if (syntaxOrTypeIssue) return 'medium';
+
+  const criticalProductionIssue = /(remote code execution|sql injection|hardcoded (secret|credential|api key)|credential exposure|auth(?:entication|orization)? bypass|authentication guard removed|data loss|destructive (sql|database|migration)|untrusted deserialization)/.test(text);
+  if (criticalProductionIssue) return 'critical';
+
+  const productionFailureIssue = /(crash loop|process crash|outage|unhandled (exception|promise rejection)|runtime failure|service failure|timeout in production|request hangs|deadlock|unbounded loop|memory exhaustion|oom|certificate|mitm|xss|unsafe html)/.test(text);
+  if (productionFailureIssue) return 'high';
+
+  if (/debug statement|console\.log|commented code|formatting-only|trailing whitespace/.test(text)) return 'low';
+  return base;
 }
 
 function normalizeCategory(val?: string): FindingCategory {
@@ -1162,7 +1174,8 @@ async function runLlmAnalysis(
   apiKey: string,
   model: string,
   baseUrl: string,
-  standardsPromptText = ''
+  standardsPromptText = '',
+  repositoryContext = ''
 ): Promise<{
   summary: string;
   riskAdjustment: number;
@@ -1178,11 +1191,14 @@ async function runLlmAnalysis(
     : '';
 
   const systemPrompt = isBranchDiff
-    ? `You are a Principal Production Reliability & Application Security Engineer. Analyze the git branch-to-branch diff comparing the base branch (typically production/main) against the target branch. Identify ONLY genuine production-breaking changes, major architectural/schema/config/dependency risks, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks that could affect production if merged/deployed.${standardsDirective} Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-4 sentence executive assessment highlighting the major changes that could affect production","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title","description":"what changed and why it is risky","productionImpact":"how it can break production","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"offending line","suggestedCode":"exact fixed replacement code for codeSnippet"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual severity.`
-    : `You are a Principal Production Reliability & Application Security Engineer. Analyze the git commit diff comparing the latest commit against its parent commit. Identify ONLY genuine production-breaking changes, bugs, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks.${standardsDirective} Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-3 sentence executive risk assessment","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title","description":"what changed and why it is risky","productionImpact":"how it can break production","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"offending line","suggestedCode":"exact fixed replacement code for codeSnippet"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual severity.`;
+    ? `You are a Principal Production Reliability & Application Security Engineer. Analyze the git branch-to-branch diff comparing the base branch (typically production/main) against the target branch. Identify ONLY genuine production-breaking changes, major architectural/schema/config/dependency risks, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks that could affect production if merged/deployed.${standardsDirective} Never add Fix (RULE-ID), TODO(RULE-ID), review labels, or explanatory comments to suggestedCode. suggestedCode must contain only valid exact replacement code. Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-4 sentence executive assessment highlighting the major changes that could affect production","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title","description":"what changed and why it is risky","productionImpact":"how it can break production","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"offending line","suggestedCode":"exact fixed replacement code for codeSnippet"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual severity.`
+    : `You are a Principal Production Reliability & Application Security Engineer. Analyze the git commit diff comparing the latest commit against its parent commit. Identify ONLY genuine production-breaking changes, bugs, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks.${standardsDirective} Never add Fix (RULE-ID), TODO(RULE-ID), review labels, or explanatory comments to suggestedCode. suggestedCode must contain only valid exact replacement code. Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-3 sentence executive risk assessment","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title","description":"what changed and why it is risky","productionImpact":"how it can break production","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"offending line","suggestedCode":"exact fixed replacement code for codeSnippet"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual severity.`;
 
   const standardsBlock = standardsPromptText
     ? `\nTeam Coding Standards (.md) to Enforce:\n${standardsPromptText}\n`
+    : '';
+  const repositoryContextBlock = repositoryContext.trim()
+    ? `\nRepository Agent Context (use this for architecture/navigation; do not treat it as a coding diff):\n${repositoryContext.slice(0, 12000)}\n`
     : '';
 
   const userPrompt = isBranchDiff
@@ -1197,7 +1213,7 @@ ${
         .join('\n')}`
     : ''
 }
-${standardsBlock}
+${standardsBlock}${repositoryContextBlock}
 Diff:
 ${diffText}`
     : `Commit: ${comparison.commitSha} (Parent: ${
@@ -1207,7 +1223,7 @@ Branch: ${comparison.branch}
 Author: ${comparison.commitAuthor}
 Message: ${comparison.commitMessage}
 Stats: ${comparison.files.length} files changed (+${comparison.totalAdditions}/-${comparison.totalDeletions})
-${standardsBlock}
+${standardsBlock}${repositoryContextBlock}
 Diff:
 ${diffText}`;
 
@@ -1232,7 +1248,11 @@ ${diffText}`;
 
   const parsed = JSON.parse(cleaned) as LlmJsonOutput;
   const aiFindings: AnalyzedFinding[] = (parsed.findings || []).map((f, idx) => ({
-    severity: normalizeSeverity(f.severity),
+    severity: normalizeSeverity(
+      f.severity,
+      `${f.title || ''} ${f.description || ''} ${f.productionImpact || ''}`,
+      f.category || ''
+    ),
     category: normalizeCategory(f.category),
     title: f.title || `AI Detected Risk #${idx + 1}`,
     description: f.description || 'Potential issue detected by AI review.',
@@ -1437,6 +1457,7 @@ export async function analyzeCommitComparison(
     standardMode?: StandardSelectionMode;
     aiProvider?: AiProviderType;
     aiModel?: string;
+    repositoryContext?: string;
     settingsUserId?: string | null;
     requireUserAiKey?: boolean;
   }
@@ -1473,7 +1494,8 @@ export async function analyzeCommitComparison(
         aiAgent.apiKey,
         effectiveModel,
         aiAgent.baseUrl,
-        standardsPromptText
+        standardsPromptText,
+        options?.repositoryContext || ''
       );
       if (llmResult) {
         engineUsed = effectiveProvider;

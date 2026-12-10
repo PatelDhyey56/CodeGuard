@@ -23,12 +23,19 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
     setErrorMsg(null);
     try {
       if (mode === 'login') {
-        const res = await api.login({ identifier, password });
-        setAuthToken(res.token);
+        const normalizedIdentifier = identifier.trim().replace(/^@+/, '');
+        if (!normalizedIdentifier) {
+          throw new Error('Enter your username or 10-character User ID.');
+        }
+        const res = await api.login({ identifier: normalizedIdentifier, password });
+        if (!setAuthToken(res.token)) {
+          throw new Error('Sign-in succeeded, but your browser blocked session storage. Enable cookies/site storage and try again.');
+        }
         onAuthenticated(res.user);
       } else {
+        const normalizedUsername = username.trim().replace(/^@+/, '').toLowerCase();
         const res = await api.registerProfile({
-          username,
+          username: normalizedUsername,
           displayName: displayName || username,
           password,
         });

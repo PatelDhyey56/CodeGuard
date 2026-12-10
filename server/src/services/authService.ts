@@ -38,12 +38,16 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   const parts = storedHash.split(':');
   if (parts.length !== 2) return false;
   const [salt, expectedHex] = parts;
-  if (!salt || !expectedHex) return false;
+  if (!salt || !expectedHex || !/^([0-9a-fA-F]{128})$/.test(expectedHex)) return false;
 
-  const actualBuf = crypto.scryptSync(password, salt, 64);
-  const expectedBuf = Buffer.from(expectedHex, 'hex');
-  if (actualBuf.length !== expectedBuf.length) return false;
-  return crypto.timingSafeEqual(actualBuf, expectedBuf);
+  try {
+    const actualBuf = crypto.scryptSync(password, salt, 64);
+    const expectedBuf = Buffer.from(expectedHex, 'hex');
+    if (actualBuf.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(actualBuf, expectedBuf);
+  } catch {
+    return false;
+  }
 }
 
 export function hashSessionToken(token: string): string {
@@ -105,7 +109,7 @@ export function loginUser(input: {
   identifier: string;
   password: string;
 }): { user: PublicUserDto; token: string } {
-  const identifier = input.identifier.trim();
+  const identifier = input.identifier.trim().replace(/^@+/, '').toLowerCase();
   if (!identifier || !input.password) {
     throw new Error('Username / 10-char User ID and password are required.');
   }

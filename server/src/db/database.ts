@@ -92,6 +92,9 @@ function initializeSchema(db: DatabaseSync): void {
       last_review_at TEXT,
       local_has_git INTEGER NOT NULL DEFAULT 0,
       local_snapshot_json TEXT NOT NULL DEFAULT 'null',
+      repository_context_markdown TEXT NOT NULL DEFAULT '',
+      repository_context_updated_at TEXT,
+      repository_context_source_sha TEXT,
       owner_user_id TEXT,
       git_credential_id TEXT,
       git_username TEXT,
@@ -377,6 +380,9 @@ function ensureRepositoriesSchema(db: DatabaseSync): void {
           last_review_at TEXT,
           local_has_git INTEGER NOT NULL DEFAULT 0,
           local_snapshot_json TEXT NOT NULL DEFAULT 'null',
+          repository_context_markdown TEXT NOT NULL DEFAULT '',
+          repository_context_updated_at TEXT,
+          repository_context_source_sha TEXT,
           owner_user_id TEXT,
           git_credential_id TEXT,
           git_username TEXT,
@@ -419,6 +425,15 @@ function ensureRepositoriesSchema(db: DatabaseSync): void {
   }
   if (!existing.has('local_snapshot_json')) {
     db.exec("ALTER TABLE repositories ADD COLUMN local_snapshot_json TEXT NOT NULL DEFAULT 'null';");
+  }
+  if (!existing.has('repository_context_markdown')) {
+    db.exec("ALTER TABLE repositories ADD COLUMN repository_context_markdown TEXT NOT NULL DEFAULT '';" );
+  }
+  if (!existing.has('repository_context_updated_at')) {
+    db.exec('ALTER TABLE repositories ADD COLUMN repository_context_updated_at TEXT;');
+  }
+  if (!existing.has('repository_context_source_sha')) {
+    db.exec('ALTER TABLE repositories ADD COLUMN repository_context_source_sha TEXT;');
   }
   if (!existing.has('owner_user_id')) {
     db.exec('ALTER TABLE repositories ADD COLUMN owner_user_id TEXT;');
@@ -977,6 +992,9 @@ function mapRepoRow(row: Record<string, unknown>): RepositoryRecord {
     lastReviewAt: row.last_review_at ? String(row.last_review_at) : null,
     localHasGit: Boolean(row.local_has_git),
     localSnapshotJson: String(row.local_snapshot_json || 'null'),
+    repositoryContextMarkdown: String(row.repository_context_markdown || ''),
+    repositoryContextUpdatedAt: row.repository_context_updated_at ? String(row.repository_context_updated_at) : null,
+    repositoryContextSourceSha: row.repository_context_source_sha ? String(row.repository_context_source_sha) : null,
     ownerUserId: row.owner_user_id ? String(row.owner_user_id) : null,
     gitCredentialId: row.git_credential_id ? String(row.git_credential_id) : null,
     gitUsername: row.git_username ? String(row.git_username) : null,
@@ -1190,6 +1208,9 @@ export function updateRepository(
     lastReviewAt: string | null;
     localHasGit: boolean;
     localSnapshotJson: string;
+    repositoryContextMarkdown: string;
+    repositoryContextUpdatedAt: string | null;
+    repositoryContextSourceSha: string | null;
     gitCredentialId: string | null;
     gitUsername: string | null;
   }>
@@ -1227,6 +1248,9 @@ export function updateRepository(
       last_review_at = ?,
       local_has_git = ?,
       local_snapshot_json = ?,
+      repository_context_markdown = ?,
+      repository_context_updated_at = ?,
+      repository_context_source_sha = ?,
       git_credential_id = ?,
       git_username = ?,
       updated_at = ?
@@ -1276,6 +1300,15 @@ export function updateRepository(
     updates.localSnapshotJson !== undefined
       ? updates.localSnapshotJson
       : existing.localSnapshotJson,
+    updates.repositoryContextMarkdown !== undefined
+      ? updates.repositoryContextMarkdown
+      : existing.repositoryContextMarkdown,
+    updates.repositoryContextUpdatedAt !== undefined
+      ? updates.repositoryContextUpdatedAt
+      : existing.repositoryContextUpdatedAt,
+    updates.repositoryContextSourceSha !== undefined
+      ? updates.repositoryContextSourceSha
+      : existing.repositoryContextSourceSha,
     updates.gitCredentialId !== undefined
       ? updates.gitCredentialId
       : existing.gitCredentialId || null,

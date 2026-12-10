@@ -199,6 +199,9 @@ export interface Repository {
   lastReviewStatus: 'never' | 'completed' | 'failed' | 'running';
   lastReviewAt: string | null;
   localHasGit: boolean;
+  repositoryContextMarkdown: string;
+  repositoryContextUpdatedAt: string | null;
+  repositoryContextSourceSha: string | null;
   totalReviews: number;
   openCriticalCount: number;
   openHighCount: number;

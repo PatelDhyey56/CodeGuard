@@ -38,6 +38,7 @@ import {
   runBranchComparisonReview,
   runRepositoryReview,
 } from '../services/reviewOrchestrator.js';
+import { refreshRepositoryContext } from '../services/repositoryContextService.js';
 import {
   AiProviderType,
   AuthMethod,
@@ -283,7 +284,8 @@ router.post('/', async (req: Request, res: Response) => {
       gitUsername: resolvedGitUsername,
     });
 
-    const refreshed = getRepositoryById(created.id) || created;
+    const createdRepo = getRepositoryById(created.id) || created;
+    const refreshed = await refreshRepositoryContext(createdRepo).catch(() => createdRepo);
     res.status(201).json({
       repository: toPublicRepoDto(refreshed, userId || undefined),
       initialReview: null,
@@ -342,7 +344,8 @@ router.post('/upload-local', async (req: Request, res: Response) => {
       ownerUserId: userId,
     });
 
-    const refreshed = getRepositoryById(created.id) || created;
+    const createdRepo = getRepositoryById(created.id) || created;
+    const refreshed = await refreshRepositoryContext(createdRepo).catch(() => createdRepo);
     res.status(201).json({
       repository: toPublicRepoDto(refreshed, userId || undefined),
       initialReview: null,
@@ -410,8 +413,9 @@ router.post('/:id/upload-local', async (req: Request, res: Response) => {
       ...(body.resetSnapshot ? { localSnapshotJson: 'null' } : {}),
     });
 
+    const refreshed = await refreshRepositoryContext(updated!).catch(() => updated!);
     res.json({
-      repository: toPublicRepoDto(updated!, userId),
+      repository: toPublicRepoDto(refreshed, userId),
       review: null,
       writtenCount,
     });
@@ -990,6 +994,28 @@ router.get('/:id/issue-topics', (req: Request, res: Response) => {
   }
 });
 
+router.post('/:id/context/refresh', async (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id);
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    const repo = getRepositoryById(id);
+    if (!repo) {
+      res.status(404).json({ error: 'Repository not found.' });
+      return;
+    }
+    if (userId && !canUserAccessRepository(userId, id)) {
+      res.status(403).json({ error: 'Access denied for this repository.' });
+      return;
+    }
+    const refreshed = await refreshRepositoryContext(repo);
+    res.json({ repository: toPublicRepoDto(refreshed, userId) });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to refresh repository agent context.',
+    });
+  }
+});
+
 router.get('/:id/issues-overview', (req: Request, res: Response) => {
   try {
     const id = String(req.params.id);
@@ -1062,6 +1088,56 @@ router.post('/:id/issue-topics/:topicId/resolve', (req: Request, res: Response) 
   } catch (err) {
     res.status(400).json({
       error: err instanceof Error ? err.message : 'Failed to mark issue topic as solved.',
+    });
+  }
+});
+
+router.post('/:id/pull-and-review', async (req: Request, res: Response) => {
+  try {
+    const repoId = String(req.params.id);
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    const repo = getRepositoryById(repoId);
+    if (!repo) {
+      res.status(404).json({ error: 'Repository not found.' });
+      return;
+    }
+    if (repo.provider === 'local') {
+      res.status(400).json({ error: 'Pull & Review is available only for GitHub and GitLab repositories.' });
+      return;
+    }
+    if (userId && !canUserAccessRepository(userId, repoId)) {
+      res.status(403).json({ error: 'Access denied for this repository.' });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      branch?: string;
+      standardMode?: StandardSelectionMode;
+      standardIds?: string[];
+      mdFolderPath?: string;
+      aiProvider?: AiProviderType;
+      aiModel?: string;
+    };
+
+    const review = await runRepositoryReview(repoId, 'manual', {
+      branchOverride: body.branch ? String(body.branch) : undefined,
+      standardMode: body.standardMode,
+      standardIds: body.standardIds,
+      mdFolderPath: body.mdFolderPath,
+      aiProvider: body.aiProvider,
+      aiModel: body.aiModel,
+      viewerUserId: userId,
+      forceRecheck: true,
+    });
+
+    const refreshed = getRepositoryById(repoId);
+    res.json({
+      review,
+      repository: refreshed ? toPublicRepoDto(refreshed, userId) : toPublicRepoDto(repo, userId),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to pull and review repository.',
     });
   }
 });

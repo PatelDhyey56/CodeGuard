@@ -60,6 +60,7 @@ import {
   updateUserReviewMemoryOnReview,
 } from './reviewMemoryService.js';
 import { sendReviewToSlack } from './slackService.js';
+import { refreshRepositoryContext } from './repositoryContextService.js';
 
 const activeRepoJobs = new Set<string>();
 const activeBranchCompareJobs = new Set<string>();
@@ -264,6 +265,7 @@ export async function runRepositoryReview(
     aiProvider?: AiProviderType;
     aiModel?: string;
     viewerUserId?: string;
+    forceRecheck?: boolean;
   }
 ): Promise<CodeReviewDetailDto | null> {
   if (activeRepoJobs.has(repositoryId)) {
@@ -303,6 +305,11 @@ export async function runRepositoryReview(
       comparison = await fetchLatestCommitComparison(repo, branch);
     }
 
+    const contextRepo = await refreshRepositoryContext(repo, branch).catch((err) => {
+      logger.warn('Could not refresh repository agent context', { repositoryId: repo.id, error: String(err) });
+      return repo;
+    });
+
     if (
       options?.skipIfAlreadyReviewedSha &&
       repo.lastCheckedCommitSha === comparison.commitSha
@@ -318,7 +325,7 @@ export async function runRepositoryReview(
       branch: comparison.branch,
       commitSha: comparison.commitSha,
     });
-    if (duplicateReview) {
+    if (duplicateReview && !options?.forceRecheck) {
       updateRepository(repo.id, {
         lastCheckedCommitSha: comparison.commitSha,
         lastReviewStatus: 'completed',
@@ -355,6 +362,7 @@ export async function runRepositoryReview(
       standardMode,
       aiProvider: resolvedAi.provider,
       aiModel: options?.aiModel,
+      repositoryContext: contextRepo.repositoryContextMarkdown,
       settingsUserId: aiKeyUserId,
       requireUserAiKey: true,
     });
@@ -555,6 +563,7 @@ export async function runBranchComparisonReview(
     aiProvider?: AiProviderType;
     aiModel?: string;
     viewerUserId?: string;
+    forceRecheck?: boolean;
   }
 ): Promise<CodeReviewDetailDto> {
   const base = baseBranch.trim();
@@ -588,6 +597,10 @@ export async function runBranchComparisonReview(
     const standardsUserId = options?.viewerUserId || repo.ownerUserId || null;
     const settings = getRuntimeSettings(settingsOwnerUserId);
     const comparison = await fetchBranchComparison(repo, base, target);
+    const contextRepo = await refreshRepositoryContext(repo, target).catch((err) => {
+      logger.warn('Could not refresh branch repository agent context', { repositoryId: repo.id, error: String(err) });
+      return repo;
+    });
 
     const scopeKey = buildScopeKey('branch_diff', comparison.branch, base, target);
     const duplicateReview = checkDuplicateCommitAttempt({
@@ -598,7 +611,7 @@ export async function runBranchComparisonReview(
       targetBranch: target,
       commitSha: comparison.commitSha,
     });
-    if (duplicateReview) {
+    if (duplicateReview && !options?.forceRecheck) {
       logger.info('Deduplicated branch comparison: issues already raised for this commit', {
         repositoryId: repo.id,
         reviewId: duplicateReview.id,
@@ -635,6 +648,7 @@ export async function runBranchComparisonReview(
       standardMode: standardModeBranch,
       aiProvider: resolvedAi.provider,
       aiModel: options?.aiModel,
+      repositoryContext: contextRepo.repositoryContextMarkdown,
       settingsUserId: aiKeyUserId,
       requireUserAiKey: true,
     });

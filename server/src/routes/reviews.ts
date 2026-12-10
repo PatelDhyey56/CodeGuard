@@ -164,6 +164,7 @@ router.post('/:id/rerun', async (req: Request, res: Response) => {
               aiProvider: body.aiProvider,
               aiModel: body.aiModel,
               viewerUserId: userId,
+              forceRecheck: true,
             }
           )
         : await runRepositoryReview(existing.repositoryId, 'manual', {
@@ -174,6 +175,7 @@ router.post('/:id/rerun', async (req: Request, res: Response) => {
             aiProvider: body.aiProvider,
             aiModel: body.aiModel,
             viewerUserId: userId,
+            forceRecheck: true,
           });
     res.json({ review });
   } catch (err) {

@@ -216,6 +216,9 @@ export interface RepositoryRecord {
   lastReviewAt: string | null;
   localHasGit: boolean;
   localSnapshotJson: string;
+  repositoryContextMarkdown: string;
+  repositoryContextUpdatedAt: string | null;
+  repositoryContextSourceSha: string | null;
   ownerUserId: string | null;
   gitCredentialId?: string | null;
   gitUsername?: string | null;

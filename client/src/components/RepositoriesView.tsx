@@ -195,6 +195,39 @@ export function RepositoriesView({
     }
   }
 
+  async function handlePullAndReview(repo: Repository) {
+    if (!guardUserAiKeyForReview(settings, popup, onOpenAiSettings)) return;
+    setAnalyzingRepoId(repo.id);
+    setActionMsg(null);
+    try {
+      const checkPayload = resolveCheckPayload(globalCheckSelection);
+      const { review } = await api.pullAndReviewRepository(repo.id, checkPayload);
+      if (!review) {
+        setActionMsg({ type: 'warning', text: `${repo.name}: Pull completed, but no review was returned.` });
+      } else {
+        setActionMsg({
+          type: hasUnfixedRaisedIssues(review) ? 'warning' : 'ok',
+          text: review.issueLifecycle?.deduplicated
+            ? `${repo.name}: ${review.issueLifecycle.message}`
+            : `${repo.name}: Pulled latest code and found ${review.issueLifecycle?.newTopics.length || 0} new issue(s).`,
+        });
+        if (hasUnfixedRaisedIssues(review)) {
+          showUnfixedRaisedIssuesPopup({ popup, review, repoName: repo.name, onInspectIssues: () => onInspectReview(review.id) });
+        } else {
+          onInspectReview(review.id);
+        }
+      }
+      onRefresh();
+    } catch (err) {
+      setActionMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Pull and review failed.',
+      });
+    } finally {
+      setAnalyzingRepoId(null);
+    }
+  }
+
   async function handleAnalyzeNow(repo: Repository) {
     if (!guardUserAiKeyForReview(settings, popup, onOpenAiSettings)) return;
     setAnalyzingRepoId(repo.id);
@@ -706,6 +739,7 @@ export function RepositoriesView({
               copiedWebhookRepoId={copiedId}
               gitCredentials={gitCredentials}
               onAnalyzeNow={handleAnalyzeNow}
+              onPullAndReview={handlePullAndReview}
               onOpenLogs={(repoId) => {
                 setInitialRepoSection('past_logs');
                 onOpenRepoIssues(repoId, null);

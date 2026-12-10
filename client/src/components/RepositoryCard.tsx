@@ -8,6 +8,7 @@ import {
   FolderOpen,
   GitBranch,
   GitCompare,
+  GitPullRequest,
   KeyRound,
   Lock,
   Play,
@@ -28,6 +29,7 @@ interface RepositoryCardProps {
   copiedWebhookRepoId: string | null;
   gitCredentials: GitCredential[];
   onAnalyzeNow: (repo: Repository) => void;
+  onPullAndReview?: (repo: Repository) => void;
   onOpenLogs: (repoId: string) => void;
   onOpenCompare: (repoId: string) => void;
   onOpenShare: (repoId: string) => void;
@@ -47,6 +49,7 @@ export function RepositoryCard({
   copiedWebhookRepoId,
   gitCredentials,
   onAnalyzeNow,
+  onPullAndReview,
   onOpenLogs,
   onOpenCompare,
   onOpenShare,
@@ -148,7 +151,7 @@ export function RepositoryCard({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+        <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0 max-w-full">
           {!isLocalFolder && repo.isOwner !== false && (
             <button
               type="button"
@@ -245,8 +248,8 @@ export function RepositoryCard({
         </div>
       </div>
 
-      {/* Clear 3-Button Action Row */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+      {/* Repository Action Row */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
         <button
           type="button"
           onClick={() => onAnalyzeNow(repo)}
@@ -257,10 +260,22 @@ export function RepositoryCard({
           {isRunning ? 'Checking...' : isLocalFolder ? 'Scan Folder' : 'Check Latest Code'}
         </button>
 
+        {!isLocalFolder && onPullAndReview && (
+          <button
+            type="button"
+            onClick={() => onPullAndReview(repo)}
+            disabled={isRunning}
+            className="inline-flex min-w-0 items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl bg-cyan-600/90 hover:bg-cyan-500 text-white text-xs font-semibold transition-colors disabled:opacity-50"
+          >
+            {isRunning ? <RefreshCw className="w-4 h-4 animate-spin shrink-0" /> : <GitPullRequest className="w-4 h-4 shrink-0" />}
+            <span className="truncate">Pull &amp; Review</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => onOpenLogs(repo.id)}
-          className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl bg-slate-950/80 hover:bg-indigo-950/40 border border-indigo-500/40 text-indigo-100 text-xs font-semibold transition-colors"
+          className="inline-flex min-w-0 items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl bg-slate-950/80 hover:bg-indigo-950/40 border border-indigo-500/40 text-indigo-100 text-xs font-semibold transition-colors"
         >
           <Eye className="w-4 h-4 text-indigo-300" />
           See Logs &amp; Fix
@@ -274,7 +289,7 @@ export function RepositoryCard({
         <button
           type="button"
           onClick={() => onOpenCompare(repo.id)}
-          className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl bg-slate-950/80 hover:bg-emerald-950/35 border border-emerald-500/40 text-emerald-100 text-xs font-semibold transition-colors"
+          className="inline-flex min-w-0 items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl bg-slate-950/80 hover:bg-emerald-950/35 border border-emerald-500/40 text-emerald-100 text-xs font-semibold transition-colors"
         >
           <GitCompare className="w-4 h-4 text-emerald-300" />
           {isNonGitLocal ? 'Compare Folders' : 'Compare & Branches'}

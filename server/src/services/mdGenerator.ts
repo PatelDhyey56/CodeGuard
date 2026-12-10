@@ -419,6 +419,18 @@ function buildFallbackMarkdown(params: {
     ...rotatedAnti.map((item) => `- ${item.guidance}`),
     focusBlock,
     customBlock,
+    `## Severity Classification Rules`,
+    `- Critical: exploitability or irreversible impact such as RCE, SQL injection, credential exposure, authentication bypass, or destructive data loss.`,
+    `- High: confirmed runtime, outage, crash-loop, deadlock, data corruption, or production availability failure.`,
+    `- Medium: syntax, TypeScript/type mismatch, wrong import or export, compile warning that blocks build, lint violation, or maintainability issue.`,
+    `- Low: debug output, formatting-only cleanup, or local style/documentation noise without runtime impact.`,
+    `- Do not assign every forbidden pattern the highest severity. Use evidence and production impact to choose the correct level.`,
+    ``,
+    `## Code Change Output Rules`,
+    `- Never insert review labels or explanatory source comments such as Fix (RULE-ID), TODO(RULE-ID), or MD-RULE banners into application code.`,
+    `- Suggestions must replace only the offending line or expression with valid code; keep indentation and surrounding syntax intact.`,
+    `- Put review explanations in the review/recommendation field, never by prepending comments to source code.`,
+    ``,
     `## Pre-Merge Verification Checklist`,
     ...checklists.map((item) => `- ${item}`),
     ``,
@@ -484,6 +496,7 @@ export async function generateAiCodingStandard(
           'You are a Principal Staff Engineer writing concise, high-signal coding standard .md files for automated PR and repository code reviews.',
           'Generate FRESH, specific, actionable production rules in clean Markdown.',
           'Include a section titled "## Forbidden Patterns" where every bullet uses "Never use `token`" or "Avoid `token`" with the exact forbidden token wrapped in backticks so static analyzers can extract automated rules.',
+          'Include "## Severity Classification Rules" and "## Code Change Output Rules". Severity must distinguish critical/high production failures from medium syntax/type/import issues and low debug/style issues. Never add Fix (RULE-ID), TODO(RULE-ID), or review-label comments to source code; suggestedCode must contain only a valid exact replacement or a minimal syntactic edit.',
           'Return ONLY Markdown content.',
         ].join(' ');
 
@@ -495,7 +508,7 @@ export async function generateAiCodingStandard(
           customAdvice.length > 0
             ? `Incorporate team custom recommendations:\n- ${customAdvice.join('\n- ')}`
             : '',
-          'Organize into clear sections: Architecture & Reliability, Security & Production Guardrails, Forbidden Patterns (with backticked `Never use` / `Avoid` tokens), and Pre-Merge Checklist.',
+          'Organize into clear sections: Architecture & Reliability, Security & Production Guardrails, Forbidden Patterns (with backticked `Never use` / `Avoid` tokens), Code Change Output Rules, and Pre-Merge Checklist.',
           'Keep it crisp (20-40 lines). Do not repeat boilerplate verbatim across revisions.',
         ]
           .filter(Boolean)

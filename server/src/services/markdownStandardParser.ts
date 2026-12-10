@@ -88,6 +88,12 @@ function escapeRegExp(str: string): string {
 
 function inferSeverityFromLine(line: string, token: string): SeverityLevel {
   const lower = `${line} ${token}`.toLowerCase();
+
+  if (
+    /(syntax|type error|type mismatch|typescript|missing (type|import)|incorrect import|wrong import|compile error|formatting|lint rule|code style|import order|naming convention)/.test(lower)
+  ) {
+    return 'medium';
+  }
   if (
     /(secret|credential|password|sql\s*injection|eval\(|new function|drop\s+table|rce|vulnerability|auth|bypass|rejectunauthorized)/.test(
       lower
@@ -102,7 +108,7 @@ function inferSeverityFromLine(line: string, token: string): SeverityLevel {
   ) {
     return 'high';
   }
-  if (/(avoid|do\s+not|don't|disallow|\bno\b)/.test(lower)) {
+  if (/(avoid|do\s+not|don't|disallow|\bno\b|debug statement|console\.log)/.test(lower)) {
     return 'medium';
   }
   return 'low';

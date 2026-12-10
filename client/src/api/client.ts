@@ -40,15 +40,16 @@ export function getAuthToken(): string | null {
   }
 }
 
-export function setAuthToken(token: string | null): void {
+export function setAuthToken(token: string | null): boolean {
   try {
     if (token) {
       localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
     } else {
       localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
     }
+    return true;
   } catch {
-    // ignore storage errors in restricted environments
+    return false;
   }
 }
 
@@ -239,6 +240,26 @@ export const api = {
 
   fetchBranches(id: string) {
     return request<{ branches: string[] }>(`/api/repositories/${id}/branches`);
+  },
+
+  pullAndReviewRepository(
+    id: string,
+    options?: {
+      branch?: string;
+      standardMode?: StandardSelectionMode;
+      standardIds?: string[];
+      mdFolderPath?: string;
+      aiProvider?: AiProviderType;
+      aiModel?: string;
+    }
+  ) {
+    return request<{ review: CodeReviewDetail | null; repository: Repository }>(
+      `/api/repositories/${id}/pull-and-review`,
+      {
+        method: 'POST',
+        body: JSON.stringify(options || {}),
+      }
+    );
   },
 
   analyzeRepository(
@@ -725,6 +746,13 @@ export const api = {
       {
         method: 'DELETE',
       }
+    );
+  },
+
+  refreshRepositoryContext(repositoryId: string) {
+    return request<{ repository: Repository }>(
+      `/api/repositories/${repositoryId}/context/refresh`,
+      { method: 'POST' }
     );
   },
 

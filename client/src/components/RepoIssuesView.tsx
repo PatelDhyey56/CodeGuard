@@ -665,7 +665,7 @@ export function RepoIssuesView({
                   onSelectReview(null);
                 }}
                 aria-label="Select repository"
-                className="px-3.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white focus:outline-none focus:border-indigo-500 max-w-xs sm:max-w-sm"
+                className="w-full sm:w-auto max-w-full sm:max-w-sm px-3.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white focus:outline-none focus:border-indigo-500"
               >
                 {repositories.map((repo) => (
                   <option key={repo.id} value={repo.id}>
@@ -979,7 +979,7 @@ export function RepoIssuesView({
       {workspaceSection === 'past_logs' && (
         <div className="space-y-4">
           {/* Sub-navigation inside Past Raised Logs */}
-          <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-2 flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"

@@ -84,15 +84,15 @@ function transformLineForRule(
 
     case 'QUAL-DEBUG-LEFTOVER': {
       if (/\bdebugger\s*;?$/.test(trimmed)) {
-        return `${indent}// Removed debugger statement`;
+        return '';
       }
       if (/pdb\.set_trace\s*\(\)/.test(trimmed)) {
-        return `${indent}# Removed pdb.set_trace()`;
+        return '';
       }
       if (/console\.log\s*\(/.test(trimmed)) {
         return originalLine.replace(/console\.log\s*\(/g, 'logger.info(');
       }
-      return `${indent}// Removed debug statement: ${trimmed}`;
+      return '';
     }
 
     case 'QUAL-TS-ANY-BYPASS':
@@ -115,7 +115,7 @@ function transformLineForRule(
       if (/yaml\.load\s*\(/.test(trimmed)) {
         return originalLine.replace(/yaml\.load\s*\(/g, 'yaml.safe_load(');
       }
-      return `${indent}// TODO(security): Replace dynamic execution — ${recommendation}\n${indent}${trimmed}`;
+      return originalLine;
     }
 
     case 'SEC-SECRET-KEY': {
@@ -131,7 +131,7 @@ function transformLineForRule(
             .toUpperCase() || 'APP_SECRET';
         return `${assignMatch[1]}process.env.${keyName} || ''${assignMatch[3]}`;
       }
-      return `${indent}// Load credential from environment variable instead of hardcoding\n${originalLine}`;
+      return originalLine;
     }
 
     case 'SEC-SQL-INJECTION': {
@@ -149,7 +149,7 @@ function transformLineForRule(
           `'${parameterized}', [${params.join(', ')}]`
         );
       }
-      return `${indent}// Use parameterized SQL bindings (? / $1) instead of concatenation\n${originalLine}`;
+      return originalLine;
     }
 
     case 'SEC-XSS-HTML': {
@@ -166,7 +166,7 @@ function transformLineForRule(
         return originalLine.replace(/\.innerHTML\s*=/g, '.textContent =');
       }
       if (/document\.write\s*\(/.test(trimmed)) {
-        return `${indent}// Avoid document.write(); use safe DOM textContent updates`;
+        return originalLine;
       }
       return originalLine;
     }
@@ -236,7 +236,7 @@ function transformLineForRule(
           return originalLine.replace(/:\s*any\b/g, ': unknown');
         }
       }
-      return `${indent}// Fix (${ruleId}): ${recommendation}\n${originalLine}`;
+      return originalLine;
     }
   }
 }
