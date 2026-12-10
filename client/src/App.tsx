@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   Check,
   Copy,
+  Cpu,
   FolderGit2,
   GitPullRequest,
   KeyRound,
@@ -15,13 +16,20 @@ import {
 } from 'lucide-react';
 import { api, getAuthToken, setAuthToken, setUnauthorizedHandler } from './api/client';
 import { AuthView } from './components/AuthView';
+import { hasConfiguredUserAiKey } from './components/CheckOptionsBar';
 import { DashboardView } from './components/DashboardView';
 import { FullScreenVsCodePage } from './components/FullScreenVsCodePage';
 import { RepoOnboardingModal } from './components/RepoOnboardingModal';
 import { RepositoriesView } from './components/RepositoriesView';
 import { ReviewsAndSlackView } from './components/ReviewsAndSlackView';
 import { SettingsSectionTab, SettingsView } from './components/SettingsView';
-import { clearVsCodeTabParams, getVsCodeTabParams } from './utils/vscodeLauncher';
+import { usePopup } from './context/PopupContext';
+import { copyTextToClipboard } from './utils/clipboard';
+import {
+  clearVsCodeTabParams,
+  getVsCodeTabParams,
+  subscribeReviewUpdatesAcrossTabs,
+} from './utils/vscodeLauncher';
 import {
   AuthUser,
   CodeReviewListItem,
@@ -39,6 +47,7 @@ import {
 type ActiveTab = 'dashboard' | 'repositories' | 'reviews' | 'settings';
 
 export function App() {
+  const popup = usePopup();
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const [settingsSubTab, setSettingsSubTab] = useState<'general' | SettingsSectionTab>('general');
   const [dateRange, setDateRange] = useState<DateRangePreset>('30d');
@@ -171,6 +180,13 @@ export function App() {
     }
   }, [currentUser, loadAll]);
 
+  useEffect(() => {
+    if (!currentUser || vsCodeTab.reviewId) return;
+    return subscribeReviewUpdatesAcrossTabs(() => {
+      void loadAll();
+    });
+  }, [currentUser, vsCodeTab.reviewId, loadAll]);
+
   const openRepoIssuesPage = useCallback(
     (repoId: string, reviewId: string | null = null) => {
       setSelectedIssuesRepoId(repoId);
@@ -234,11 +250,26 @@ export function App() {
     resetSessionState();
   }
 
-  function handleCopyUserCode() {
+  async function handleCopyUserCode() {
     if (!currentUser?.userCode) return;
-    navigator.clipboard?.writeText(currentUser.userCode);
-    setCopiedUserCode(true);
-    setTimeout(() => setCopiedUserCode(false), 2400);
+    const copied = await copyTextToClipboard(currentUser.userCode);
+    if (copied) {
+      setCopiedUserCode(true);
+      popup.showToast({
+        tone: 'success',
+        title: 'User ID Copied',
+        message: `Your 10-character User ID (${currentUser.userCode}) has been copied to clipboard.`,
+        durationMs: 3000,
+      });
+      setTimeout(() => setCopiedUserCode(false), 2400);
+    } else {
+      popup.showToast({
+        tone: 'warning',
+        title: 'Copy Manually',
+        message: `Clipboard permission blocked. Copy your 10-character User ID: ${currentUser.userCode}`,
+        durationMs: 5000,
+      });
+    }
   }
 
   async function handleSeedSample() {
@@ -467,19 +498,48 @@ export function App() {
                 <KeyRound className="w-3.5 h-3.5 text-emerald-400" />
                 Git Accounts &amp; Keys
               </span>
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-semibold bg-slate-800 text-indigo-300">
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-indigo-300">
                 {gitCredentials.length}
               </span>
             </button>
-          </div>
-
-          <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1 text-xs">
-            <div className="text-slate-400">Active Analyzer</div>
-            <div className="font-semibold text-indigo-300 uppercase truncate">
-              {settings?.aiProvider === 'builtin'
-                ? 'Built-In Risk Engine'
-                : `${settings?.aiProvider || 'builtin'} (${settings?.aiModel || ''})`}
-            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSettingsSubTab('ai');
+                setActiveTab('settings');
+              }}
+              title="View and manage your saved AI agent provider keys"
+              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg border text-[11px] transition-colors ${
+                hasConfiguredUserAiKey(settings)
+                  ? 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-200'
+                  : 'bg-amber-950/35 hover:bg-amber-950/55 border-amber-500/40 text-amber-200'
+              }`}
+            >
+              <span className="inline-flex items-center gap-1.5 min-w-0">
+                <Cpu
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    hasConfiguredUserAiKey(settings) ? 'text-indigo-400' : 'text-amber-400'
+                  }`}
+                />
+                <span className="truncate">
+                  AI Agent Keys
+                  {hasConfiguredUserAiKey(settings) && settings?.aiProvider
+                    ? ` · ${settings.aiProvider}`
+                    : ''}
+                </span>
+              </span>
+              <span
+                className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
+                  hasConfiguredUserAiKey(settings)
+                    ? 'bg-slate-800 text-indigo-300'
+                    : 'bg-amber-500/15 text-amber-300'
+                }`}
+              >
+                {hasConfiguredUserAiKey(settings)
+                  ? settings?.aiCredentials?.length || 0
+                  : 'Add'}
+              </span>
+            </button>
           </div>
 
           <button
@@ -597,6 +657,10 @@ export function App() {
               }}
               onNavigateStandards={() => {
                 setSettingsSubTab('standards');
+                setActiveTab('settings');
+              }}
+              onOpenAiSettings={() => {
+                setSettingsSubTab('ai');
                 setActiveTab('settings');
               }}
               onOpenRepoIssues={(repoId, reviewId) =>

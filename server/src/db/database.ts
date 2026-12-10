@@ -564,8 +564,8 @@ function sanitizeRiskPolicy(raw: Partial<RiskScoringPolicy>): RiskScoringPolicy 
 function seedDefaultSettings(db: DatabaseSync): void {
   const now = new Date().toISOString();
   const defaults: Record<string, string> = {
-    aiProvider: envConfig.aiProvider,
-    aiApiKeyEncrypted: envConfig.aiApiKey ? encryptSecret(envConfig.aiApiKey) : '',
+    aiProvider: 'openai',
+    aiApiKeyEncrypted: '',
     aiModel: envConfig.aiModel,
     aiBaseUrl: envConfig.aiBaseUrl,
     slackWebhookUrlEncrypted: envConfig.slackWebhookUrl
@@ -602,8 +602,8 @@ function seedDefaultSettings(db: DatabaseSync): void {
 
 function buildDefaultSettingsMap(): Map<string, string> {
   return new Map<string, string>([
-    ['aiProvider', envConfig.aiProvider],
-    ['aiApiKeyEncrypted', envConfig.aiApiKey ? encryptSecret(envConfig.aiApiKey) : ''],
+    ['aiProvider', 'openai'],
+    ['aiApiKeyEncrypted', ''],
     ['aiModel', envConfig.aiModel],
     ['aiBaseUrl', envConfig.aiBaseUrl],
     ['slackWebhookUrlEncrypted', envConfig.slackWebhookUrl ? encryptSecret(envConfig.slackWebhookUrl) : ''],
@@ -661,7 +661,7 @@ export function getRuntimeSettings(userId?: string | null): RuntimeSettings {
     map.set(row.key, row.value);
   }
 
-  const aiProvider = (map.get('aiProvider') as AiProviderType) || 'builtin';
+  const aiProvider = (map.get('aiProvider') as AiProviderType) || 'openai';
   const aiCredentialsEncryptedJson = map.get('aiCredentialsEncryptedJson') || '';
   const aiCredentialsEncrypted = parseAiCredentials(aiCredentialsEncryptedJson);
   const legacyAiApiKeyEncrypted = map.get('aiApiKeyEncrypted') || '';
@@ -748,6 +748,87 @@ export function getPublicSettings(userId?: string | null): PublicSettingsDto {
   };
 }
 
+export function normalizeAiApiKey(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^Bearer\s+/i, '')
+    .replace(/^['"]+|['"]+$/g, '')
+    .trim();
+}
+
+export function resolveUserAiAgentConfig(
+  userId?: string | null,
+  preferredProvider?: AiProviderType
+): {
+  provider: AiProviderType;
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+} {
+  const settings = getRuntimeSettings(userId);
+  const credentials = parseAiCredentials(settings.aiCredentialsEncryptedJson);
+
+  if (preferredProvider === 'builtin') {
+    return {
+      provider: 'builtin',
+      apiKey: '',
+      baseUrl: settings.aiBaseUrl,
+      model: settings.aiModel,
+    };
+  }
+
+  let targetProvider: AiProviderType = preferredProvider || settings.aiProvider;
+  if (!preferredProvider && targetProvider === 'builtin') {
+    const firstSaved = AI_CREDENTIAL_PROVIDERS.find((p) => Boolean(credentials[p]));
+    if (firstSaved) {
+      targetProvider = firstSaved;
+    }
+  }
+
+  let encryptedKey = '';
+  if (targetProvider !== 'builtin') {
+    encryptedKey =
+      credentials[targetProvider] ||
+      (settings.aiProvider === targetProvider ? settings.aiApiKeyEncrypted : '');
+  }
+
+  const apiKey = encryptedKey ? normalizeAiApiKey(decryptSecret(encryptedKey)) : '';
+  return {
+    provider: targetProvider,
+    apiKey,
+    baseUrl: settings.aiBaseUrl,
+    model: settings.aiModel,
+  };
+}
+
+export function requireConfiguredUserAiAgent(
+  userId?: string | null,
+  preferredProvider?: AiProviderType
+): {
+  provider: Exclude<AiProviderType, 'builtin'>;
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+} {
+  if (preferredProvider === 'builtin') {
+    throw new Error(
+      'Local built-in analyzer is disabled. Please configure and use your own AI agent API key (OpenAI, Gemini, Anthropic, or Custom) in Settings -> AI Engine before reviewing code.'
+    );
+  }
+  const resolved = resolveUserAiAgentConfig(userId, preferredProvider);
+  if (resolved.provider === 'builtin' || !resolved.apiKey) {
+    throw new Error(
+      'AI agent API key required: Please add your own AI agent key in Settings -> AI Engine before reviewing code.'
+    );
+  }
+  return {
+    provider: resolved.provider,
+    apiKey: resolved.apiKey,
+    baseUrl: resolved.baseUrl,
+    model: resolved.model,
+  };
+}
+
 export function updateSettings(
   updates: {
     aiProvider?: AiProviderType;
@@ -801,8 +882,9 @@ export function updateSettings(
     }
 
     if (updates.aiApiKey !== undefined && nextAiProvider !== 'builtin') {
-      if (updates.aiApiKey) {
-        credentials[nextAiProvider] = encryptSecret(updates.aiApiKey);
+      const cleanedKey = normalizeAiApiKey(updates.aiApiKey);
+      if (cleanedKey) {
+        credentials[nextAiProvider] = encryptSecret(cleanedKey);
       } else {
         delete credentials[nextAiProvider];
       }
@@ -1395,6 +1477,44 @@ export function updateReviewIssueLifecycle(
      SET issue_lifecycle_json = ?
      WHERE id = ?`
   ).run(JSON.stringify(issueLifecycle), reviewId);
+}
+
+export function updateReviewAfterFixes(
+  reviewId: string,
+  data: {
+    riskScore: number;
+    productionVerdict: ProductionVerdict;
+    criticalCount: number;
+    highCount: number;
+    mediumCount: number;
+    lowCount: number;
+    summary: string;
+    issueLifecycle: IssueLifecycleSummary;
+  }
+): void {
+  const db = getDb();
+  db.prepare(
+    `UPDATE code_reviews SET
+      risk_score = ?,
+      production_verdict = ?,
+      critical_count = ?,
+      high_count = ?,
+      medium_count = ?,
+      low_count = ?,
+      summary = ?,
+      issue_lifecycle_json = ?
+    WHERE id = ?`
+  ).run(
+    data.riskScore,
+    data.productionVerdict,
+    data.criticalCount,
+    data.highCount,
+    data.mediumCount,
+    data.lowCount,
+    data.summary,
+    JSON.stringify(data.issueLifecycle),
+    reviewId
+  );
 }
 
 export function insertFindings(

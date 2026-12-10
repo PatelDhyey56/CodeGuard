@@ -46,7 +46,10 @@ import {
   Repository,
   SuggestionStatus,
 } from '../types';
-import { openWebVsCodeTab } from '../utils/vscodeLauncher';
+import {
+  notifyReviewUpdatedAcrossTabs,
+  openWebVsCodeTab,
+} from '../utils/vscodeLauncher';
 import { SeverityBadge } from './Badges';
 
 interface WebVsCodeReviewPanelProps {
@@ -263,12 +266,47 @@ export function WebVsCodeReviewPanel({
     url?: string | null;
   } | null>(null);
 
+  const workbenchRootRef = useRef<HTMLDivElement | null>(null);
+  const suggestionsScrollRef = useRef<HTMLDivElement | null>(null);
   const origPaneRef = useRef<HTMLDivElement | null>(null);
   const liveTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const liveGutterRef = useRef<HTMLDivElement | null>(null);
   const isSyncingScrollRef = useRef<boolean>(false);
   const paletteInputRef = useRef<HTMLInputElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
+  const lastAppliedFocusRef = useRef<string | null>(null);
+
+  const captureScrollPositions = useCallback(() => {
+    const innerTop = suggestionsScrollRef.current?.scrollTop ?? null;
+    const winX = typeof window !== 'undefined' ? window.scrollX : 0;
+    const winY = typeof window !== 'undefined' ? window.scrollY : 0;
+    const ancestorScrolls: Array<{ el: HTMLElement; top: number }> = [];
+    let curr = workbenchRootRef.current?.parentElement || null;
+    while (curr) {
+      if (curr.scrollHeight > curr.clientHeight) {
+        ancestorScrolls.push({ el: curr, top: curr.scrollTop });
+      }
+      curr = curr.parentElement;
+    }
+
+    return () => {
+      const apply = () => {
+        if (suggestionsScrollRef.current !== null && innerTop !== null) {
+          suggestionsScrollRef.current.scrollTop = innerTop;
+        }
+        for (const item of ancestorScrolls) {
+          item.el.scrollTop = item.top;
+        }
+        if (typeof window !== 'undefined' && (window.scrollX !== winX || window.scrollY !== winY)) {
+          window.scrollTo(winX, winY);
+        }
+      };
+      requestAnimationFrame(() => {
+        apply();
+        requestAnimationFrame(apply);
+      });
+    };
+  }, []);
 
   const isOwner = ownerFlag;
   const repoLabel = repository?.name || review.repositoryName || 'Workspace';
@@ -301,6 +339,9 @@ export function WebVsCodeReviewPanel({
     setBanner(null);
     setEditingId(null);
     setCustomFileContents({});
+    lastAppliedFocusRef.current = null;
+    setOpenTabs([]);
+    setSelectedFile(focusFilePath || '');
 
     let cancelled = false;
     setLoading(true);
@@ -326,6 +367,12 @@ export function WebVsCodeReviewPanel({
       cancelled = true;
     };
   }, [review.id]);
+
+  useEffect(() => {
+    setSuggestions((prev) =>
+      prev === review.suggestions ? prev : review.suggestions || []
+    );
+  }, [review.suggestions]);
 
   // All files in review (suggested + diffFiles)
   const filesSummary = useMemo(() => {
@@ -398,23 +445,17 @@ export function WebVsCodeReviewPanel({
   }, []);
 
   useEffect(() => {
-    if (repoProvider === 'local') {
-      setSavedGitCreds([]);
-      return;
+    if (focusFilePath && focusFilePath !== lastAppliedFocusRef.current) {
+      lastAppliedFocusRef.current = focusFilePath;
+      selectFileTab(focusFilePath);
     }
-    api
-      .listGitCredentials(repoProvider as GitCredentialProvider)
-      .then((res) => setSavedGitCreds(res.credentials))
-      .catch(() => setSavedGitCreds([]));
-  }, [repoProvider]);
+  }, [focusFilePath, selectFileTab]);
 
   useEffect(() => {
-    if (focusFilePath) {
-      selectFileTab(focusFilePath);
-    } else if (activeFilePath && openTabs.length === 0) {
+    if (activeFilePath && openTabs.length === 0) {
       setOpenTabs([activeFilePath]);
     }
-  }, [focusFilePath, activeFilePath, openTabs.length, selectFileTab]);
+  }, [activeFilePath, openTabs.length]);
 
   const desktopVsCodeUri = useMemo(() => {
     if (
@@ -446,27 +487,20 @@ export function WebVsCodeReviewPanel({
   );
 
   useEffect(() => {
-    if (repoProvider === 'local') {
-      setSavedGitCreds([]);
-      return;
-    }
-    api
-      .listGitCredentials(repoProvider as GitCredentialProvider)
-      .then((res) => setSavedGitCreds(res.credentials))
-      .catch(() => setSavedGitCreds([]));
-  }, [repoProvider]);
-
-  useEffect(() => {
     if (!activeFilePath) {
       setFilePreview(null);
       return;
     }
     let cancelled = false;
-    setLoadingFilePreview(true);
+    const isSameFile = filePreview?.filePath === activeFilePath;
+    if (!isSameFile) {
+      setLoadingFilePreview(true);
+    }
     api
       .getReviewFileContent(review.id, activeFilePath, commitBranch)
       .then((res) => {
         if (cancelled) return;
+        const restoreScroll = isSameFile ? captureScrollPositions() : null;
         setFilePreview({
           filePath: res.filePath,
           originalContent: res.originalContent,
@@ -474,9 +508,10 @@ export function WebVsCodeReviewPanel({
           fromDiffFallback: res.fromDiffFallback,
           suggestionLineMap: res.suggestionLineMap,
         });
+        restoreScroll?.();
       })
       .catch(() => {
-        if (!cancelled) setFilePreview(null);
+        if (!cancelled && !isSameFile) setFilePreview(null);
       })
       .finally(() => {
         if (!cancelled) setLoadingFilePreview(false);
@@ -485,7 +520,7 @@ export function WebVsCodeReviewPanel({
     return () => {
       cancelled = true;
     };
-  }, [review.id, activeFilePath, commitBranch, suggestionsSignature]);
+  }, [review.id, activeFilePath, commitBranch, suggestionsSignature, captureScrollPositions]);
 
   const currentEditableText = useMemo(() => {
     if (!activeFilePath) return '';
@@ -519,6 +554,15 @@ export function WebVsCodeReviewPanel({
     return { pending, approved, rejected, committed };
   }, [suggestions]);
 
+  const approvableCount = counts.pending + counts.rejected;
+  const rejectableCount = counts.pending + counts.approved;
+  const activeFileApprovableCount = activeFileSuggestions.filter(
+    (s) => s.status === 'pending' || s.status === 'rejected'
+  ).length;
+  const activeFileRejectableCount = activeFileSuggestions.filter(
+    (s) => s.status === 'pending' || s.status === 'approved'
+  ).length;
+
   const readyToCommitCount = Math.max(
     counts.approved + counts.pending,
     editedFilesCount
@@ -528,17 +572,6 @@ export function WebVsCodeReviewPanel({
     counts.pending > 0 ||
     counts.committed > 0 ||
     editedFilesCount > 0;
-
-  useEffect(() => {
-    if (repoProvider === 'local') {
-      setSavedGitCreds([]);
-      return;
-    }
-    api
-      .listGitCredentials(repoProvider as GitCredentialProvider)
-      .then((res) => setSavedGitCreds(res.credentials))
-      .catch(() => setSavedGitCreds([]));
-  }, [repoProvider]);
 
   useEffect(() => {
     const changeCount = Math.max(1, counts.approved + editedFilesCount);
@@ -662,8 +695,11 @@ export function WebVsCodeReviewPanel({
     status: SuggestionStatus,
     customCode?: string
   ) {
+    if (busyId === suggestion.id) return;
+    const restoreScroll = captureScrollPositions();
     setBusyId(suggestion.id);
     setBanner(null);
+    restoreScroll();
     try {
       const res = await api.updateReviewSuggestion(review.id, suggestion.id, {
         status,
@@ -672,6 +708,7 @@ export function WebVsCodeReviewPanel({
       const next = suggestions.map((s) => (s.id === suggestion.id ? res.suggestion : s));
       setSuggestions(next);
       onSuggestionsUpdated?.(next);
+      notifyReviewUpdatedAcrossTabs(review.id, review.repositoryId);
       appendLog(
         `Marked "${suggestion.title}" in ${suggestion.filePath} as ${status.toUpperCase()}${
           res.memoryUpdated ? ' (updated personal review-activity-memory.md)' : ''
@@ -686,19 +723,25 @@ export function WebVsCodeReviewPanel({
       if (editingId === suggestion.id) {
         setEditingId(null);
       }
+      restoreScroll();
     } catch (err) {
       setBanner({
         type: 'err',
         text: err instanceof Error ? err.message : 'Failed to update suggestion.',
       });
+      restoreScroll();
     } finally {
       setBusyId(null);
+      restoreScroll();
     }
   }
 
   async function handleBulkStatus(status: SuggestionStatus, onlyActiveFile = false) {
+    if (bulkBusy) return;
+    const restoreScroll = captureScrollPositions();
     setBulkBusy(true);
     setBanner(null);
+    restoreScroll();
     try {
       const targetIds = onlyActiveFile
         ? activeFileSuggestions.map((s) => s.id)
@@ -709,6 +752,7 @@ export function WebVsCodeReviewPanel({
       });
       setSuggestions(res.suggestions);
       onSuggestionsUpdated?.(res.suggestions);
+      notifyReviewUpdatedAcrossTabs(review.id, review.repositoryId);
       appendLog(
         `Bulk updated ${onlyActiveFile ? activeFilePath : 'all files'} to ${status.toUpperCase()}${
           res.memoryUpdated ? ' (updated personal review-activity-memory.md)' : ''
@@ -720,13 +764,16 @@ export function WebVsCodeReviewPanel({
         );
         setTimeout(() => setSavedToast(''), 2500);
       }
+      restoreScroll();
     } catch (err) {
       setBanner({
         type: 'err',
         text: err instanceof Error ? err.message : 'Failed to bulk update suggestions.',
       });
+      restoreScroll();
     } finally {
       setBulkBusy(false);
+      restoreScroll();
     }
   }
 
@@ -782,6 +829,7 @@ export function WebVsCodeReviewPanel({
       });
       setSuggestions(res.suggestions);
       onSuggestionsUpdated?.(res.suggestions);
+      notifyReviewUpdatedAcrossTabs(review.id, review.repositoryId);
       onCommitted?.(res.commitSha);
       setOverrideToken('');
       setCustomFileContents({});
@@ -804,10 +852,9 @@ export function WebVsCodeReviewPanel({
     }
   }
 
-  async function executeConfirmedDownload(mode: 'zip' | 'patch') {
+  async function executeConfirmedDownload() {
     const selectedIds = finalApprovalItems.map((s) => s.id);
     if (
-      mode === 'zip' &&
       selectedIds.length === 0 &&
       counts.committed === 0 &&
       editedFilesCount === 0
@@ -827,34 +874,23 @@ export function WebVsCodeReviewPanel({
         customFileContents: editedFilesCount > 0 ? customFileContents : undefined,
         branch: commitBranch.trim() || defaultBranch,
         recordFixActivity: true,
-        finalApproval: mode === 'zip',
+        finalApproval: true,
       });
       if (res.suggestions) {
         setSuggestions(res.suggestions);
         onSuggestionsUpdated?.(res.suggestions);
       }
-      if (mode === 'zip') {
-        downloadBase64File(res.zipBase64, res.zipFileName, 'application/zip');
-        setFinalApprovalModal(null);
-        onCommitted?.(review.commitSha);
-        appendLog(
-          `Final Approval Zip "${res.zipFileName}" downloaded — solved ${res.solvedTopicsCount} issue(s).`
-        );
-        setBanner({
-          type: 'ok',
-          text: `Final Approval Complete: Downloaded ${res.zipFileName} (${res.files.length} updated file(s)) and marked ${res.solvedTopicsCount} code issue(s) as Solved!`,
-        });
-      } else {
-        downloadTextFile(
-          res.combinedPatch,
-          `${repoLabel.replace(/[^a-zA-Z0-9._-]+/g, '_')}-${review.commitSha.slice(0, 7)}.patch`
-        );
-        appendLog('Exported unified .patch file.');
-        setBanner({
-          type: 'ok',
-          text: 'Downloaded unified .patch file.',
-        });
-      }
+      downloadBase64File(res.zipBase64, res.zipFileName, 'application/zip');
+      setFinalApprovalModal(null);
+      notifyReviewUpdatedAcrossTabs(review.id, review.repositoryId);
+      onCommitted?.(review.commitSha);
+      appendLog(
+        `Final Approval Zip "${res.zipFileName}" downloaded — solved ${res.solvedTopicsCount} issue(s).`
+      );
+      setBanner({
+        type: 'ok',
+        text: `Final Approval Complete: Downloaded ${res.zipFileName} (${res.files.length} updated file(s)) and marked ${res.solvedTopicsCount} code issue(s) as Solved!`,
+      });
     } catch (err) {
       setBanner({
         type: 'err',
@@ -869,11 +905,7 @@ export function WebVsCodeReviewPanel({
     openFinalApproval('commit');
   }
 
-  function handleDownloadBundle(mode: 'zip' | 'patch') {
-    if (mode === 'patch') {
-      void executeConfirmedDownload('patch');
-      return;
-    }
+  function handleDownloadBundle() {
     openFinalApproval('zip');
   }
 
@@ -967,7 +999,7 @@ export function WebVsCodeReviewPanel({
       {
         id: 'download-zip',
         label: 'Export: Download Updated Code (.zip)',
-        action: () => handleDownloadBundle('zip'),
+        action: handleDownloadBundle,
       },
       {
         id: 'shortcuts',
@@ -1203,6 +1235,7 @@ export function WebVsCodeReviewPanel({
 
   return (
     <div
+      ref={workbenchRootRef}
       onClick={() => openMenu && setOpenMenu(null)}
       className={`vscode-workbench bg-[#1e1e1e] text-[#cccccc] flex flex-col overflow-hidden border border-[#333337] ${
         fullScreen ? 'h-screen w-screen' : 'h-[780px] rounded-xl shadow-2xl'
@@ -1272,7 +1305,7 @@ export function WebVsCodeReviewPanel({
                         <button
                           type="button"
                           onClick={() => {
-                            handleDownloadBundle('zip');
+                            handleDownloadBundle();
                             setOpenMenu(null);
                           }}
                           className="w-full px-3 py-1.5 hover:bg-[#094771] flex justify-between text-left"
@@ -1683,7 +1716,7 @@ export function WebVsCodeReviewPanel({
                 <button
                   type="button"
                   disabled={downloading || (finalApprovalItems.length === 0 && editedFilesCount === 0)}
-                  onClick={() => void executeConfirmedDownload('zip')}
+                  onClick={() => void executeConfirmedDownload()}
                   className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-semibold"
                 >
                   <Download className="w-3.5 h-3.5" />
@@ -2037,28 +2070,15 @@ export function WebVsCodeReviewPanel({
                     {committing ? 'Committing...' : `Commit (${readyToCommitCount})`}
                   </button>
 
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <button
-                      type="button"
-                      disabled={downloading || !hasAnyFinalizableWork}
-                      onClick={() => handleDownloadBundle('zip')}
-                      className="py-1.5 px-2 rounded bg-[#3c3c3c] hover:bg-[#4a4a4c] disabled:opacity-40 text-white text-[11px] font-medium flex items-center justify-center gap-1"
-                    >
-                      <Download className="w-3 h-3" />
-                      .zip
-                    </button>
-                    <button
-                      type="button"
-                      disabled={
-                        downloading ||
-                        (counts.approved === 0 && counts.committed === 0 && editedFilesCount === 0)
-                      }
-                      onClick={() => handleDownloadBundle('patch')}
-                      className="py-1.5 px-2 rounded bg-[#3c3c3c] hover:bg-[#4a4a4c] disabled:opacity-40 text-white text-[11px] font-medium flex items-center justify-center gap-1"
-                    >
-                      .patch
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    disabled={downloading || !hasAnyFinalizableWork}
+                    onClick={handleDownloadBundle}
+                    className="w-full py-1.5 px-2 rounded bg-[#3c3c3c] hover:bg-[#4a4a4c] disabled:opacity-40 text-white text-[11px] font-medium flex items-center justify-center gap-1"
+                  >
+                    <Download className="w-3 h-3" />
+                    Download Updated Code (.zip)
+                  </button>
                 </div>
 
                 <div className="p-3 space-y-2 text-xs">
@@ -2277,15 +2297,36 @@ export function WebVsCodeReviewPanel({
                   Revert Custom Edits
                 </button>
               )}
-              {activeFileSuggestions.some((s) => s.status === 'pending') && (
+              {activeFileApprovableCount > 0 && (
                 <button
                   type="button"
-                  disabled={bulkBusy}
-                  onClick={() => handleBulkStatus('approved', true)}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-600/80 hover:bg-emerald-500 text-white text-[10px] font-semibold"
+                  aria-disabled={bulkBusy}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    if (!bulkBusy) void handleBulkStatus('approved', true);
+                  }}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-600/80 hover:bg-emerald-500 text-white text-[10px] font-semibold ${
+                    bulkBusy ? 'opacity-40 cursor-wait' : ''
+                  }`}
                 >
                   <Check className="w-3 h-3" />
-                  Approve File ({activeFileSuggestions.filter((s) => s.status === 'pending').length})
+                  Approve File ({activeFileApprovableCount})
+                </button>
+              )}
+              {activeFileRejectableCount > 0 && (
+                <button
+                  type="button"
+                  aria-disabled={bulkBusy}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    if (!bulkBusy) void handleBulkStatus('rejected', true);
+                  }}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-600/80 hover:bg-rose-500 text-white text-[10px] font-semibold ${
+                    bulkBusy ? 'opacity-40 cursor-wait' : ''
+                  }`}
+                >
+                  <XCircle className="w-3 h-3" />
+                  Reject File ({activeFileRejectableCount})
                 </button>
               )}
             </div>
@@ -2452,7 +2493,11 @@ export function WebVsCodeReviewPanel({
               </div>
             </div>
           ) : (
-            <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 space-y-4">
+            <div
+              ref={suggestionsScrollRef}
+              style={{ overflowAnchor: 'none' }}
+              className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 space-y-4"
+            >
               {activeFileSuggestions.length === 0 ? (
                 <div className="rounded-lg border border-[#333337] bg-[#252526]/60 p-8 text-center space-y-2.5">
                   <Code2 className="w-8 h-8 text-sky-400 mx-auto" />
@@ -2514,20 +2559,25 @@ export function WebVsCodeReviewPanel({
                           <span className="text-xs font-semibold text-white">{s.title}</span>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5 relative z-10">
                           {s.status !== 'committed' && (
                             <>
                               <button
                                 type="button"
-                                disabled={isBusy}
-                                onClick={() =>
-                                  handleUpdateStatus(
-                                    s,
-                                    'approved',
-                                    isEditing ? draftCode : undefined
-                                  )
-                                }
+                                aria-disabled={isBusy}
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => {
+                                  if (!isBusy) {
+                                    void handleUpdateStatus(
+                                      s,
+                                      'approved',
+                                      isEditing ? draftCode : undefined
+                                    );
+                                  }
+                                }}
                                 className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold ${
+                                  isBusy ? 'opacity-55 cursor-wait' : ''
+                                } ${
                                   s.status === 'approved'
                                     ? 'bg-emerald-600 text-white'
                                     : 'bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/40'
@@ -2538,9 +2588,14 @@ export function WebVsCodeReviewPanel({
                               </button>
                               <button
                                 type="button"
-                                disabled={isBusy}
-                                onClick={() => handleUpdateStatus(s, 'rejected')}
+                                aria-disabled={isBusy}
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => {
+                                  if (!isBusy) void handleUpdateStatus(s, 'rejected');
+                                }}
                                 className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold ${
+                                  isBusy ? 'opacity-55 cursor-wait' : ''
+                                } ${
                                   s.status === 'rejected'
                                     ? 'bg-rose-600 text-white'
                                     : 'bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/40'
@@ -2551,8 +2606,10 @@ export function WebVsCodeReviewPanel({
                               </button>
                               <button
                                 type="button"
-                                disabled={isBusy}
+                                aria-disabled={isBusy}
+                                onMouseDown={(e) => e.preventDefault()}
                                 onClick={() => {
+                                  if (isBusy) return;
                                   if (isEditing) {
                                     setEditingId(null);
                                   } else {
@@ -2591,9 +2648,14 @@ export function WebVsCodeReviewPanel({
                             </span>
                             <button
                               type="button"
-                              disabled={isBusy}
-                              onClick={() => handleUpdateStatus(s, 'approved', draftCode)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+                              aria-disabled={isBusy}
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => {
+                                if (!isBusy) void handleUpdateStatus(s, 'approved', draftCode);
+                              }}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold ${
+                                isBusy ? 'opacity-55 cursor-wait' : ''
+                              }`}
                             >
                               <Check className="w-3 h-3" />
                               Save &amp; Approve
@@ -2826,25 +2888,35 @@ export function WebVsCodeReviewPanel({
           )}
 
           {/* ACTION BAR ABOVE STATUS BAR */}
-          <div className="bg-[#252526] border-t border-[#1b1b1c] px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+          <div className="relative z-20 bg-[#252526] border-t border-[#1b1b1c] px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={bulkBusy || counts.pending === 0}
-                onClick={() => handleBulkStatus('approved')}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-[11px] font-semibold"
+                aria-disabled={bulkBusy || approvableCount === 0}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  if (!bulkBusy && approvableCount > 0) void handleBulkStatus('approved');
+                }}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold ${
+                  bulkBusy || approvableCount === 0 ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'
+                }`}
               >
                 <CheckCheck className="w-3.5 h-3.5" />
-                Approve All ({counts.pending})
+                Approve All ({approvableCount})
               </button>
               <button
                 type="button"
-                disabled={bulkBusy || counts.pending === 0}
-                onClick={() => handleBulkStatus('rejected')}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-600/80 hover:bg-rose-500 disabled:opacity-40 text-white text-[11px] font-semibold"
+                aria-disabled={bulkBusy || rejectableCount === 0}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  if (!bulkBusy && rejectableCount > 0) void handleBulkStatus('rejected');
+                }}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-600/80 hover:bg-rose-500 text-white text-[11px] font-semibold ${
+                  bulkBusy || rejectableCount === 0 ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'
+                }`}
               >
                 <XCircle className="w-3.5 h-3.5" />
-                Reject All
+                Reject All ({rejectableCount})
               </button>
               {editedFilesCount > 0 && (
                 <span className="text-[11px] text-sky-300 font-medium">
@@ -2856,19 +2928,8 @@ export function WebVsCodeReviewPanel({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={
-                  downloading ||
-                  (counts.approved === 0 && counts.committed === 0 && editedFilesCount === 0)
-                }
-                onClick={() => handleDownloadBundle('patch')}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#3c3c3c] hover:bg-[#4a4a4c] disabled:opacity-40 text-white text-[11px] font-medium"
-              >
-                .patch
-              </button>
-              <button
-                type="button"
                 disabled={downloading || !hasAnyFinalizableWork}
-                onClick={() => handleDownloadBundle('zip')}
+                onClick={handleDownloadBundle}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-[11px] font-semibold"
               >
                 <Download className="w-3.5 h-3.5" />

@@ -1,3 +1,5 @@
+import { createGitignoreMatcher } from './gitignore';
+
 export interface UploadedMdPayload {
   fileName: string;
   relativePath: string;
@@ -7,6 +9,7 @@ export interface UploadedMdPayload {
 export interface CollectedMdBatch {
   files: UploadedMdPayload[];
   skippedCount: number;
+  gitignoreSkippedCount?: number;
   folderLabel?: string;
 }
 
@@ -46,29 +49,95 @@ function isValidProjectCodeFile(nameOrPath: string): boolean {
   return !isIgnoredPath(nameOrPath);
 }
 
+function normalizeRelPath(file: File): string {
+  return (
+    (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name
+  )
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '');
+}
+
+async function buildGitignoreForCandidates(
+  candidates: File[],
+  mode: 'markdown' | 'project'
+): Promise<{
+  stripRoot: boolean;
+  isIgnored: (relPath: string) => boolean;
+}> {
+  if (mode !== 'project' || candidates.length === 0) {
+    return { stripRoot: false, isIgnored: () => false };
+  }
+
+  const relPaths = candidates.map(normalizeRelPath);
+  const firstSegs = new Set(
+    relPaths.filter((p) => p.includes('/')).map((p) => p.split('/')[0])
+  );
+  const stripRoot =
+    firstSegs.size === 1 && relPaths.every((p) => p.includes('/'));
+
+  const toRepoRel = (p: string) =>
+    stripRoot && p.includes('/') ? p.slice(p.indexOf('/') + 1) : p;
+
+  const sources: Array<{ baseDir: string; content: string }> = [];
+  for (let i = 0; i < candidates.length; i += 1) {
+    const file = candidates[i];
+    const rel = relPaths[i];
+    if (isIgnoredPath(rel)) continue;
+    if (file.name !== '.gitignore' && !rel.endsWith('/.gitignore')) continue;
+    const repoRel = toRepoRel(rel);
+    const slashIdx = repoRel.lastIndexOf('/');
+    const baseDir = slashIdx > 0 ? repoRel.slice(0, slashIdx) : '';
+    try {
+      const content = await file.text();
+      if (content.trim()) {
+        sources.push({ baseDir, content });
+      }
+    } catch {
+      // Ignore unreadable .gitignore
+    }
+  }
+
+  if (sources.length === 0) {
+    return { stripRoot, isIgnored: () => false };
+  }
+
+  const matcher = createGitignoreMatcher(sources);
+  return {
+    stripRoot,
+    isIgnored: (relPath: string) => matcher.isIgnored(toRepoRel(relPath), false),
+  };
+}
+
 async function collectBatchFromFiles(
   candidates: File[],
   mode: 'markdown' | 'project'
 ): Promise<CollectedMdBatch> {
   const files: UploadedMdPayload[] = [];
   let skippedCount = 0;
+  let gitignoreSkippedCount = 0;
   let folderLabel: string | undefined;
   const maxFiles = mode === 'markdown' ? 100 : 300;
   const maxFileBytes = mode === 'markdown' ? 200 * 1024 : 120 * 1024;
   let totalBytes = 0;
   const maxTotalBytes = 4 * 1024 * 1024;
 
+  const gitignore = await buildGitignoreForCandidates(candidates, mode);
+
   for (const file of candidates) {
-    if (files.length >= maxFiles) {
+    const rel = normalizeRelPath(file);
+    if (!folderLabel && rel.includes('/')) {
+      folderLabel = rel.split('/')[0];
+    }
+
+    if (mode === 'project' && gitignore.isIgnored(rel)) {
       skippedCount += 1;
+      gitignoreSkippedCount += 1;
       continue;
     }
 
-    const rel =
-      (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
-
-    if (!folderLabel && rel.includes('/')) {
-      folderLabel = rel.split('/')[0];
+    if (files.length >= maxFiles) {
+      skippedCount += 1;
+      continue;
     }
 
     const matchesFilter =
@@ -98,7 +167,7 @@ async function collectBatchFromFiles(
     });
   }
 
-  return { files, skippedCount, folderLabel };
+  return { files, skippedCount, gitignoreSkippedCount, folderLabel };
 }
 
 export async function readSelectedMarkdownFiles(

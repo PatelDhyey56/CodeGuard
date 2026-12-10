@@ -12,6 +12,13 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { usePopup } from '../context/PopupContext';
+import {
+  hasPendingReviewFixes,
+  hasUnfixedRaisedIssues,
+  notifySlackDeliveryToast,
+  showUnfixedRaisedIssuesPopup,
+} from '../utils/reviewLifecycleWarning';
 import {
   CodeReviewDetail,
   CodingStandard,
@@ -29,6 +36,7 @@ import {
   CheckOptionsBar,
   CheckSelectionState,
   createInitialCheckSelection,
+  guardUserAiKeyForReview,
   resolveCheckPayload,
 } from './CheckOptionsBar';
 import { DiffFilesViewer } from './DiffFilesViewer';
@@ -38,7 +46,10 @@ import { ModalFrame } from './ModalFrame';
 import { RiskScoreBreakdownCard } from './RiskScoreBreakdownCard';
 import { StatusBanner } from './StatusBanner';
 import { WebVsCodeReviewPanel } from './WebVsCodeReviewPanel';
-import { openWebVsCodeTab } from '../utils/vscodeLauncher';
+import {
+  openWebVsCodeTab,
+  subscribeReviewUpdatesAcrossTabs,
+} from '../utils/vscodeLauncher';
 
 interface ReviewDetailModalProps {
   reviewId: string | null;
@@ -55,6 +66,7 @@ export function ReviewDetailModal({
   onClose,
   onUpdated,
 }: ReviewDetailModalProps) {
+  const popup = usePopup();
   const [review, setReview] = useState<CodeReviewDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -90,17 +102,33 @@ export function ReviewDetailModal({
       .getReviewDetail(reviewId)
       .then((res) => {
         setReview(res.review);
-        setTab(
-          (res.review.suggestions?.length || 0) > 0 || res.review.findings.length > 0
-            ? 'vscode_fixes'
-            : 'diff'
-        );
+        setTab(hasPendingReviewFixes(res.review) ? 'vscode_fixes' : 'findings');
       })
       .catch((err) => {
         setError(err instanceof Error ? err.message : 'Failed to load review.');
       })
       .finally(() => setLoading(false));
   }, [reviewId]);
+
+  useEffect(() => {
+    if (!reviewId) return;
+    return subscribeReviewUpdatesAcrossTabs((evt) => {
+      if (evt.reviewId === reviewId) {
+        api
+          .getReviewDetail(reviewId)
+          .then((res) => {
+            setReview(res.review);
+            if (!hasPendingReviewFixes(res.review)) {
+              setTab((curr) => (curr === 'vscode_fixes' ? 'findings' : curr));
+            }
+            onUpdated();
+          })
+          .catch(() => {
+            // Keep existing detail on transient fetch errors
+          });
+      }
+    });
+  }, [reviewId, onUpdated]);
 
   if (!reviewId) return null;
 
@@ -110,11 +138,7 @@ export function ReviewDetailModal({
     setToast('');
     try {
       const { slackLog } = await api.sendReviewToSlack(review.id);
-      setToast(
-        slackLog.status === 'delivered'
-          ? `Report delivered to Slack (${slackLog.channel})`
-          : `Slack status: ${slackLog.status} — ${slackLog.errorMessage || ''}`
-      );
+      setToast(notifySlackDeliveryToast(popup, slackLog));
       const refreshed = await api.getReviewDetail(review.id);
       setReview(refreshed.review);
       onUpdated();
@@ -127,6 +151,7 @@ export function ReviewDetailModal({
 
   async function handleRerun() {
     if (!review) return;
+    if (!guardUserAiKeyForReview(settings, popup)) return;
     setRerunning(true);
     setToast('');
     try {
@@ -141,6 +166,12 @@ export function ReviewDetailModal({
             ? newReview.issueLifecycle.message
             : `Re-analysis completed for commit ${newReview.commitSha.slice(0, 7)}.`
       );
+      if (hasUnfixedRaisedIssues(newReview)) {
+        showUnfixedRaisedIssuesPopup({
+          popup,
+          review: newReview,
+        });
+      }
     } catch (err) {
       setToast(err instanceof Error ? err.message : 'Re-run failed.');
     } finally {
@@ -202,7 +233,7 @@ export function ReviewDetailModal({
       headerExtra={
         review ? (
           <div className="flex flex-wrap items-center gap-2">
-            {(review.findings.length > 0 || (review.suggestions?.length || 0) > 0) && (
+            {hasPendingReviewFixes(review) && (
               <>
                 <button
                   type="button"
@@ -346,17 +377,19 @@ export function ReviewDetailModal({
                 className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2"
               >
                 <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    onClick={() => setTab('vscode_fixes')}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
-                      tab === 'vscode_fixes'
-                        ? 'bg-sky-600 text-white'
-                        : 'text-sky-300 hover:text-white bg-sky-500/10 border border-sky-500/30'
-                    }`}
-                  >
-                    <Code2 className="w-3.5 h-3.5" />
-                    Web VS Code Fixes ({review.suggestions?.length || review.findings.length})
-                  </button>
+                  {hasPendingReviewFixes(review) && (
+                    <button
+                      onClick={() => setTab('vscode_fixes')}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                        tab === 'vscode_fixes'
+                          ? 'bg-sky-600 text-white'
+                          : 'text-sky-300 hover:text-white bg-sky-500/10 border border-sky-500/30'
+                      }`}
+                    >
+                      <Code2 className="w-3.5 h-3.5" />
+                      Web VS Code Fixes ({review.suggestions?.length || review.findings.length})
+                    </button>
+                  )}
                   <button
                     onClick={() => setTab('diff')}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
@@ -446,12 +479,22 @@ export function ReviewDetailModal({
               {/* Tab 1: Findings */}
               {tab === 'findings' && (
                 <FindingsList
-                  findings={filteredFindings}
-                  emptyMessage="No findings match this filter. Checks passed cleanly."
-                  onOpenInVsCode={(finding) => openVsCodeForFile(finding.filePath)}
-                  onOpenAllInVsCode={() => openVsCodeForFile(null)}
-                  onOpenInNewTab={(finding) =>
-                    openWebVsCodeTab(review.id, finding?.filePath || null)
+                  findings={hasPendingReviewFixes(review) ? filteredFindings : []}
+                  emptyMessage={
+                    review.status === 'completed' && !hasPendingReviewFixes(review)
+                      ? 'Code review completed cleanly — no open issues and no code changes needed.'
+                      : 'No findings match this filter. Checks passed cleanly.'
+                  }
+                  onOpenInVsCode={
+                    hasPendingReviewFixes(review) ? (finding) => openVsCodeForFile(finding.filePath) : undefined
+                  }
+                  onOpenAllInVsCode={
+                    hasPendingReviewFixes(review) ? () => openVsCodeForFile(null) : undefined
+                  }
+                  onOpenInNewTab={
+                    hasPendingReviewFixes(review)
+                      ? (finding) => openWebVsCodeTab(review.id, finding?.filePath || null)
+                      : undefined
                   }
                 />
               )}

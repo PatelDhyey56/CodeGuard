@@ -6,9 +6,7 @@ import {
   Bell,
   BookOpenCheck,
   CheckCircle2,
-  ChevronDown,
   ChevronRight,
-  ChevronUp,
   Code2,
   ExternalLink,
   FileCode2,
@@ -56,15 +54,26 @@ import {
   CheckSelectionState,
   createInitialCheckSelection,
   formatCheckSelectionSummary,
+  guardUserAiKeyForReview,
   resolveCheckPayload,
 } from './CheckOptionsBar';
 import { DiffFilesViewer } from './DiffFilesViewer';
 import { FindingsList } from './FindingsList';
 import { MajorChangesPanel } from './MajorChangesPanel';
 import { RiskScoreBreakdownCard } from './RiskScoreBreakdownCard';
-import { StatusBanner } from './StatusBanner';
+import { StatusBanner, StatusBannerTone } from './StatusBanner';
 import { WebVsCodeReviewPanel } from './WebVsCodeReviewPanel';
-import { openWebVsCodeTab } from '../utils/vscodeLauncher';
+import { usePopup } from '../context/PopupContext';
+import {
+  hasPendingReviewFixes,
+  hasUnfixedRaisedIssues,
+  showUnfixedRaisedIssuesPopup,
+} from '../utils/reviewLifecycleWarning';
+import {
+  notifyReviewUpdatedAcrossTabs,
+  openWebVsCodeTab,
+  subscribeReviewUpdatesAcrossTabs,
+} from '../utils/vscodeLauncher';
 
 export type RepoWorkspaceSection = 'past_logs' | 'check_branches';
 
@@ -79,6 +88,7 @@ interface RepoIssuesViewProps {
   onSelectReview: (reviewId: string | null) => void;
   onBack: () => void;
   onOpenOnboarding: () => void;
+  onOpenAiSettings?: () => void;
   onNavigateStandards: () => void;
   onRefresh: () => void;
 }
@@ -124,9 +134,11 @@ export function RepoIssuesView({
   onSelectReview,
   onBack,
   onOpenOnboarding,
+  onOpenAiSettings,
   onNavigateStandards,
   onRefresh,
 }: RepoIssuesViewProps) {
+  const popup = usePopup();
   const effectiveRepoId = useMemo(() => {
     if (selectedRepoId && repositories.some((r) => r.id === selectedRepoId)) {
       return selectedRepoId;
@@ -165,7 +177,7 @@ export function RepoIssuesView({
   const [loadingReview, setLoadingReview] = useState(false);
   const [reportSubTab, setReportSubTab] = useState<ReportSubTab>('vscode_fixes');
   const [reportSeverityFilter, setReportSeverityFilter] = useState<'all' | SeverityLevel>('all');
-  const [rerunCheckSelection, setRerunCheckSelection] = useState<CheckSelectionState>(() =>
+  const [repoCheckSelection, setRepoCheckSelection] = useState<CheckSelectionState>(() =>
     createInitialCheckSelection(settings?.defaultMdFolderPath || '')
   );
 
@@ -173,18 +185,14 @@ export function RepoIssuesView({
   const [repoBranches, setRepoBranches] = useState<string[]>([]);
   const [loadingBranches, setLoadingBranches] = useState(false);
   const [targetSingleBranch, setTargetSingleBranch] = useState('');
-  const [showSingleBranchOptions, setShowSingleBranchOptions] = useState(false);
-  const [singleBranchCheckSelection, setSingleBranchCheckSelection] =
-    useState<CheckSelectionState>(() =>
-      createInitialCheckSelection(settings?.defaultMdFolderPath || '')
-    );
 
   const [analyzing, setAnalyzing] = useState(false);
   const [rerunning, setRerunning] = useState(false);
   const [sendingSlack, setSendingSlack] = useState(false);
   const [vsCodeFocusFile, setVsCodeFocusFile] = useState<string | null>(null);
   const vsCodePanelRef = useRef<HTMLDivElement | null>(null);
-  const [banner, setBanner] = useState<{ type: 'ok' | 'err' | 'info'; text: string } | null>(null);
+  const [resolvingTopicId, setResolvingTopicId] = useState<string | null>(null);
+  const [banner, setBanner] = useState<{ type: StatusBannerTone; text: string } | null>(null);
 
   const openVsCodeForFile = useCallback((filePath?: string | null) => {
     setVsCodeFocusFile(filePath || null);
@@ -206,10 +214,7 @@ export function RepoIssuesView({
 
   useEffect(() => {
     if (settings?.defaultMdFolderPath) {
-      setRerunCheckSelection((prev) =>
-        prev.mdFolderPath ? prev : { ...prev, mdFolderPath: settings.defaultMdFolderPath || '' }
-      );
-      setSingleBranchCheckSelection((prev) =>
+      setRepoCheckSelection((prev) =>
         prev.mdFolderPath ? prev : { ...prev, mdFolderPath: settings.defaultMdFolderPath || '' }
       );
     }
@@ -226,12 +231,12 @@ export function RepoIssuesView({
     setWorkspaceSection(selectedReviewId ? 'past_logs' : initialSection);
   }, [initialSection, selectedReviewId]);
 
-  const loadOverview = useCallback(async (repoId: string) => {
+  const loadOverview = useCallback(async (repoId: string, opts?: { silent?: boolean }) => {
     if (!repoId) {
       setOverview(null);
       return;
     }
-    setLoadingOverview(true);
+    if (!opts?.silent) setLoadingOverview(true);
     setOverviewError('');
     try {
       const data = await api.getRepositoryIssuesOverview(repoId);
@@ -241,7 +246,7 @@ export function RepoIssuesView({
         err instanceof Error ? err.message : 'Failed to load repository issues.'
       );
     } finally {
-      setLoadingOverview(false);
+      if (!opts?.silent) setLoadingOverview(false);
     }
   }, []);
 
@@ -293,29 +298,32 @@ export function RepoIssuesView({
     return overview?.reviews[0]?.id || null;
   }, [selectedReviewId, overview]);
 
-  const loadReviewDetail = useCallback(async (revId: string | null) => {
-    if (!revId) {
-      setReviewDetail(null);
-      return;
-    }
-    setLoadingReview(true);
-    try {
-      const res = await api.getReviewDetail(revId);
-      setReviewDetail(res.review);
-      setReportSubTab(
-        (res.review.suggestions?.length || 0) > 0 || res.review.findings.length > 0
-          ? 'vscode_fixes'
-          : 'diff'
-      );
-    } catch (err) {
-      setBanner({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Failed to load review detail.',
-      });
-    } finally {
-      setLoadingReview(false);
-    }
-  }, []);
+  const loadReviewDetail = useCallback(
+    async (revId: string | null, opts?: { silent?: boolean }) => {
+      if (!revId) {
+        setReviewDetail(null);
+        return;
+      }
+      if (!opts?.silent) setLoadingReview(true);
+      try {
+        const res = await api.getReviewDetail(revId);
+        setReviewDetail(res.review);
+        if (!opts?.silent) {
+          setReportSubTab(hasPendingReviewFixes(res.review) ? 'vscode_fixes' : 'findings');
+        } else if (!hasPendingReviewFixes(res.review)) {
+          setReportSubTab((curr) => (curr === 'vscode_fixes' ? 'findings' : curr));
+        }
+      } catch (err) {
+        setBanner({
+          type: 'err',
+          text: err instanceof Error ? err.message : 'Failed to load review detail.',
+        });
+      } finally {
+        if (!opts?.silent) setLoadingReview(false);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     if (resolvedReviewId) {
@@ -325,27 +333,88 @@ export function RepoIssuesView({
     }
   }, [resolvedReviewId, loadReviewDetail]);
 
+  useEffect(() => {
+    if (!effectiveRepoId) return;
+    return subscribeReviewUpdatesAcrossTabs((evt) => {
+      if (!evt.repositoryId || evt.repositoryId === effectiveRepoId) {
+        void loadOverview(effectiveRepoId, { silent: true });
+        const targetReviewId =
+          resolvedReviewId && (!evt.reviewId || evt.reviewId === resolvedReviewId)
+            ? resolvedReviewId
+            : evt.reviewId || resolvedReviewId;
+        if (targetReviewId) {
+          void loadReviewDetail(targetReviewId, { silent: true });
+        }
+        onRefresh();
+      }
+    });
+  }, [effectiveRepoId, resolvedReviewId, loadOverview, loadReviewDetail, onRefresh]);
+
+  async function handleResolveTopic(topic: RepoIssueTopic) {
+    if (!activeRepo) return;
+    setResolvingTopicId(topic.id);
+    setBanner(null);
+    try {
+      const res = await api.resolveIssueTopic(activeRepo.id, topic.id);
+      setBanner({
+        type: 'ok',
+        text: `Marked "${topic.title}" as Solved (${res.activeOpenCount} open topic(s) remaining on ${activeRepo.name}).`,
+      });
+      await loadOverview(activeRepo.id);
+      const revToReload = res.updatedReviewId || resolvedReviewId;
+      if (revToReload) {
+        await loadReviewDetail(revToReload);
+      }
+      onRefresh();
+      notifyReviewUpdatedAcrossTabs(revToReload || '', activeRepo.id);
+      popup.showToast({
+        tone: 'success',
+        title: 'Issue Marked Solved',
+        message: `"${topic.title}" solved (${res.activeOpenCount} open remaining).`,
+        durationMs: 4000,
+      });
+    } catch (err) {
+      setBanner({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to mark issue topic as solved.',
+      });
+    } finally {
+      setResolvingTopicId(null);
+    }
+  }
+
   async function handleRunBranchCheck(branchOverride?: string, customSel?: CheckSelectionState) {
     if (!activeRepo) return;
+    if (!guardUserAiKeyForReview(settings, popup, onOpenAiSettings)) return;
     setAnalyzing(true);
     setBanner(null);
     try {
-      const checkPayload = resolveCheckPayload(customSel || rerunCheckSelection);
+      const checkPayload = resolveCheckPayload(customSel || repoCheckSelection);
       const { review } = await api.analyzeRepository(activeRepo.id, {
         ...checkPayload,
         ...(branchOverride?.trim() ? { branch: branchOverride.trim() } : {}),
       });
+      const unfixedRaised = hasUnfixedRaisedIssues(review);
       setBanner({
-        type: 'ok',
+        type: unfixedRaised ? 'warning' : 'ok',
         text: review.issueLifecycle?.deduplicated
           ? review.issueLifecycle.message
-          : `Completed check on "${review.branch}" (${review.commitSha.slice(0, 7)}) — ${review.productionVerdict.replace(/_/g, ' ')}.`,
+          : unfixedRaised && review.issueLifecycle
+            ? review.issueLifecycle.message
+            : `Completed check on "${review.branch}" (${review.commitSha.slice(0, 7)}) — ${review.productionVerdict.replace(/_/g, ' ')}.`,
       });
       await loadOverview(activeRepo.id);
       onSelectReview(review.id);
       setWorkspaceSection('past_logs');
-      setPastSubView('checks');
+      setPastSubView(unfixedRaised ? 'topics' : 'checks');
       onRefresh();
+      if (unfixedRaised) {
+        showUnfixedRaisedIssuesPopup({
+          popup,
+          review,
+          repoName: activeRepo.name,
+        });
+      }
     } catch (err) {
       setBanner({
         type: 'err',
@@ -358,23 +427,34 @@ export function RepoIssuesView({
 
   async function handleRerun() {
     if (!reviewDetail) return;
+    if (!guardUserAiKeyForReview(settings, popup, onOpenAiSettings)) return;
     setRerunning(true);
     setBanner(null);
     try {
-      const checkPayload = resolveCheckPayload(rerunCheckSelection);
+      const checkPayload = resolveCheckPayload(repoCheckSelection);
       const { review } = await api.rerunReview(reviewDetail.id, checkPayload);
       setReviewDetail(review);
       onSelectReview(review.id);
       if (effectiveRepoId) await loadOverview(effectiveRepoId);
       onRefresh();
+      const unfixedRaised = hasUnfixedRaisedIssues(review);
       setBanner({
-        type: 'ok',
+        type: unfixedRaised ? 'warning' : 'ok',
         text: review.issueLifecycle?.deduplicated
           ? review.issueLifecycle.message
           : review.issueLifecycle?.status === 'resolved'
             ? review.issueLifecycle.message
-            : `Re-analysis completed for commit ${review.commitSha.slice(0, 7)}.`,
+            : unfixedRaised && review.issueLifecycle
+              ? review.issueLifecycle.message
+              : `Re-analysis completed for commit ${review.commitSha.slice(0, 7)}.`,
       });
+      if (unfixedRaised) {
+        showUnfixedRaisedIssuesPopup({
+          popup,
+          review,
+          repoName: activeRepo?.name,
+        });
+      }
     } catch (err) {
       setBanner({
         type: 'err',
@@ -786,6 +866,36 @@ export function RepoIssuesView({
           </button>
         </div>
 
+        {/* Single Unified AI Agent & .md Coding Standards Section (shown once for both new & existing repos) */}
+        <div className="pt-3 border-t border-slate-800/80 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-200">
+              <SlidersHorizontal className="w-4 h-4 text-indigo-400" />
+              <span>AI Agent &amp; Coding Standards (.md)</span>
+              <span className="text-[11px] font-normal text-slate-400">
+                ({formatCheckSelectionSummary(repoCheckSelection, settings)})
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onNavigateStandards}
+              className="text-[11px] text-indigo-400 hover:underline inline-flex items-center gap-1"
+            >
+              <BookOpenCheck className="w-3.5 h-3.5" />
+              Manage .md Files ({standards.length})
+            </button>
+          </div>
+          <CheckOptionsBar
+            standards={standards}
+            settings={settings}
+            value={repoCheckSelection}
+            onChange={setRepoCheckSelection}
+            onStandardsUpdated={onRefresh}
+            onOpenAiSettings={onOpenAiSettings}
+            onError={(msg) => setBanner({ type: 'err', text: msg })}
+          />
+        </div>
+
         {/* Crystal-Clear Two-Mode Workspace Switcher */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-800/80">
           <button
@@ -1033,6 +1143,7 @@ export function RepoIssuesView({
                                 </span>
                               )}
                               <VerdictBadge verdict={rev.productionVerdict} />
+                              <ReviewStatusBadge status={rev.status} />
                             </div>
                             <div className="flex items-center gap-1 text-xs font-bold text-slate-200 shrink-0">
                               <span>{rev.riskScore}/100</span>
@@ -1188,8 +1299,7 @@ export function RepoIssuesView({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2 shrink-0">
-                          {(reviewDetail.findings.length > 0 ||
-                            (reviewDetail.suggestions?.length || 0) > 0) && (
+                          {hasPendingReviewFixes(reviewDetail) && (
                             <>
                               <button
                                 type="button"
@@ -1242,57 +1352,62 @@ export function RepoIssuesView({
                       <p className="text-xs text-slate-300 leading-relaxed bg-slate-950/60 border border-slate-800/80 rounded-lg p-3">
                         {reviewDetail.summary}
                       </p>
-
-                      <div className="pt-2 border-t border-slate-800/80 flex flex-col lg:flex-row lg:items-center justify-between gap-2">
-                        <span className="text-[11px] font-semibold text-slate-400 shrink-0">
-                          Re-run Options:
-                        </span>
-                        <div className="flex-1 lg:flex lg:justify-end">
-                          <CheckOptionsBar
-                            compact
-                            standards={standards}
-                            settings={settings}
-                            value={rerunCheckSelection}
-                            onChange={setRerunCheckSelection}
-                            onStandardsUpdated={onRefresh}
-                            onError={(msg) => setBanner({ type: 'err', text: msg })}
-                          />
-                        </div>
-                      </div>
                     </div>
 
                     {/* Raised & unfixed issues for this check */}
                     <div>
-                      <div className="bg-slate-900/75 border border-rose-500/30 rounded-xl p-4 space-y-3">
+                      <div
+                        className={`bg-slate-900/75 border rounded-xl p-4 space-y-3 ${
+                          hasPendingReviewFixes(reviewDetail)
+                            ? 'border-rose-500/30'
+                            : 'border-emerald-500/35'
+                        }`}
+                      >
                         <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
                           <div className="flex items-center gap-2">
-                            <AlertTriangle className="w-4 h-4 text-rose-400" />
+                            {hasPendingReviewFixes(reviewDetail) ? (
+                              <AlertTriangle className="w-4 h-4 text-rose-400" />
+                            ) : (
+                              <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                            )}
                             <h4 className="text-xs font-bold text-white uppercase tracking-wide">
-                              Raised &amp; Unfixed Issues
+                              {hasPendingReviewFixes(reviewDetail)
+                                ? 'Raised & Unfixed Issues'
+                                : 'Review Complete — Clean / All Fixed'}
                             </h4>
                           </div>
                           <div className="flex items-center gap-2">
-                            <span className="px-2 py-0.5 rounded-full bg-rose-500/15 border border-rose-500/30 text-[11px] font-semibold text-rose-300">
-                              {selectedCheckTracker.newlyRaised.length > 0 ||
-                              selectedCheckTracker.stillOpen.length > 0
-                                ? `${selectedCheckTracker.newlyRaised.length} new • ${selectedCheckTracker.stillOpen.length} unfixed`
-                                : `${selectedCheckTracker.legacyRaisedCount} raised`}
+                            <span
+                              className={`px-2 py-0.5 rounded-full border text-[11px] font-semibold ${
+                                hasPendingReviewFixes(reviewDetail)
+                                  ? 'bg-rose-500/15 border-rose-500/30 text-rose-300'
+                                  : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                              }`}
+                            >
+                              {!hasPendingReviewFixes(reviewDetail)
+                                ? `${selectedCheckTracker.solved.length} fixed • 0 open`
+                                : selectedCheckTracker.newlyRaised.length > 0 ||
+                                  selectedCheckTracker.stillOpen.length > 0
+                                  ? `${selectedCheckTracker.newlyRaised.length} new • ${selectedCheckTracker.stillOpen.length} unfixed`
+                                  : `${selectedCheckTracker.legacyRaisedCount} raised`}
                             </span>
-                            {(reviewDetail.suggestions?.length || 0) > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => openVsCodeForFile(null)}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-600/25 hover:bg-sky-600/40 border border-sky-500/40 text-[10px] text-sky-200 font-semibold"
-                              >
-                                <Code2 className="w-3 h-3" />
-                                Fix in Web VS Code ({reviewDetail.suggestions?.length})
-                              </button>
-                            )}
+                            {hasPendingReviewFixes(reviewDetail) &&
+                              (reviewDetail.suggestions?.length || 0) > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => openVsCodeForFile(null)}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-600/25 hover:bg-sky-600/40 border border-sky-500/40 text-[10px] text-sky-200 font-semibold"
+                                >
+                                  <Code2 className="w-3 h-3" />
+                                  Fix in Web VS Code ({reviewDetail.suggestions?.length})
+                                </button>
+                              )}
                           </div>
                         </div>
 
                         {selectedCheckTracker.newlyRaised.length === 0 &&
-                        selectedCheckTracker.stillOpen.length === 0 ? (
+                        selectedCheckTracker.stillOpen.length === 0 &&
+                        selectedCheckTracker.solved.length === 0 ? (
                           selectedCheckTracker.legacyRaisedCount > 0 ? (
                             <div className="space-y-2 max-h-80 overflow-y-auto">
                               {reviewDetail.findings.map((f) => (
@@ -1323,6 +1438,59 @@ export function RepoIssuesView({
                           )
                         ) : (
                           <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
+                            {selectedCheckTracker.solved.map((topic) => (
+                              <div
+                                key={topic.id}
+                                className="p-3 rounded-lg bg-emerald-950/20 border border-emerald-500/30 space-y-1.5 text-xs"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <SeverityBadge severity={topic.severity} />
+                                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-200 text-[10px] font-bold uppercase">
+                                      Actually Fixed
+                                    </span>
+                                  </div>
+                                  {topic.resolvedCommitSha && (
+                                    <span className="font-mono text-[10px] text-emerald-300">
+                                      fixed in {topic.resolvedCommitSha.slice(0, 7)}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="font-semibold text-white">{topic.title}</div>
+                                <div className="font-mono text-[11px] text-sky-300 break-all">
+                                  {topic.filePath}
+                                  {topic.lineNumber ? `:${topic.lineNumber}` : ''}
+                                </div>
+                                {topic.recommendation && (
+                                  <div className="text-[11px] text-slate-300">
+                                    <strong className="text-emerald-300">Fix applied:</strong>{' '}
+                                    {topic.recommendation}
+                                  </div>
+                                )}
+                                {(() => {
+                                  const fixedSuggestion = reviewDetail.suggestions?.find(
+                                    (suggestion) =>
+                                      suggestion.status === 'committed' &&
+                                      suggestion.ruleId === topic.ruleId &&
+                                      suggestion.filePath === topic.filePath
+                                  );
+                                  if (!fixedSuggestion) return null;
+                                  return (
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
+                                      <div className="rounded-md bg-rose-950/25 border border-rose-500/20 p-2">
+                                        <div className="text-[10px] font-semibold text-rose-300 mb-1">Raised line</div>
+                                        <pre className="whitespace-pre-wrap break-words font-mono text-[10px] text-slate-300">{fixedSuggestion.originalCode}</pre>
+                                      </div>
+                                      <div className="rounded-md bg-emerald-950/25 border border-emerald-500/20 p-2">
+                                        <div className="text-[10px] font-semibold text-emerald-300 mb-1">Changed line</div>
+                                        <pre className="whitespace-pre-wrap break-words font-mono text-[10px] text-emerald-100">{fixedSuggestion.suggestedCode}</pre>
+                                      </div>
+                                    </div>
+                                  );
+                                })()}
+                              </div>
+                            ))}
+
                             {selectedCheckTracker.newlyRaised.map((topic) => (
                               <div
                                 key={topic.id}
@@ -1374,6 +1542,9 @@ export function RepoIssuesView({
                                   {topic.filePath}
                                   {topic.lineNumber ? `:${topic.lineNumber}` : ''}
                                 </div>
+                                <div className="text-[10px] text-amber-300/90">
+                                  This will be checked again on the next commit.
+                                </div>
                               </div>
                             ))}
                           </div>
@@ -1394,18 +1565,20 @@ export function RepoIssuesView({
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
                         <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setReportSubTab('vscode_fixes')}
-                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
-                              reportSubTab === 'vscode_fixes'
-                                ? 'bg-sky-600 text-white'
-                                : 'text-sky-300 hover:text-white bg-sky-500/10 border border-sky-500/30'
-                            }`}
-                          >
-                            <Code2 className="w-3.5 h-3.5" />
-                            Web VS Code Fixes ({reviewDetail.suggestions?.length || 0})
-                          </button>
+                          {hasPendingReviewFixes(reviewDetail) && (
+                            <button
+                              type="button"
+                              onClick={() => setReportSubTab('vscode_fixes')}
+                              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                                reportSubTab === 'vscode_fixes'
+                                  ? 'bg-sky-600 text-white'
+                                  : 'text-sky-300 hover:text-white bg-sky-500/10 border border-sky-500/30'
+                              }`}
+                            >
+                              <Code2 className="w-3.5 h-3.5" />
+                              Web VS Code Fixes ({reviewDetail.suggestions?.length || 0})
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => setReportSubTab('diff')}
@@ -1497,12 +1670,24 @@ export function RepoIssuesView({
 
                       {reportSubTab === 'findings' && (
                         <FindingsList
-                          findings={filteredReportFindings}
-                          emptyMessage="No findings match this filter. Checks passed cleanly."
-                          onOpenInVsCode={(finding) => openVsCodeForFile(finding.filePath)}
-                          onOpenAllInVsCode={() => openVsCodeForFile(null)}
-                          onOpenInNewTab={(finding) =>
-                            openWebVsCodeTab(reviewDetail.id, finding?.filePath || null)
+                          findings={hasPendingReviewFixes(reviewDetail) ? filteredReportFindings : []}
+                          emptyMessage={
+                            reviewDetail.status === 'completed' && !hasPendingReviewFixes(reviewDetail)
+                              ? 'Code review completed cleanly — no open issues and no code changes needed.'
+                              : 'No findings match this filter. Checks passed cleanly.'
+                          }
+                          onOpenInVsCode={
+                            hasPendingReviewFixes(reviewDetail)
+                              ? (finding) => openVsCodeForFile(finding.filePath)
+                              : undefined
+                          }
+                          onOpenAllInVsCode={
+                            hasPendingReviewFixes(reviewDetail) ? () => openVsCodeForFile(null) : undefined
+                          }
+                          onOpenInNewTab={
+                            hasPendingReviewFixes(reviewDetail)
+                              ? (finding) => openWebVsCodeTab(reviewDetail.id, finding?.filePath || null)
+                              : undefined
                           }
                         />
                       )}
@@ -1518,8 +1703,8 @@ export function RepoIssuesView({
                             );
                           }}
                           onCommitted={() => {
-                            loadReviewDetail(reviewDetail.id);
-                            loadOverview(activeRepo.id);
+                            void loadReviewDetail(reviewDetail.id, { silent: true });
+                            void loadOverview(activeRepo.id, { silent: true });
                             onRefresh();
                           }}
                         />
@@ -1761,11 +1946,37 @@ export function RepoIssuesView({
                     </div>
 
                     {topic.recommendation && (
-                      <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800/90 text-xs text-slate-300">
-                        <span className="font-semibold text-indigo-300">
-                          {topic.status === 'resolved' ? 'Fix Applied: ' : 'Recommended Fix: '}
-                        </span>
-                        {topic.recommendation}
+                      <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800/90 text-xs text-slate-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <span className="font-semibold text-indigo-300">
+                            {topic.status === 'resolved' ? 'Fix Applied: ' : 'Recommended Fix: '}
+                          </span>
+                          {topic.recommendation}
+                        </div>
+                        {topic.status === 'open' && (
+                          <button
+                            type="button"
+                            disabled={resolvingTopicId === topic.id}
+                            onClick={() => void handleResolveTopic(topic)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-[11px] font-semibold shrink-0 transition-colors"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            {resolvingTopicId === topic.id ? 'Solving...' : 'Mark Solved'}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {!topic.recommendation && topic.status === 'open' && (
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          disabled={resolvingTopicId === topic.id}
+                          onClick={() => void handleResolveTopic(topic)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-[11px] font-semibold transition-colors"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          {resolvingTopicId === topic.id ? 'Solving...' : 'Mark Solved'}
+                        </button>
                       </div>
                     )}
                   </div>
@@ -1892,50 +2103,6 @@ export function RepoIssuesView({
       {/* ===================================================================== */}
       {workspaceSection === 'check_branches' && activeRepo && (
         <div className="space-y-5">
-          {/* Shared AI Engine & .md Rules Bar (Applies to both Single-Branch Check & Compare) */}
-          <div className="bg-slate-900/75 border border-slate-800 rounded-xl">
-            <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => setShowSingleBranchOptions((v) => !v)}
-                className="inline-flex items-center gap-2 text-xs font-semibold text-slate-200 hover:text-white"
-              >
-                <SlidersHorizontal className="w-4 h-4 text-indigo-400" />
-                <span>AI Engine &amp; Coding Standards (.md)</span>
-                <span className="text-[11px] font-normal text-slate-400">
-                  ({formatCheckSelectionSummary(singleBranchCheckSelection, settings)})
-                </span>
-                {showSingleBranchOptions ? (
-                  <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
-                ) : (
-                  <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={onNavigateStandards}
-                className="text-[11px] text-indigo-400 hover:underline inline-flex items-center gap-1"
-              >
-                <BookOpenCheck className="w-3.5 h-3.5" />
-                Manage .md Files ({standards.length})
-              </button>
-            </div>
-            {showSingleBranchOptions && (
-              <div className="px-4 pb-4 pt-2 border-t border-slate-800/80">
-                <CheckOptionsBar
-                  compact
-                  standards={standards}
-                  settings={settings}
-                  value={singleBranchCheckSelection}
-                  onChange={setSingleBranchCheckSelection}
-                  onStandardsUpdated={onRefresh}
-                  onError={(msg) => setBanner({ type: 'err', text: msg })}
-                />
-              </div>
-            )}
-          </div>
-
           {/* 1. Check Latest Commit on Any Single Branch */}
           {!(activeRepo.provider === 'local' && !activeRepo.localHasGit) && (
             <div className="bg-slate-900/75 border border-emerald-500/30 rounded-xl p-5 space-y-4">
@@ -2052,7 +2219,7 @@ export function RepoIssuesView({
                     type="button"
                     disabled={analyzing || !targetSingleBranch.trim()}
                     onClick={() =>
-                      handleRunBranchCheck(targetSingleBranch, singleBranchCheckSelection)
+                      handleRunBranchCheck(targetSingleBranch, repoCheckSelection)
                     }
                     className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors disabled:opacity-50"
                   >
@@ -2088,9 +2255,10 @@ export function RepoIssuesView({
             settings={settings}
             defaultMdFolderPath={settings?.defaultMdFolderPath}
             lockedRepository={activeRepo}
-            sharedCheckSelection={singleBranchCheckSelection}
+            sharedCheckSelection={repoCheckSelection}
             hideCheckOptionsBar
             onOpenOnboarding={onOpenOnboarding}
+            onOpenAiSettings={onOpenAiSettings}
             onNavigateStandards={onNavigateStandards}
             onRefresh={() => {
               if (effectiveRepoId) loadOverview(effectiveRepoId);

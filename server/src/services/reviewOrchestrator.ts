@@ -14,13 +14,16 @@ import {
   listCodingStandards,
   listDefaultCodingStandards,
   listRepositories,
+  requireConfiguredUserAiAgent,
   updateRepository,
   resetCodeReviewResults,
+  updateReviewIssueLifecycle,
   updateReviewScoreAndVerdict,
   updateCodeReviewSnapshot,
 } from '../db/database.js';
 import {
   AiProviderType,
+  AnalyzedFindingInput,
   CodeReviewDetailDto,
   CodingStandardRecord,
   DiffFile,
@@ -39,6 +42,7 @@ import {
   buildScopeKey,
   checkDuplicateCommitAttempt,
   reconcileCommitIssueTopics,
+  topicToAnalyzedFinding,
 } from './issueLifecycle.js';
 import {
   detectStandardsMatchingDiff,
@@ -59,6 +63,39 @@ import { sendReviewToSlack } from './slackService.js';
 
 const activeRepoJobs = new Set<string>();
 const activeBranchCompareJobs = new Set<string>();
+
+/**
+ * Persists findings and AI/static code suggestions for a review run cleanly.
+ */
+function persistReviewFindingsAndSuggestions(
+  reviewId: string,
+  repositoryId: string,
+  findingsToStore: AnalyzedFindingInput[],
+  analyzedFindings: AnalyzedFinding[],
+  diffFiles: DiffFile[]
+): void {
+  resetCodeReviewResults(reviewId);
+  const insertedFindings = insertFindings(reviewId, repositoryId, findingsToStore);
+
+  const aiSuggestedCodeByFindingKey = new Map<string, string>();
+  for (const f of analyzedFindings) {
+    if (f.suggestedCode && f.suggestedCode.trim()) {
+      aiSuggestedCodeByFindingKey.set(
+        `${f.filePath}:${f.lineNumber ?? 0}:${f.category}`,
+        f.suggestedCode
+      );
+    }
+  }
+
+  const generatedSuggestions = generateCodeSuggestionsForFindings({
+    findings: insertedFindings,
+    diffFiles,
+    aiSuggestedCodeByFindingKey,
+  });
+  if (generatedSuggestions.length > 0) {
+    insertCodeSuggestions(reviewId, repositoryId, generatedSuggestions);
+  }
+}
 
 function summarizeAnalysisWithLifecycle(params: {
   repositoryId: string;
@@ -83,17 +120,28 @@ function summarizeAnalysisWithLifecycle(params: {
     analyzedFindings: params.analysis.findings,
   });
 
-  const criticalCount = newFindings.filter((f) => f.severity === 'critical').length;
-  const highCount = newFindings.filter((f) => f.severity === 'high').length;
-  const mediumCount = newFindings.filter((f) => f.severity === 'medium').length;
-  const lowCount = newFindings.filter((f) => f.severity === 'low').length;
+  const criticalCount =
+    newFindings.filter((f) => f.severity === 'critical').length +
+    lifecycle.alreadyRaisedTopics.filter((t) => t.severity === 'critical').length;
+  const highCount =
+    newFindings.filter((f) => f.severity === 'high').length +
+    lifecycle.alreadyRaisedTopics.filter((t) => t.severity === 'high').length;
+  const mediumCount =
+    newFindings.filter((f) => f.severity === 'medium').length +
+    lifecycle.alreadyRaisedTopics.filter((t) => t.severity === 'medium').length;
+  const lowCount =
+    newFindings.filter((f) => f.severity === 'low').length +
+    lifecycle.alreadyRaisedTopics.filter((t) => t.severity === 'low').length;
+
+  const hasOpenIssues =
+    newFindings.length > 0 || lifecycle.alreadyRaisedTopics.length > 0;
 
   const scoreEval = calculateProductionRiskScore({
     criticalCount,
     highCount,
     mediumCount,
     lowCount,
-    majorChanges: newFindings.length > 0 ? params.analysis.majorChanges : [],
+    majorChanges: hasOpenIssues ? params.analysis.majorChanges : [],
     files: params.comparison.files,
     totalAdditions: params.comparison.totalAdditions,
     totalDeletions: params.comparison.totalDeletions,
@@ -107,8 +155,14 @@ function summarizeAnalysisWithLifecycle(params: {
       ? `${lifecycle.message} ${params.analysis.summary}`.trim()
       : params.analysis.summary;
 
+  const findingsToStore =
+    lifecycle.alreadyRaisedTopics.length > 0
+      ? [...newFindings, ...lifecycle.alreadyRaisedTopics.map(topicToAnalyzedFinding)]
+      : newFindings;
+
   return {
     newFindings,
+    findingsToStore,
     lifecycle,
     criticalCount,
     highCount,
@@ -221,6 +275,9 @@ export async function runRepositoryReview(
     throw new Error('Repository not found.');
   }
 
+  const aiKeyUserId = options?.viewerUserId || repo.ownerUserId || null;
+  const resolvedAi = requireConfiguredUserAiAgent(aiKeyUserId, options?.aiProvider);
+
   activeRepoJobs.add(repositoryId);
   const startedAt = Date.now();
   let reviewId = '';
@@ -280,6 +337,68 @@ export async function runRepositoryReview(
       'commit',
       comparison.branch
     );
+
+    if (standardsUserId) {
+      ensureUserReviewMemoryStandard(standardsUserId);
+    }
+
+    const standardMode = options?.standardMode || 'default';
+    const standards = await resolveStandardsForReview(
+      comparison.files,
+      standardMode,
+      options?.standardIds,
+      options?.mdFolderPath,
+      standardsUserId
+    );
+    const analysis = await analyzeCommitComparison(comparison, {
+      standards,
+      standardMode,
+      aiProvider: resolvedAi.provider,
+      aiModel: options?.aiModel,
+      settingsUserId: aiKeyUserId,
+      requireUserAiKey: true,
+    });
+
+    const finalized = summarizeAnalysisWithLifecycle({
+      repositoryId: repo.id,
+      reviewType: 'commit',
+      scopeKey,
+      commitSha: comparison.commitSha,
+      comparison,
+      analysis,
+      settingsUserId: settingsOwnerUserId,
+    });
+
+    // If earlier raised issues remain unfixed with no new issues and no resolved fixes,
+    // preserve the existing review log and notify caller instead of creating/wiping logs or spamming Slack.
+    if (
+      finalized.lifecycle.status === 'already_raised' &&
+      finalized.lifecycle.alreadyRaisedTopics.length > 0 &&
+      latestBranchReview &&
+      latestBranchReview.status === 'completed'
+    ) {
+      const preservedLifecycle = {
+        ...finalized.lifecycle,
+        deduplicated: true,
+        message: `Code review already raised ${finalized.lifecycle.alreadyRaisedTopics.length} open issue(s) (commit ${comparison.commitSha.slice(0, 7)}) that are not fixed yet. Please fix those logged issues first — no new log was created.`,
+      };
+      updateReviewIssueLifecycle(latestBranchReview.id, preservedLifecycle);
+      updateRepository(repo.id, {
+        lastCheckedCommitSha: comparison.commitSha,
+        lastReviewStatus: 'completed',
+        lastReviewAt: new Date().toISOString(),
+        ...(detectedHasGit !== undefined ? { localHasGit: detectedHasGit } : {}),
+        ...(nextSnapshotJson !== undefined ? { localSnapshotJson: nextSnapshotJson } : {}),
+      });
+      logger.info('Preserved existing review log because raised issues remain unfixed', {
+        repositoryId: repo.id,
+        reviewId: latestBranchReview.id,
+        commitSha: comparison.commitSha.slice(0, 7),
+        openTopics: preservedLifecycle.activeOpenCount,
+      });
+      return getCodeReviewDetail(latestBranchReview.id);
+    }
+
     if (latestBranchReview && latestBranchReview.commitSha !== comparison.commitSha) {
       updateCodeReviewSnapshot(latestBranchReview.id, {
         branch: comparison.branch,
@@ -306,60 +425,18 @@ export async function runRepositoryReview(
         compareUrl: comparison.compareUrl,
         status: 'running',
         triggerType,
-        analyzerEngine: options?.aiProvider || settings.aiProvider,
+        analyzerEngine: analysis.engineUsed,
       });
       reviewId = reviewRecord.id;
     }
 
-    if (standardsUserId) {
-      ensureUserReviewMemoryStandard(standardsUserId);
-    }
-
-    const standardMode = options?.standardMode || 'default';
-    const standards = await resolveStandardsForReview(
-      comparison.files,
-      standardMode,
-      options?.standardIds,
-      options?.mdFolderPath,
-      standardsUserId
+    persistReviewFindingsAndSuggestions(
+      reviewId,
+      repo.id,
+      finalized.findingsToStore,
+      analysis.findings,
+      comparison.files
     );
-    const analysis = await analyzeCommitComparison(comparison, {
-      standards,
-      standardMode,
-      aiProvider: options?.aiProvider,
-      aiModel: options?.aiModel,
-      settingsUserId: settingsOwnerUserId,
-    });
-
-    const finalized = summarizeAnalysisWithLifecycle({
-      repositoryId: repo.id,
-      reviewType: 'commit',
-      scopeKey,
-      commitSha: comparison.commitSha,
-      comparison,
-      analysis,
-      settingsUserId: settingsOwnerUserId,
-    });
-
-    resetCodeReviewResults(reviewId);
-    const insertedFindings = insertFindings(reviewId, repo.id, finalized.newFindings);
-    const aiSuggestedCodeByFindingKey = new Map<string, string>();
-    for (const f of analysis.findings) {
-      if (f.suggestedCode && f.suggestedCode.trim()) {
-        aiSuggestedCodeByFindingKey.set(
-          `${f.filePath}:${f.lineNumber ?? 0}:${f.category}`,
-          f.suggestedCode
-        );
-      }
-    }
-    const generatedSuggestions = generateCodeSuggestionsForFindings({
-      findings: insertedFindings,
-      diffFiles: comparison.files,
-      aiSuggestedCodeByFindingKey,
-    });
-    if (generatedSuggestions.length > 0) {
-      insertCodeSuggestions(reviewId, repo.id, generatedSuggestions);
-    }
 
     const durationMs = Date.now() - startedAt;
     completeCodeReview(reviewId, {
@@ -402,7 +479,8 @@ export async function runRepositoryReview(
     });
 
     // Automatically deliver report to configured Slack channel if enabled
-    if (repo.slackEnabled) {
+    // Do not spam Slack when previously raised issues remain unfixed without changes
+    if (repo.slackEnabled && finalized.lifecycle.status !== 'already_raised') {
       await sendReviewToSlack(reviewId).catch((err) => {
         logger.error('Failed to send Slack report after review completion', err);
       });
@@ -439,45 +517,23 @@ export async function runRepositoryReview(
         errorMessage,
         durationMs,
       });
-    } else {
-      const failedRecord = createCodeReview({
-        repositoryId: repo.id,
-        branch: options?.branchOverride || repo.selectedBranch || repo.defaultBranch || 'main',
-        commitSha: repo.lastCheckedCommitSha || 'unknown',
-        parentCommitSha: null,
-        commitMessage: 'Failed to fetch latest commit',
-        commitAuthor: 'System',
-        commitAuthorEmail: null,
-        committedAt: new Date().toISOString(),
-        compareUrl: null,
-        status: 'failed',
-        triggerType,
-        analyzerEngine: 'builtin',
+      updateRepository(repo.id, {
+        lastReviewStatus: 'failed',
+        lastReviewAt: new Date().toISOString(),
       });
-      reviewId = failedRecord.id;
-      completeCodeReview(reviewId, {
-        status: 'failed',
-        analyzerEngine: 'builtin',
-        riskScore: 0,
-        productionVerdict: 'NEEDS_REVIEW',
-        summary: `Analysis failed: ${errorMessage}`,
-        filesChangedCount: 0,
-        additions: 0,
-        deletions: 0,
-        criticalCount: 0,
-        highCount: 0,
-        mediumCount: 0,
-        lowCount: 0,
-        diffFiles: [],
-        errorMessage,
-        durationMs,
+    } else {
+      // Do not pollute code_reviews with empty "NEEDS_REVIEW / failed" logs when
+      // pre-analysis fetch fails (e.g. API rate limit, auth error, offline poll).
+      const restoredStatus =
+        repo.lastReviewStatus === 'running'
+          ? repo.lastCheckedCommitSha
+            ? 'completed'
+            : 'never'
+          : repo.lastReviewStatus;
+      updateRepository(repo.id, {
+        lastReviewStatus: restoredStatus,
       });
     }
-
-    updateRepository(repo.id, {
-      lastReviewStatus: 'failed',
-      lastReviewAt: new Date().toISOString(),
-    });
 
     logger.error('Repository code review failed', err);
     throw err;
@@ -520,6 +576,9 @@ export async function runBranchComparisonReview(
     throw new Error('Repository not found.');
   }
 
+  const aiKeyUserId = options?.viewerUserId || repo.ownerUserId || null;
+  const resolvedAi = requireConfiguredUserAiAgent(aiKeyUserId, options?.aiProvider);
+
   activeBranchCompareJobs.add(jobKey);
   const startedAt = Date.now();
   let reviewId = '';
@@ -558,6 +617,60 @@ export async function runBranchComparisonReview(
       base,
       target
     );
+
+    if (standardsUserId) {
+      ensureUserReviewMemoryStandard(standardsUserId);
+    }
+
+    const standardModeBranch = options?.standardMode || 'default';
+    const standardsBranch = await resolveStandardsForReview(
+      comparison.files,
+      standardModeBranch,
+      options?.standardIds,
+      options?.mdFolderPath,
+      standardsUserId
+    );
+    const analysis = await analyzeCommitComparison(comparison, {
+      standards: standardsBranch,
+      standardMode: standardModeBranch,
+      aiProvider: resolvedAi.provider,
+      aiModel: options?.aiModel,
+      settingsUserId: aiKeyUserId,
+      requireUserAiKey: true,
+    });
+
+    const finalized = summarizeAnalysisWithLifecycle({
+      repositoryId: repo.id,
+      reviewType: 'branch_diff',
+      scopeKey,
+      commitSha: comparison.commitSha,
+      comparison,
+      analysis,
+      settingsUserId: settingsOwnerUserId,
+    });
+
+    if (
+      finalized.lifecycle.status === 'already_raised' &&
+      finalized.lifecycle.alreadyRaisedTopics.length > 0 &&
+      latestBranchReview &&
+      latestBranchReview.status === 'completed'
+    ) {
+      const preservedLifecycle = {
+        ...finalized.lifecycle,
+        deduplicated: true,
+        message: `Branch comparison already has ${finalized.lifecycle.alreadyRaisedTopics.length} unfixed open issue(s). Please fix those logged issues first — no new log was created.`,
+      };
+      updateReviewIssueLifecycle(latestBranchReview.id, preservedLifecycle);
+      logger.info('Preserved existing branch comparison review with unfixed raised issues', {
+        repositoryId: repo.id,
+        reviewId: latestBranchReview.id,
+        baseBranch: base,
+        targetBranch: target,
+        openTopics: preservedLifecycle.activeOpenCount,
+      });
+      return getCodeReviewDetail(latestBranchReview.id)!;
+    }
+
     if (latestBranchReview && latestBranchReview.commitSha !== comparison.commitSha) {
       updateCodeReviewSnapshot(latestBranchReview.id, {
         branch: comparison.branch,
@@ -591,60 +704,18 @@ export async function runBranchComparisonReview(
         compareUrl: comparison.compareUrl,
         status: 'running',
         triggerType: 'manual',
-        analyzerEngine: options?.aiProvider || settings.aiProvider,
+        analyzerEngine: analysis.engineUsed,
       });
       reviewId = reviewRecord.id;
     }
 
-    if (standardsUserId) {
-      ensureUserReviewMemoryStandard(standardsUserId);
-    }
-
-    const standardModeBranch = options?.standardMode || 'default';
-    const standardsBranch = await resolveStandardsForReview(
-      comparison.files,
-      standardModeBranch,
-      options?.standardIds,
-      options?.mdFolderPath,
-      standardsUserId
+    persistReviewFindingsAndSuggestions(
+      reviewId,
+      repo.id,
+      finalized.findingsToStore,
+      analysis.findings,
+      comparison.files
     );
-    const analysis = await analyzeCommitComparison(comparison, {
-      standards: standardsBranch,
-      standardMode: standardModeBranch,
-      aiProvider: options?.aiProvider,
-      aiModel: options?.aiModel,
-      settingsUserId: settingsOwnerUserId,
-    });
-
-    const finalized = summarizeAnalysisWithLifecycle({
-      repositoryId: repo.id,
-      reviewType: 'branch_diff',
-      scopeKey,
-      commitSha: comparison.commitSha,
-      comparison,
-      analysis,
-      settingsUserId: settingsOwnerUserId,
-    });
-
-    resetCodeReviewResults(reviewId);
-    const insertedBranchFindings = insertFindings(reviewId, repo.id, finalized.newFindings);
-    const branchAiSuggestedMap = new Map<string, string>();
-    for (const f of analysis.findings) {
-      if (f.suggestedCode && f.suggestedCode.trim()) {
-        branchAiSuggestedMap.set(
-          `${f.filePath}:${f.lineNumber ?? 0}:${f.category}`,
-          f.suggestedCode
-        );
-      }
-    }
-    const generatedBranchSuggestions = generateCodeSuggestionsForFindings({
-      findings: insertedBranchFindings,
-      diffFiles: comparison.files,
-      aiSuggestedCodeByFindingKey: branchAiSuggestedMap,
-    });
-    if (generatedBranchSuggestions.length > 0) {
-      insertCodeSuggestions(reviewId, repo.id, generatedBranchSuggestions);
-    }
 
     const durationMs = Date.now() - startedAt;
     completeCodeReview(reviewId, {
@@ -687,6 +758,7 @@ export async function runBranchComparisonReview(
 
     const shouldSendSlack =
       repo.slackEnabled &&
+      finalized.lifecycle.status !== 'already_raised' &&
       (options?.sendSlack || (options?.sendSlackIfHighRisk && isHighRisk));
 
     if (shouldSendSlack) {
@@ -836,9 +908,13 @@ export async function reviewAllRepositoriesWithStandards(options: {
     reviewId?: string;
     riskScore?: number;
     productionVerdict?: string;
+    deduplicated?: boolean;
+    lifecycleStatus?: string;
+    openIssuesCount?: number;
     error?: string;
   }>;
 }> {
+  requireConfiguredUserAiAgent(options.viewerUserId || null, options.aiProvider);
   const repos = listRepositories(options.viewerUserId);
   const results: Array<{
     repositoryId: string;
@@ -847,6 +923,9 @@ export async function reviewAllRepositoriesWithStandards(options: {
     reviewId?: string;
     riskScore?: number;
     productionVerdict?: string;
+    deduplicated?: boolean;
+    lifecycleStatus?: string;
+    openIssuesCount?: number;
     error?: string;
   }> = [];
 
@@ -871,6 +950,9 @@ export async function reviewAllRepositoriesWithStandards(options: {
         reviewId: review?.id,
         riskScore: review?.riskScore,
         productionVerdict: review?.productionVerdict,
+        deduplicated: review?.issueLifecycle?.deduplicated,
+        lifecycleStatus: review?.issueLifecycle?.status,
+        openIssuesCount: review?.issueLifecycle?.activeOpenCount,
       });
     } catch (err) {
       failedCount += 1;

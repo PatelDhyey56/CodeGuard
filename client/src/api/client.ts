@@ -144,7 +144,7 @@ export const api = {
     autoReviewEnabled: boolean;
     slackEnabled: boolean;
     slackChannelOverride?: string | null;
-    runInitialAnalysis: boolean;
+    runInitialAnalysis?: boolean;
   }) {
     return request<{ repository: Repository; initialReview: CodeReviewDetail | null }>(
       '/api/repositories',
@@ -224,6 +224,16 @@ export const api = {
   deleteRepository(id: string) {
     return request<{ deleted: boolean }>(`/api/repositories/${id}`, {
       method: 'DELETE',
+    });
+  },
+
+  resolveIssueTopic(repositoryId: string, topicId: string) {
+    return request<{
+      solvedTopic: { id: string; title: string; status: string } | null;
+      activeOpenCount: number;
+      updatedReviewId: string | null;
+    }>(`/api/repositories/${repositoryId}/issue-topics/${topicId}/resolve`, {
+      method: 'POST',
     });
   },
 
@@ -332,6 +342,9 @@ export const api = {
         reviewId?: string;
         riskScore?: number;
         productionVerdict?: string;
+        deduplicated?: boolean;
+        lifecycleStatus?: string;
+        openIssuesCount?: number;
         error?: string;
       }>;
     }>('/api/standards/review-all-repos', {
@@ -535,6 +548,20 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
+  },
+
+  testAiConnection(payload: {
+    aiProvider: Exclude<AiProviderType, 'builtin'>;
+    aiApiKey?: string;
+    aiBaseUrl?: string;
+  }) {
+    return request<{ ok: boolean; provider: AiProviderType; message: string }>(
+      '/api/settings/test-ai',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
   },
 
   seedSampleData() {

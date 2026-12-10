@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { BookOpenCheck, Cpu } from 'lucide-react';
+import { AlertTriangle, BookOpenCheck, Cpu, KeyRound } from 'lucide-react';
 import { api } from '../api/client';
+import { ToastTone } from './ToastContainer';
 import {
   AiProviderType,
   CodingStandard,
@@ -8,6 +9,46 @@ import {
   StandardSelectionMode,
 } from '../types';
 import { FolderDropzone } from './FolderDropzone';
+
+export function hasConfiguredUserAiKey(settings: PublicSettings | null | undefined): boolean {
+  if (!settings) return false;
+  if (
+    (settings.aiCredentials || []).some(
+      (credential) => credential.provider !== 'builtin' && Boolean(credential.maskedKey)
+    )
+  ) {
+    return true;
+  }
+  return settings.aiProvider !== 'builtin' && Boolean(settings.hasAiApiKey);
+}
+
+export function guardUserAiKeyForReview(
+  settings: PublicSettings | null | undefined,
+  popup: {
+    showToast: (options: {
+      tone?: ToastTone;
+      title: string;
+      message: string;
+      durationMs?: number;
+      actionLabel?: string;
+      onAction?: () => void;
+    }) => string;
+  },
+  onOpenAiSettings?: () => void
+): boolean {
+  if (hasConfiguredUserAiKey(settings)) return true;
+  popup.showToast({
+    tone: 'warning',
+    title: 'AI Agent Key Required',
+    message:
+      'Please add your own AI agent API key (OpenAI, Gemini, Anthropic, or Custom) in Settings → AI Engine before reviewing code.',
+    durationMs: 6500,
+    ...(onOpenAiSettings
+      ? { actionLabel: 'Add AI Key', onAction: onOpenAiSettings }
+      : {}),
+  });
+  return false;
+}
 
 export interface CheckSelectionState {
   standardChoice: string; // 'default' | 'auto' | 'folder' | 'none' | `std:${id}`
@@ -32,7 +73,12 @@ export function formatCheckSelectionSummary(
   settings: PublicSettings | null
 ): string {
   const resolved = resolveCheckPayload(selection);
-  const engine = resolved.aiProvider || settings?.aiProvider || 'builtin';
+  const configured = hasConfiguredUserAiKey(settings);
+  const engine =
+    resolved.aiProvider ||
+    (configured && settings?.aiProvider && settings.aiProvider !== 'builtin'
+      ? settings.aiProvider
+      : 'AI Key Required');
   const rulesLabel =
     resolved.standardMode === 'none'
       ? 'No .md'
@@ -103,14 +149,9 @@ interface CheckOptionsBarProps {
   onChange: (next: CheckSelectionState) => void;
   onStandardsUpdated?: () => void;
   onError?: (message: string) => void;
+  onOpenAiSettings?: () => void;
   compact?: boolean;
 }
-
-const DEFAULT_BUILTIN_MODELS = [
-  { id: 'default', label: 'Built-in Auto-Safe AI Check (Default)' },
-  { id: 'builtin-strict-production', label: 'Built-in Strict Production Shield' },
-  { id: 'builtin-fast-diff', label: 'Built-in Fast Diff Scanner' },
-];
 
 export function CheckOptionsBar({
   standards,
@@ -119,25 +160,32 @@ export function CheckOptionsBar({
   onChange,
   onStandardsUpdated,
   onError,
+  onOpenAiSettings,
   compact = false,
 }: CheckOptionsBarProps) {
   const [uploadingFolder, setUploadingFolder] = useState(false);
 
-  const activeProvider = settings?.aiProvider || 'builtin';
+  const hasAiKey = hasConfiguredUserAiKey(settings);
+  const savedExternalProviders = Array.from(
+    new Set([
+      ...((settings?.aiCredentials || [])
+        .map((c) => c.provider)
+        .filter((p): p is Exclude<AiProviderType, 'builtin'> => p !== 'builtin')),
+      ...(settings?.aiProvider && settings.aiProvider !== 'builtin' && settings.hasAiApiKey
+        ? [settings.aiProvider as Exclude<AiProviderType, 'builtin'>]
+        : []),
+    ])
+  );
+  const activeProvider: Exclude<AiProviderType, 'builtin'> =
+    settings?.aiProvider && settings.aiProvider !== 'builtin' && settings.hasAiApiKey
+      ? settings.aiProvider
+      : savedExternalProviders[0] || 'openai';
   const activeModel = settings?.aiModel || 'default';
   const catalog = settings?.modelCatalog;
-  const externalProviderConfigured =
-    activeProvider !== 'builtin' && Boolean(settings?.hasAiApiKey);
-  const configuredProviderModels =
-    externalProviderConfigured && catalog?.[activeProvider]
-      ? catalog[activeProvider]
-      : [];
-  const builtinModels = catalog?.builtin || DEFAULT_BUILTIN_MODELS;
 
-  const defaultAiLabel =
-    activeProvider === 'builtin'
-      ? `AI Default (Settings: Built-in • ${activeModel === 'default' ? 'Auto-Safe' : activeModel})`
-      : `AI Default (Settings: ${activeProvider.toUpperCase()} • ${activeModel})`;
+  const defaultAiLabel = hasAiKey
+    ? `AI Default (${activeProvider.toUpperCase()} • ${activeModel === 'default' ? 'Auto' : activeModel})`
+    : 'AI Agent Key Required (Setup in Settings)';
 
   return (
     <div className={compact ? 'space-y-2' : 'space-y-3'}>
@@ -202,45 +250,75 @@ export function CheckOptionsBar({
             </label>
           )}
           <select
-            value={value.aiChoice}
+            value={hasAiKey ? value.aiChoice : ''}
             onChange={(e) =>
               onChange({
                 ...value,
                 aiChoice: e.target.value,
               })
             }
+            disabled={!hasAiKey}
             aria-label="AI check model"
             className={
               compact
-                ? 'w-full sm:w-auto sm:max-w-[245px] min-w-0 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-emerald-200 truncate'
-                : 'w-full min-w-0 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-indigo-500'
+                ? `w-full sm:w-auto sm:max-w-[260px] min-w-0 px-2.5 py-1.5 rounded-lg bg-slate-950 border text-xs truncate ${
+                    hasAiKey
+                      ? 'border-slate-700 text-emerald-200'
+                      : 'border-amber-500/40 text-amber-300 opacity-85'
+                  }`
+                : `w-full min-w-0 px-3 py-2 rounded-lg bg-slate-900 border text-xs focus:outline-none focus:border-indigo-500 ${
+                    hasAiKey
+                      ? 'border-slate-700 text-white'
+                      : 'border-amber-500/40 text-amber-300 opacity-85'
+                  }`
             }
           >
             <option value="">{defaultAiLabel}</option>
 
-            {configuredProviderModels.length > 0 && (
-              <optgroup label={`Configured ${activeProvider.toUpperCase()} Models (Settings)`}>
-                {configuredProviderModels.map((opt) => (
-                  <option
-                    key={`${activeProvider}::${opt.id}`}
-                    value={`${activeProvider}::${opt.id}`}
-                  >
-                    {activeProvider.toUpperCase()}: {opt.label}
-                  </option>
-                ))}
-              </optgroup>
-            )}
-
-            <optgroup label="Built-in AI Models (Always Available)">
-              {builtinModels.map((opt) => (
-                <option key={`builtin::${opt.id}`} value={`builtin::${opt.id}`}>
-                  {opt.label}
-                </option>
-              ))}
-            </optgroup>
+            {savedExternalProviders.map((prov) => {
+              const provModels = catalog?.[prov] || [];
+              if (provModels.length === 0) return null;
+              return (
+                <optgroup key={prov} label={`Your Saved ${prov.toUpperCase()} Key`}>
+                  {provModels.map((opt) => (
+                    <option key={`${prov}::${opt.id}`} value={`${prov}::${opt.id}`}>
+                      {prov.toUpperCase()}: {opt.label}
+                    </option>
+                  ))}
+                </optgroup>
+              );
+            })}
           </select>
+          {!hasAiKey && onOpenAiSettings && (
+            <button
+              type="button"
+              onClick={onOpenAiSettings}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-[11px] font-semibold text-amber-200 shrink-0"
+            >
+              <KeyRound className="w-3 h-3" />
+              Add AI Key
+            </button>
+          )}
         </div>
       </div>
+
+      {!hasAiKey && !compact && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-amber-950/30 border border-amber-500/35 text-xs text-amber-200">
+          <span className="inline-flex items-center gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            Add your own AI agent API key in Settings → AI Engine before running code reviews.
+          </span>
+          {onOpenAiSettings && (
+            <button
+              type="button"
+              onClick={onOpenAiSettings}
+              className="px-2.5 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-[11px] font-semibold text-amber-100"
+            >
+              Open AI Settings
+            </button>
+          )}
+        </div>
+      )}
 
       {value.standardChoice === 'folder' && (
         <FolderDropzone

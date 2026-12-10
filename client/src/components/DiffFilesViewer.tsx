@@ -12,11 +12,7 @@ export function DiffFilesViewer({
   const [expandedFiles, setExpandedFiles] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
-    const initial: Record<string, boolean> = {};
-    diffFiles.slice(0, 6).forEach((f) => {
-      initial[f.filename] = true;
-    });
-    setExpandedFiles(initial);
+    setExpandedFiles({});
   }, [diffFiles]);
 
   if (diffFiles.length === 0) {

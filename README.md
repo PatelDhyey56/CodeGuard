@@ -11,16 +11,17 @@ An AI-powered Code Review, Two-Branch Comparison, Coding Standards Enforcement, 
   - Latest analysis spotlight & Recent Production Risk Findings feed.
   - 6 interactive charts: Issues Over Time, Repository-wise Distribution, Severity Distribution, Review Activity Over Time, Most Affected Repositories, and Common Problem Categories.
   - Date filters: `Today`, `7 Days`, `30 Days`, `90 Days`, and `Custom Range`.
-- **Git Repository Management & In-Repo Branch Compare Popup (Read-Only Enforced)**
-  - Supports GitHub & GitLab (Public and Private) via read-only OAuth or Personal Access Tokens (PAT), with scope verification warnings.
-  - Per-repo **Compare Branches** popup modal to diff any two branches (`base` vs `target`), highlight **Major Production Changes** (Database, Infrastructure/CI, Dependencies, Auth/Security, Config/Env, API Contracts, Blast Radius), and optionally auto-send high-risk results to Slack.
-  - Branch tracking, per-repo automatic review toggle, per-repo Slack toggle & channel override, push webhook endpoints, and background polling scheduler.
-- **Production Risk Score Engine & Breakdown**
-  - Calibrated `0–100` scoring combining line-level findings, major production areas, change blast radius, and optional AI adjustments with transparent factor breakdown, configurable weights/thresholds, and one-click score recalculation.
-- **Unified Reviews & Slack Alerts Module**
-  - Browse commit and branch-diff reviews, filter high-risk reviews (`At Risk`, `Critical`, `High`), send single or bulk high-risk Slack notifications, inspect Block Kit payloads, and retry failed deliveries.
-- **Settings, `.md` Coding Standards & Custom Recommendations (Bottom-Pinned)**
-  - Upload or create language-specific `.md` coding guidelines, mark files for **Default Mode** or choose from a dropdown during branch comparisons, add preset `.md` suggestions, or define custom recommendations directly in Settings.
+- **User Authentication, Git Accounts & Restricted Sharing**
+  - User login/registration with unique 10-character User IDs (one-click copy with confirmation toast), isolated user workspaces, saved encrypted GitHub/GitLab accounts & access keys (`user_git_credentials`) with verification/default selection, and permission-gated repository sharing (`public` shareable directly, `private` gated by recipient key verification or owner grant, `local` never shareable).
+- **Git & Local Folder Management (`RepositoriesView` + `RepositoryCard`)**
+  - Supports GitHub, GitLab (Public & Private via read-only tokens), and Local Folders (both Git-backed and Non-Git filesystem snapshots via local path, folder picker, or drag-and-drop).
+  - Automatically reads `.gitignore` files (including nested directory rules and negations) when uploading or scanning local folders so gitignored artifacts/files are skipped cleanly.
+  - Per-card 3-action bar (**Scan Folder / Check Latest Code**, **See Logs & Fix**, **Compare & Branches**), top-level check agent & `.md` selector, Edit popup with safe **Delete** confirmation, push webhooks, and auto-review/Slack toggles.
+- **Web VS Code Review Workbench & Issue Resolution Lifecycle**
+  - Side-by-side suggested diffs with surrounding context lines, live full-file editor, **Approve / Reject / Approve All / Reject All** controls with scroll-position preservation, **Final Approve & Download (.zip)**, **Final Approve & Create 1 Commit**, new-tab VS Code mode with live cross-tab sync, and direct **Mark Solved** controls on the Repo Issues view.
+  - Non-blocking Toast notifications for status/alerts and deduplicated review-log lifecycle tracking (preventing duplicate/failed `NEEDS_REVIEW` or wiped review logs while automatically hiding code diff/fix editors once reviews complete cleanly).
+- **Production Risk Score Engine, Slack Alerts & `.md` Coding Standards**
+  - Calibrated `0–100` scoring combining line-level findings, 7-area Major Production Changes, change blast radius, and optional AI adjustments, plus `.md` language rules/folder bundling, personal `review-activity-memory.md` learning, and Block Kit Slack alerts.
 
 ## Quick Start
 
@@ -31,11 +32,11 @@ npm run install:all
 # 2. (Optional) Copy environment template
 cp .env.example .env
 
-# 3. Start both backend API (port 4000) and React UI (port 5173)
+# 3. Start both backend API (port 4000) and React UI (port 5173, exposed on localhost & local network)
 npm run dev
 ```
 
-Open `http://localhost:5173` in your browser.
+Open `http://localhost:5173` on this machine, or `http://<your-local-ip>:5173` from other devices on your local network.
 
 ### Production Build & Run
 
@@ -43,6 +44,8 @@ Open `http://localhost:5173` in your browser.
 npm run build
 npm start
 ```
+
+Serves both UI and API on port `4000` (`http://localhost:4000` and `http://<your-local-ip>:4000`).
 
 ### Run Tests
 

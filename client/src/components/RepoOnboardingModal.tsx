@@ -10,8 +10,8 @@ import {
   GitBranch,
   KeyRound,
   Lock,
-  Play,
   ShieldCheck,
+  Trash2,
   Unlock,
   User,
   X,
@@ -43,6 +43,7 @@ interface RepoOnboardingModalProps {
   } | null;
   onClose: () => void;
   onCreated: (reviewId?: string) => void;
+  onDelete?: (repository: Repository) => Promise<boolean> | void;
 }
 
 export function RepoOnboardingModal({
@@ -53,6 +54,7 @@ export function RepoOnboardingModal({
   oauthPrefill,
   onClose,
   onCreated,
+  onDelete,
 }: RepoOnboardingModalProps) {
   const isEditing = Boolean(editRepository);
   const [name, setName] = useState('');
@@ -70,10 +72,9 @@ export function RepoOnboardingModal({
   const [credentialLabel, setCredentialLabel] = useState('');
   const [saveCredential, setSaveCredential] = useState(true);
   const [tokenScopeSummary, setTokenScopeSummary] = useState('');
-  const [autoReviewEnabled, setAutoReviewEnabled] = useState(true);
+  const [autoReviewEnabled, setAutoReviewEnabled] = useState(false);
   const [slackEnabled, setSlackEnabled] = useState(true);
   const [slackChannelOverride, setSlackChannelOverride] = useState('');
-  const [runInitialAnalysis, setRunInitialAnalysis] = useState(true);
   const [resetSnapshot, setResetSnapshot] = useState(false);
   const [localInputMode, setLocalInputMode] = useState<'upload' | 'path'>('upload');
   const [uploadedBatch, setUploadedBatch] = useState<CollectedMdBatch | null>(null);
@@ -82,6 +83,7 @@ export function RepoOnboardingModal({
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -105,7 +107,6 @@ export function RepoOnboardingModal({
       setAutoReviewEnabled(editRepository.autoReviewEnabled);
       setSlackEnabled(editRepository.slackEnabled);
       setSlackChannelOverride(editRepository.slackChannelOverride || '');
-      setRunInitialAnalysis(false);
       setResetSnapshot(false);
       setLocalInputMode(editRepository.owner === 'local-upload' ? 'upload' : 'path');
       setUploadedBatch(null);
@@ -128,10 +129,9 @@ export function RepoOnboardingModal({
       setCredentialLabel('');
       setSaveCredential(true);
       setTokenScopeSummary(oauthPrefill?.scopeSummary || '');
-      setAutoReviewEnabled(true);
+      setAutoReviewEnabled(false);
       setSlackEnabled(true);
       setSlackChannelOverride('');
-      setRunInitialAnalysis(true);
       setResetSnapshot(false);
       setLocalInputMode('upload');
       setUploadedBatch(null);
@@ -234,16 +234,15 @@ export function RepoOnboardingModal({
       if (provider === 'local' && localInputMode === 'upload') {
         if (editRepository) {
           if (uploadedBatch && uploadedBatch.files.length > 0) {
-            const res = await api.updateLocalRepositoryUpload(editRepository.id, {
+            await api.updateLocalRepositoryUpload(editRepository.id, {
               name: name.trim() || editRepository.name,
               files: uploadedBatch.files,
               resetSnapshot,
-              runInitialAnalysis,
               autoReviewEnabled,
               slackEnabled,
               slackChannelOverride: slackChannelOverride.trim() || null,
             });
-            onCreated(res.review?.id);
+            onCreated();
             onClose();
             return;
           }
@@ -253,16 +252,15 @@ export function RepoOnboardingModal({
               'Please drag & drop or choose a local folder / code files to upload.'
             );
           }
-          const res = await api.uploadLocalRepository({
+          await api.uploadLocalRepository({
             name: name.trim() || uploadedBatch.folderLabel || 'local-project',
             folderLabel: uploadedBatch.folderLabel,
             files: uploadedBatch.files,
             autoReviewEnabled,
             slackEnabled,
             slackChannelOverride: slackChannelOverride.trim() || null,
-            runInitialAnalysis,
           });
-          onCreated(res.initialReview?.id);
+          onCreated();
           onClose();
           return;
         }
@@ -293,16 +291,7 @@ export function RepoOnboardingModal({
             : {}),
           ...(provider === 'local' && resetSnapshot ? { resetSnapshot: true } : {}),
         });
-        let reviewId: string | undefined;
-        if (runInitialAnalysis) {
-          try {
-            const { review } = await api.analyzeRepository(editRepository.id);
-            reviewId = review.id;
-          } catch {
-            // update succeeded; analysis error handled on card
-          }
-        }
-        onCreated(reviewId);
+        onCreated();
         onClose();
         return;
       }
@@ -317,7 +306,7 @@ export function RepoOnboardingModal({
           ? selectedCredentialId
           : null;
 
-      const res = await api.createRepository({
+      await api.createRepository({
         name: name.trim() || 'repository',
         provider,
         url: url.trim(),
@@ -338,9 +327,8 @@ export function RepoOnboardingModal({
         autoReviewEnabled,
         slackEnabled,
         slackChannelOverride: slackChannelOverride.trim() || null,
-        runInitialAnalysis,
       });
-      onCreated(res.initialReview?.id);
+      onCreated();
       onClose();
     } catch (err) {
       setError(
@@ -542,10 +530,14 @@ export function RepoOnboardingModal({
                       ? 'Drag & Drop Updated Project Folder or Files'
                       : 'Drag & Drop Project Folder or Files Here'
                   }
-                  subtitle="Pick any folder or code files from your computer — no filesystem path required."
+                  subtitle="Pick any folder or code files from your computer — automatically respects .gitignore and skips node_modules, .git, and binaries."
                   readyLabel={
                     uploadedBatch
-                      ? `${uploadedBatch.folderLabel ? `"${uploadedBatch.folderLabel}" • ` : ''}${uploadedBatch.files.length} file(s) ready`
+                      ? `${uploadedBatch.folderLabel ? `"${uploadedBatch.folderLabel}" • ` : ''}${uploadedBatch.files.length} file(s) ready${
+                          uploadedBatch.gitignoreSkippedCount
+                            ? ` (${uploadedBatch.gitignoreSkippedCount} ignored via .gitignore)`
+                            : ''
+                        }`
                       : isEditing && editRepository?.tokenScopeSummary
                         ? `Current: ${editRepository.tokenScopeSummary}`
                         : null
@@ -946,47 +938,64 @@ export function RepoOnboardingModal({
               </div>
             )}
 
-            <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer pt-0.5">
-              <input
-                type="checkbox"
-                checked={runInitialAnalysis}
-                onChange={(e) => setRunInitialAnalysis(e.target.checked)}
-                className="rounded border-slate-700 bg-slate-900 text-indigo-600"
-              />
-              <Play className="w-3.5 h-3.5 text-indigo-400" />
-              {isEditing
-                ? 'Run fresh analysis right after saving'
-                : provider === 'local'
-                ? 'Scan local folder right after adding'
-                : 'Analyze latest commit right after connecting'}
-            </label>
+            <p className="text-[11px] text-slate-400">
+              Connecting or uploading saves the project without running a review automatically. Run a check whenever you&apos;re ready from the repository card.
+            </p>
           </div>
 
-          <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-800">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-2 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="px-5 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors disabled:opacity-50"
-            >
-              {submitting
-                ? runInitialAnalysis
-                  ? 'Connecting & Analyzing...'
-                  : 'Saving...'
-                : isEditing
-                ? provider === 'local'
-                  ? 'Update Local Folder'
-                  : 'Save Repository Changes'
-                : provider === 'local'
-                ? 'Add Local Folder'
-                : 'Connect Repository'}
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-800">
+            <div>
+              {isEditing && editRepository && onDelete && (
+                <button
+                  type="button"
+                  disabled={submitting || deleting}
+                  onClick={async () => {
+                    setDeleting(true);
+                    try {
+                      const removed = await onDelete(editRepository);
+                      if (removed) {
+                        onClose();
+                      }
+                    } finally {
+                      setDeleting(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-rose-950/60 hover:bg-rose-600 border border-rose-500/40 hover:border-rose-500 text-rose-200 hover:text-white text-xs font-semibold transition-colors disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {deleting
+                    ? 'Deleting...'
+                    : provider === 'local'
+                    ? 'Delete Local Project'
+                    : 'Delete Repository'}
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-3 ml-auto">
+              <button
+                type="button"
+                disabled={submitting || deleting}
+                onClick={onClose}
+                className="px-4 py-2 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submitting || deleting}
+                className="px-5 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors disabled:opacity-50"
+              >
+                {submitting
+                  ? 'Saving...'
+                  : isEditing
+                  ? provider === 'local'
+                    ? 'Update Local Folder'
+                    : 'Save Repository Changes'
+                  : provider === 'local'
+                  ? 'Add Local Folder'
+                  : 'Connect Repository'}
+              </button>
+            </div>
           </div>
         </form>
       </div>

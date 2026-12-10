@@ -41,7 +41,7 @@ export function FolderDropzone({
       onError?.(
         mode === 'markdown'
           ? 'No valid .md, .markdown, or .txt files found in your selection.'
-          : 'No readable source/config files found (ignored node_modules/.git/binaries).'
+          : 'No readable source/config files found (ignored .gitignore rules, node_modules, .git & binaries).'
       );
       return;
     }

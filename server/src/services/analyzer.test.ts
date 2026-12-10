@@ -26,10 +26,12 @@ import {
 } from './markdownStandardParser.js';
 import {
   buildFilesystemSnapshotComparison,
+  collectFolderTextFiles,
   parseGitRawDiffToFiles,
   saveUploadedLocalWorkspace,
   testLocalFolderConnection,
 } from './localFolderProvider.js';
+import { createGitignoreMatcher } from './gitignoreHelper.js';
 import { generateAiCodingStandard } from './mdGenerator.js';
 import { decryptSecret, encryptSecret } from '../utils/crypto.js';
 import express from 'express';
@@ -47,9 +49,11 @@ import {
   getDb,
   getDecryptedUserGitCredentialToken,
   getPublicSettings,
+  getRepositoryById,
   getRuntimeSettings,
   getUserReviewMemoryStandard,
   insertFindings,
+  listCodeReviews,
   listCodingStandards,
   listPendingPrivateRepositoryShares,
   listRepoFindingsHistory,
@@ -70,7 +74,11 @@ import reviewsRouter from '../routes/reviews.js';
 import settingsRouter from '../routes/settings.js';
 import slackRouter from '../routes/slack.js';
 import standardsRouter from '../routes/standards.js';
-import { recalculateAllReviewScores, runRepositoryReview } from './reviewOrchestrator.js';
+import {
+  recalculateAllReviewScores,
+  reviewAllRepositoriesWithStandards,
+  runRepositoryReview,
+} from './reviewOrchestrator.js';
 import { ensureUserReviewMemoryStandard } from './reviewMemoryService.js';
 import {
   authenticateSessionToken,
@@ -675,7 +683,11 @@ test('PROVIDER_MODEL_CATALOG & resolveModelCandidates guarantee default auto-mod
   }
 
   assert.deepEqual(resolveModelCandidates('openai', 'default'), ['gpt-4o-mini', 'gpt-4o']);
-  assert.deepEqual(resolveModelCandidates('gemini', 'any'), ['gemini-2.0-flash', 'gemini-2.5-flash']);
+  assert.deepEqual(resolveModelCandidates('gemini', 'any'), [
+    'gemini-3.5-flash-lite',
+    'gemini-3.5-flash',
+    'gemini-2.5-flash',
+  ]);
   assert.deepEqual(resolveModelCandidates('anthropic', 'claude-opus-4-20250514'), [
     'claude-opus-4-20250514',
     'claude-3-5-sonnet-latest',
@@ -1428,6 +1440,22 @@ test('personal review-activity-memory.md auto-updates on review & fix and Web VS
 
   const app = express();
   app.use(express.json());
+  app.post('/mock-llm/v1/chat/completions', (_req, res) => {
+    res.json({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              summary: 'User AI agent review completed.',
+              riskAdjustment: 0,
+              findings: [],
+            }),
+          },
+        },
+      ],
+    });
+  });
+  app.use('/api/repositories', requireAuth, repositoriesRouter);
   app.use('/api/standards', requireAuth, standardsRouter);
   app.use('/api/reviews', requireAuth, reviewsRouter);
   const server = app.listen(0);
@@ -1446,11 +1474,49 @@ test('personal review-activity-memory.md auto-updates on review & fix and Web VS
     assert.ok(aliceStdJson.standards.some((s) => s.id === aliceMemInit.id));
     assert.ok(!aliceStdJson.standards.some((s) => s.id === bobMemInit.id));
 
+    // 2b. Review is blocked when user has no personal AI agent key configured (and rejects builtin)
+    await assert.rejects(
+      () => runRepositoryReview(repo.id, 'manual', { viewerUserId: alice.user.id }),
+      /AI agent API key required/i
+    );
+    const noKeyAnalyzeRes = await fetch(`${baseUrl}/api/repositories/${repo.id}/analyze`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${alice.token}`,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(noKeyAnalyzeRes.status, 400);
+    const noKeyBody = (await noKeyAnalyzeRes.json()) as { error: string };
+    assert.match(noKeyBody.error, /AI agent API key required/i);
+
+    const builtinAnalyzeRes = await fetch(`${baseUrl}/api/repositories/${repo.id}/analyze`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${alice.token}`,
+      },
+      body: JSON.stringify({ aiProvider: 'builtin' }),
+    });
+    assert.equal(builtinAnalyzeRes.status, 400);
+
+    // Configure Alice's own AI agent token before running review
+    updateSettings(
+      {
+        aiProvider: 'custom',
+        aiBaseUrl: `${baseUrl}/mock-llm/v1`,
+        aiApiKey: 'alice-own-agent-token',
+      },
+      alice.user.id
+    );
+
     // 3. Run code review as Alice -> raises issues + generates suggestions + updates Alice's review memory
     const review = await runRepositoryReview(repo.id, 'manual', {
       viewerUserId: alice.user.id,
     });
     assert.ok(review);
+    assert.equal(review.analyzerEngine, 'custom');
     assert.ok(review.findings.length >= 1);
     const detailWithSuggestions = getCodeReviewDetail(review.id);
     assert.ok(detailWithSuggestions?.suggestions && detailWithSuggestions.suggestions.length >= 1);
@@ -1757,7 +1823,91 @@ test('personal review-activity-memory.md auto-updates on review & fix and Web VS
     assert.equal(zipFinalData.suggestions[0].status, 'approved');
     assert.equal(Buffer.from(zipFinalData.zipBase64, 'base64').subarray(0, 2).toString('utf-8'), 'PK');
     assert.equal(listRepoIssueTopics(repo.id, { status: 'open' }).length, 0);
-    assert.equal(getCodeReviewDetail(legacyReview.id)?.issueLifecycle?.status, 'resolved');
+    const updatedLegacy = getCodeReviewDetail(legacyReview.id);
+    assert.equal(updatedLegacy?.issueLifecycle?.status, 'resolved');
+    assert.equal(updatedLegacy?.productionVerdict, 'SAFE_TO_DEPLOY');
+    assert.equal(updatedLegacy?.riskScore, 0);
+    assert.equal(updatedLegacy?.mediumCount, 0);
+
+    // 10. Bulk reject/approve still toggles approved suggestions even when pending === 0
+    const rejectAllRes = await fetch(
+      `${baseUrl}/api/reviews/${legacyReview.id}/suggestions/bulk-status`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${alice.token}`,
+        },
+        body: JSON.stringify({ status: 'rejected' }),
+      }
+    );
+    assert.equal(rejectAllRes.status, 200);
+    const rejectAllData = (await rejectAllRes.json()) as {
+      suggestions: Array<{ status: string }>;
+    };
+    assert.equal(rejectAllData.suggestions[0].status, 'rejected');
+
+    const reApproveAllRes = await fetch(
+      `${baseUrl}/api/reviews/${legacyReview.id}/suggestions/bulk-status`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${alice.token}`,
+        },
+        body: JSON.stringify({ status: 'approved' }),
+      }
+    );
+    assert.equal(reApproveAllRes.status, 200);
+    const reApproveData = (await reApproveAllRes.json()) as {
+      suggestions: Array<{ status: string }>;
+    };
+    assert.equal(reApproveData.suggestions[0].status, 'approved');
+
+    // 11. Manual topic resolve from Repo page updates open topics & review log verdict cleanly
+    reconcileCommitIssueTopics({
+      repositoryId: repo.id,
+      reviewType: 'commit',
+      scopeKey: legacyScope,
+      commitSha: 'legacy789012',
+      touchedFiles: [],
+      analyzedFindings: [
+        {
+          severity: 'high',
+          category: 'security',
+          title: 'Manual solve check topic',
+          description: 'Open security topic',
+          productionImpact: 'High impact',
+          recommendation: 'Fix manually',
+          filePath: 'src/manual.ts',
+          lineNumber: 1,
+          codeSnippet: null,
+          ruleId: 'SEC-MANUAL-TEST',
+          source: 'static_engine',
+        },
+      ],
+    });
+    const manualTopic = listRepoIssueTopics(repo.id, { status: 'open' })[0];
+    assert.ok(manualTopic);
+    const solveManualRes = await fetch(
+      `${baseUrl}/api/repositories/${repo.id}/issue-topics/${manualTopic.id}/resolve`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${alice.token}` },
+      }
+    );
+    assert.equal(solveManualRes.status, 200);
+    const solveManualData = (await solveManualRes.json()) as {
+      activeOpenCount: number;
+      solvedTopic: { status: string } | null;
+      updatedReviewId: string | null;
+    };
+    assert.equal(solveManualData.activeOpenCount, 0);
+    assert.equal(solveManualData.solvedTopic?.status, 'resolved');
+    assert.equal(
+      getCodeReviewDetail(solveManualData.updatedReviewId!)?.productionVerdict,
+      'SAFE_TO_DEPLOY'
+    );
   } finally {
     server.close();
     deleteCodingStandard(aliceMemInit.id);
@@ -1956,5 +2106,261 @@ test('user GitHub & GitLab accounts/keys save encrypted, deduplicate, isolate pe
     if (createdRepoId) deleteRepository(createdRepoId);
     const db = getDb();
     db.prepare('DELETE FROM users WHERE id IN (?, ?)').run(alice.user.id, bob.user.id);
+  }
+});
+
+test('re-checking repository with unfixed issues creates no duplicate or wiped logs and reports already_raised state', async () => {
+  const execFileAsync = promisify(execFile);
+  const tmpGitDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cc-unfixed-recheck-'));
+  const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const owner = registerUserProfile({
+    username: `recheck_${suffix}`,
+    password: 'StrongPassword123!',
+    displayName: 'Recheck Tester',
+  });
+
+  let repoId = '';
+  const mockAiApp = express();
+  mockAiApp.use(express.json());
+  mockAiApp.post('/v1/chat/completions', (_req, res) => {
+    res.json({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              summary: 'Recheck user AI agent review completed.',
+              riskAdjustment: 0,
+              findings: [],
+            }),
+          },
+        },
+      ],
+    });
+  });
+  const mockAiServer = mockAiApp.listen(0);
+  const mockAiPort = (mockAiServer.address() as { port: number }).port;
+  try {
+    updateSettings(
+      {
+        aiProvider: 'custom',
+        aiBaseUrl: `http://127.0.0.1:${mockAiPort}/v1`,
+        aiApiKey: 'owner-own-agent-token',
+      },
+      owner.user.id
+    );
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: tmpGitDir });
+    await execFileAsync('git', ['config', 'user.email', 'tester@example.com'], { cwd: tmpGitDir });
+    await execFileAsync('git', ['config', 'user.name', 'Recheck Tester'], { cwd: tmpGitDir });
+
+    await fs.mkdir(path.join(tmpGitDir, 'src'), { recursive: true });
+    const appFile = path.join(tmpGitDir, 'src', 'auth.ts');
+    await fs.writeFile(
+      appFile,
+      [
+        'export function runUserExpr(userInput: string) {',
+        '  const jwtSecret = "sk_live_hardcoded_secret_value_12345";',
+        '  return eval(userInput + jwtSecret);',
+        '}',
+      ].join('\n'),
+      'utf-8'
+    );
+    await execFileAsync('git', ['add', '.'], { cwd: tmpGitDir });
+    await execFileAsync('git', ['commit', '-m', 'feat: unsafe auth helper'], { cwd: tmpGitDir });
+
+    const repo = createRepository({
+      name: 'Unfixed Log Check Repo',
+      provider: 'local',
+      url: tmpGitDir,
+      owner: 'local',
+      repoName: 'unfixed-log-check-repo',
+      visibility: 'private',
+      defaultBranch: 'main',
+      selectedBranch: 'main',
+      authMethod: 'none',
+      autoReviewEnabled: false,
+      slackEnabled: false,
+      ownerUserId: owner.user.id,
+    });
+    repoId = repo.id;
+
+    // 1. Initial check raises critical/high issues and creates 1 review log
+    const firstReview = await runRepositoryReview(repo.id, 'manual', {
+      viewerUserId: owner.user.id,
+    });
+    assert.ok(firstReview);
+    assert.ok(firstReview.findings.length > 0);
+    assert.notEqual(firstReview.productionVerdict, 'SAFE_TO_DEPLOY');
+    assert.equal(listCodeReviews({ repositoryId: repo.id }).length, 1);
+    const openCountInitial = listRepoIssueTopics(repo.id, { status: 'open' }).length;
+    assert.ok(openCountInitial > 0);
+
+    // 2. Re-checking unchanged commit deduplicates with open issue count and zero new logs
+    const secondSameCommit = await runRepositoryReview(repo.id, 'manual', {
+      viewerUserId: owner.user.id,
+    });
+    assert.ok(secondSameCommit);
+    assert.equal(secondSameCommit.id, firstReview.id);
+    assert.equal(secondSameCommit.issueLifecycle?.deduplicated, true);
+    assert.equal(secondSameCommit.issueLifecycle?.status, 'already_raised');
+    assert.equal(secondSameCommit.issueLifecycle?.activeOpenCount, openCountInitial);
+    assert.equal(listCodeReviews({ repositoryId: repo.id }).length, 1);
+
+    // 3. Re-checking another branch on same commit still reports the open issue count cleanly
+    await execFileAsync('git', ['branch', 'copy-unfixed'], { cwd: tmpGitDir });
+    const otherBranchSameCommit = await runRepositoryReview(repo.id, 'manual', {
+      branchOverride: 'copy-unfixed',
+      viewerUserId: owner.user.id,
+    });
+    assert.ok(otherBranchSameCommit);
+    assert.equal(otherBranchSameCommit.id, firstReview.id);
+    assert.equal(otherBranchSameCommit.issueLifecycle?.deduplicated, true);
+    assert.equal(otherBranchSameCommit.issueLifecycle?.activeOpenCount, openCountInitial);
+    assert.equal(listCodeReviews({ repositoryId: repo.id }).length, 1);
+
+    // 4. Adding an unrelated commit without fixing src/auth.ts must NOT wipe review findings or verdict
+    await fs.writeFile(path.join(tmpGitDir, 'README.md'), '# Updated docs\n', 'utf-8');
+    await execFileAsync('git', ['add', 'README.md'], { cwd: tmpGitDir });
+    await execFileAsync('git', ['commit', '-m', 'docs: update readme'], { cwd: tmpGitDir });
+
+    const unrelatedCommitRecheck = await runRepositoryReview(repo.id, 'manual', {
+      viewerUserId: owner.user.id,
+    });
+    assert.ok(unrelatedCommitRecheck);
+    assert.equal(unrelatedCommitRecheck.id, firstReview.id);
+    assert.equal(listCodeReviews({ repositoryId: repo.id }).length, 1);
+    assert.equal(unrelatedCommitRecheck.issueLifecycle?.deduplicated, true);
+    assert.equal(unrelatedCommitRecheck.issueLifecycle?.status, 'already_raised');
+    assert.equal(unrelatedCommitRecheck.issueLifecycle?.activeOpenCount, openCountInitial);
+    assert.ok(unrelatedCommitRecheck.findings.length > 0);
+    assert.notEqual(unrelatedCommitRecheck.productionVerdict, 'SAFE_TO_DEPLOY');
+
+    // 5. Batch review-all reports unfixed open issues metadata cleanly
+    const batchRes = await reviewAllRepositoriesWithStandards({
+      standardMode: 'default',
+      viewerUserId: owner.user.id,
+    });
+    const batchItem = batchRes.results.find((r) => r.repositoryId === repo.id);
+    assert.ok(batchItem?.ok);
+    assert.equal(batchItem?.deduplicated, true);
+    assert.equal(batchItem?.lifecycleStatus, 'already_raised');
+    assert.equal(batchItem?.openIssuesCount, openCountInitial);
+
+    // 6. Real fix in src/auth.ts resolves open topics cleanly
+    await fs.writeFile(
+      appFile,
+      [
+        'export function runUserExpr(userInput: string): string {',
+        '  return userInput.trim();',
+        '}',
+      ].join('\n'),
+      'utf-8'
+    );
+    await execFileAsync('git', ['add', 'src/auth.ts'], { cwd: tmpGitDir });
+    await execFileAsync('git', ['commit', '-m', 'fix: remove eval and hardcoded secret'], {
+      cwd: tmpGitDir,
+    });
+
+    const fixedReview = await runRepositoryReview(repo.id, 'manual', {
+      viewerUserId: owner.user.id,
+    });
+    assert.ok(fixedReview);
+    assert.equal(fixedReview.issueLifecycle?.status, 'resolved');
+    assert.equal(fixedReview.issueLifecycle?.activeOpenCount, 0);
+    assert.equal(fixedReview.productionVerdict, 'SAFE_TO_DEPLOY');
+    assert.equal(listRepoIssueTopics(repo.id, { status: 'open' }).length, 0);
+
+    // 7. Pre-analysis fetch failure (manual & auto_poll) must NOT create failed NEEDS_REVIEW logs
+    await fs.rm(tmpGitDir, { recursive: true, force: true });
+    await assert.rejects(() => runRepositoryReview(repo.id, 'auto_poll'));
+    await assert.rejects(() =>
+      runRepositoryReview(repo.id, 'manual', { viewerUserId: owner.user.id })
+    );
+    const logsAfterFetchError = listCodeReviews({ repositoryId: repo.id });
+    assert.equal(logsAfterFetchError.length, 1);
+    assert.equal(logsAfterFetchError.filter((r) => r.status === 'failed').length, 0);
+    assert.equal(getRepositoryById(repo.id)?.lastReviewStatus, 'completed');
+  } finally {
+    mockAiServer.close();
+    if (repoId) deleteRepository(repoId);
+    const db = getDb();
+    db.prepare('DELETE FROM users WHERE id = ?').run(owner.user.id);
+    await fs.rm(tmpGitDir, { recursive: true, force: true });
+  }
+});
+
+test('local folder upload and filesystem scanner respect root and nested .gitignore rules', async () => {
+  // 1. Direct matcher test: wildcards, directory-only patterns, negation, and nested rules
+  const matcher = createGitignoreMatcher([
+    {
+      baseDir: '',
+      content: [
+        '# Comments & blanks should be skipped',
+        '*.log',
+        '!keep.log',
+        'tmp/',
+        '/root-secret.txt',
+      ].join('\n'),
+    },
+    {
+      baseDir: 'apps/web',
+      content: ['.generated/', '*.cache'].join('\n'),
+    },
+  ]);
+
+  assert.equal(matcher.isIgnored('debug.log'), true);
+  assert.equal(matcher.isIgnored('keep.log'), false);
+  assert.equal(matcher.isIgnored('tmp/out.txt'), true);
+  assert.equal(matcher.isIgnored('root-secret.txt'), true);
+  assert.equal(matcher.isIgnored('nested/root-secret.txt'), false);
+  assert.equal(matcher.isIgnored('apps/web/.generated/bundle.js'), true);
+  assert.equal(matcher.isIgnored('apps/web/state.cache'), true);
+  assert.equal(matcher.isIgnored('apps/api/state.cache'), false);
+  assert.equal(matcher.isIgnored('src/app.ts'), false);
+
+  // 2. saveUploadedLocalWorkspace ignores files matched by uploaded .gitignore
+  const workspaceKey = `gi-test-${Date.now().toString(36)}`;
+  const { workspaceDir, writtenCount } = await saveUploadedLocalWorkspace(workspaceKey, [
+    {
+      relativePath: 'demo-app/.gitignore',
+      content: '*.log\ncustom-out/\nsecrets.env\n!important.log\n',
+    },
+    { relativePath: 'demo-app/src/index.ts', content: 'export const ok = true;\n' },
+    { relativePath: 'demo-app/debug.log', content: 'ignored log line\n' },
+    { relativePath: 'demo-app/important.log', content: 'kept log line\n' },
+    { relativePath: 'demo-app/custom-out/generated.js', content: 'console.log(1);\n' },
+    { relativePath: 'demo-app/secrets.env', content: 'API_KEY=ignored\n' },
+  ]);
+
+  try {
+    assert.equal(writtenCount, 3); // .gitignore, src/index.ts, important.log
+    const keptFiles = await collectFolderTextFiles(workspaceDir);
+    assert.ok('src/index.ts' in keptFiles);
+    assert.ok('important.log' in keptFiles);
+    assert.equal('debug.log' in keptFiles, false);
+    assert.equal('custom-out/generated.js' in keptFiles, false);
+    assert.equal('secrets.env' in keptFiles, false);
+  } finally {
+    await fs.rm(workspaceDir, { recursive: true, force: true });
+  }
+
+  // 3. collectFolderTextFiles respects root & nested .gitignore on local directories
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cc-gi-dir-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'src', 'ignored-dir'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'logs'), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, '.gitignore'), 'logs/\n*.tmp\n', 'utf-8');
+    await fs.writeFile(path.join(tmpDir, 'src', '.gitignore'), 'ignored-dir/\n', 'utf-8');
+    await fs.writeFile(path.join(tmpDir, 'src', 'main.ts'), 'export const x = 1;\n', 'utf-8');
+    await fs.writeFile(path.join(tmpDir, 'src', 'ignored-dir', 'skip.ts'), 'skip();\n', 'utf-8');
+    await fs.writeFile(path.join(tmpDir, 'logs', 'app.log'), 'log\n', 'utf-8');
+    await fs.writeFile(path.join(tmpDir, 'scratch.tmp'), 'tmp\n', 'utf-8');
+
+    const scanned = await collectFolderTextFiles(tmpDir);
+    assert.ok('src/main.ts' in scanned);
+    assert.equal('src/ignored-dir/skip.ts' in scanned, false);
+    assert.equal('logs/app.log' in scanned, false);
+    assert.equal('scratch.tmp' in scanned, false);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

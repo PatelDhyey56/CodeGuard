@@ -30,6 +30,7 @@ import {
   readSelectedMarkdownFiles,
 } from '../utils/mdUpload';
 import { SeverityBadge, formatRelativeTime } from './Badges';
+import { guardUserAiKeyForReview, hasConfiguredUserAiKey } from './CheckOptionsBar';
 import { ModalFrame } from './ModalFrame';
 import { ShareStandardModal } from './ShareStandardModal';
 import { StatusBanner } from './StatusBanner';
@@ -505,6 +506,7 @@ export function StandardsView({
 
   async function handleReviewAllWithFolder() {
     if (!mdFolderPath.trim()) return;
+    if (!guardUserAiKeyForReview(settings, popup)) return;
     setReviewingAll(true);
     setStatusMsg(null);
     setAllRepoResults(null);
@@ -1167,7 +1169,9 @@ export function StandardsView({
                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-900 border border-slate-800 text-slate-300 shrink-0 self-start sm:self-auto">
                   Engine:{' '}
                   <span className="text-indigo-300 font-medium">
-                    {settings?.aiProvider || 'builtin'}
+                    {hasConfiguredUserAiKey(settings)
+                      ? settings?.aiProvider
+                      : 'AI Key Required'}
                   </span>
                 </span>
               </div>

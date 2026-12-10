@@ -42,13 +42,33 @@ const DEFAULT_POLICY: RiskScoringPolicy = {
   reviewThreshold: 25,
 };
 
+type ExternalAiProvider = Exclude<AiProviderType, 'builtin'>;
+
+const SELECTABLE_AI_PROVIDERS: Array<{ id: ExternalAiProvider; label: string }> = [
+  { id: 'openai', label: 'OpenAI' },
+  { id: 'gemini', label: 'Google Gemini' },
+  { id: 'anthropic', label: 'Anthropic Claude' },
+  { id: 'custom', label: 'Custom OpenAI-Compatible' },
+];
+
 const AI_PROVIDER_LABELS: Record<AiProviderType, string> = {
-  builtin: 'Built-in Production Risk Engine',
+  builtin: 'Not Configured (Add AI Key)',
   openai: 'OpenAI',
   gemini: 'Google Gemini',
   anthropic: 'Anthropic Claude',
   custom: 'Custom OpenAI-Compatible',
 };
+
+function resolveInitialProvider(settings: PublicSettings | null): ExternalAiProvider {
+  if (settings?.aiProvider && settings.aiProvider !== 'builtin') {
+    return settings.aiProvider;
+  }
+  const firstSaved = settings?.aiCredentials?.find((c) => c.provider !== 'builtin');
+  if (firstSaved && firstSaved.provider !== 'builtin') {
+    return firstSaved.provider;
+  }
+  return 'openai';
+}
 
 function resolveInitialTab(
   initialSubTab?: 'general' | SettingsSectionTab
@@ -74,8 +94,8 @@ export function SettingsView({
     setSubTab(resolveInitialTab(initialSubTab));
   }, [initialSubTab]);
 
-  const [aiProvider, setAiProvider] = useState<AiProviderType>(
-    settings?.aiProvider || 'builtin'
+  const [aiProvider, setAiProvider] = useState<ExternalAiProvider>(() =>
+    resolveInitialProvider(settings)
   );
   const [aiBaseUrl, setAiBaseUrl] = useState(settings?.aiBaseUrl || '');
   const [aiApiKey, setAiApiKey] = useState('');
@@ -84,9 +104,7 @@ export function SettingsView({
   );
 
   useEffect(() => {
-    if (settings?.aiProvider) {
-      setAiProvider(settings.aiProvider);
-    }
+    setAiProvider(resolveInitialProvider(settings));
     if (settings?.aiBaseUrl !== undefined) {
       setAiBaseUrl(settings.aiBaseUrl);
     }
@@ -109,12 +127,53 @@ export function SettingsView({
   }, [settings]);
 
   const [saving, setSaving] = useState(false);
+  const [testingAi, setTestingAi] = useState(false);
   const [msg, setMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+
+  async function handleTestAiKey() {
+    setMsg('');
+    setErrorMsg('');
+    if (!savedAiCredential && !aiApiKey.trim()) {
+      setErrorMsg(
+        `Enter your ${AI_PROVIDER_LABELS[aiProvider]} API key before testing.`
+      );
+      return;
+    }
+    setTestingAi(true);
+    try {
+      const res = await api.testAiConnection({
+        aiProvider,
+        ...(aiApiKey.trim() ? { aiApiKey: aiApiKey.trim() } : {}),
+        ...(aiBaseUrl.trim() ? { aiBaseUrl: aiBaseUrl.trim() } : {}),
+      });
+      setMsg(res.message);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'AI key verification failed.'
+      );
+    } finally {
+      setTestingAi(false);
+    }
+  }
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
-    setSaving(true);
     setMsg('');
+    setErrorMsg('');
+
+    if (subTab === 'ai' && !savedAiCredential && !aiApiKey.trim()) {
+      setErrorMsg(
+        `Please enter your ${AI_PROVIDER_LABELS[aiProvider]} API key before saving.`
+      );
+      return;
+    }
+    if (subTab === 'ai' && aiProvider === 'custom' && !aiBaseUrl.trim()) {
+      setErrorMsg('Please enter the Custom OpenAI-Compatible Base URL.');
+      return;
+    }
+
+    setSaving(true);
     try {
       await api.updateSettings({
         aiProvider,
@@ -128,7 +187,7 @@ export function SettingsView({
       setMsg('Settings updated and scheduler refreshed.');
       onRefresh();
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : 'Failed to save settings.');
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save settings.');
     } finally {
       setSaving(false);
     }
@@ -143,7 +202,10 @@ export function SettingsView({
     {
       id: 'ai',
       label: 'AI Engine',
-      subtitle: `${AI_PROVIDER_LABELS[aiProvider]} • Automatic model selection`,
+      subtitle:
+        (settings?.aiCredentials?.length || 0) > 0
+          ? `${AI_PROVIDER_LABELS[aiProvider]} • Key Saved`
+          : 'Required • Add your AI key',
       icon: <Cpu className="w-4 h-4" />,
     },
     {
@@ -186,7 +248,11 @@ export function SettingsView({
           </div>
           <div className="text-[11px] px-2.5 py-1 rounded-full bg-slate-950 border border-slate-800 text-slate-300 self-start md:self-auto">
             Active Engine:{' '}
-            <span className="text-indigo-300 font-semibold">{aiProvider}</span>
+            <span className="text-indigo-300 font-semibold">
+              {(settings?.aiCredentials?.length || 0) > 0 || settings?.hasAiApiKey
+                ? aiProvider
+                : 'key required'}
+            </span>
           </div>
         </div>
 
@@ -240,6 +306,12 @@ export function SettingsView({
         </div>
       ) : (
         <>
+          {errorMsg && (
+            <div className="p-3 rounded-xl bg-rose-950/35 border border-rose-500/40 text-xs text-rose-200 flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-rose-400 shrink-0" />
+              {errorMsg}
+            </div>
+          )}
           {msg && (
             <div className="p-3 rounded-xl bg-emerald-950/30 border border-emerald-500/40 text-xs text-emerald-300 flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -270,61 +342,71 @@ export function SettingsView({
                   </span>
                 </div>
                 <p className="text-xs text-slate-400">
-                  The built-in engine works 100% offline with zero keys. Connect OpenAI, Gemini, Anthropic, or an OpenAI-compatible server for deep contextual diff reviews and external AI `.md` guideline synthesis.
+                  Add your own OpenAI, Google Gemini, Anthropic Claude, or Custom OpenAI-compatible API key below. Code reviews require your personal AI agent key — built-in/local review agents and server tokens are disabled.
                 </p>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-medium text-slate-300 mb-1">
-                      Analysis Engine Provider
+                      AI Agent Provider
                     </label>
                     <select
                       value={aiProvider}
-                      onChange={(e) => setAiProvider(e.target.value as AiProviderType)}
+                      onChange={(e) => setAiProvider(e.target.value as ExternalAiProvider)}
                       className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white"
                     >
-                      {Object.entries(AI_PROVIDER_LABELS).map(([provider, label]) => (
-                        <option key={provider} value={provider}>
-                          {label}
+                      {SELECTABLE_AI_PROVIDERS.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.label}
                         </option>
                       ))}
                     </select>
                   </div>
 
-                  {aiProvider !== 'builtin' && (
-                    <>
-                      <div>
-                        <label className="block text-xs font-medium text-slate-300 mb-1">
-                          API Key {savedAiCredential ? '(Saved)' : ''}
-                        </label>
-                        <input
-                          type="password"
-                          value={aiApiKey}
-                          onChange={(e) => setAiApiKey(e.target.value)}
-                          placeholder={
-                            savedAiCredential
-                              ? 'Leave blank to keep saved key'
-                              : 'sk-... / AIza...'
-                          }
-                          className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white"
-                        />
-                      </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      API Key {savedAiCredential ? '(Saved)' : '(Required)'}
+                    </label>
+                    <input
+                      type="password"
+                      value={aiApiKey}
+                      onChange={(e) => setAiApiKey(e.target.value)}
+                      placeholder={
+                        savedAiCredential
+                          ? 'Leave blank to keep saved key'
+                          : 'Paste your sk-... / AIza... API key'
+                      }
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white"
+                    />
+                    <div className="mt-2 flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-slate-400">
+                        Paste only the raw API key (no Bearer prefix or quotes).
+                      </span>
+                      <button
+                        type="button"
+                        disabled={testingAi || saving}
+                        onClick={handleTestAiKey}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-indigo-300 disabled:opacity-50 shrink-0"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        {testingAi ? 'Testing...' : 'Test AI Key'}
+                      </button>
+                    </div>
+                  </div>
 
-                      {aiProvider === 'custom' && (
-                        <div>
-                          <label className="block text-xs font-medium text-slate-300 mb-1">
-                            Custom Base URL
-                          </label>
-                          <input
-                            type="text"
-                            value={aiBaseUrl}
-                            onChange={(e) => setAiBaseUrl(e.target.value)}
-                            placeholder="https://api.your-llm.com/v1"
-                            className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white"
-                          />
-                        </div>
-                      )}
-                    </>
+                  {aiProvider === 'custom' && (
+                    <div>
+                      <label className="block text-xs font-medium text-slate-300 mb-1">
+                        Custom Base URL
+                      </label>
+                      <input
+                        type="text"
+                        value={aiBaseUrl}
+                        onChange={(e) => setAiBaseUrl(e.target.value)}
+                        placeholder="https://api.your-llm.com/v1"
+                        className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white"
+                      />
+                    </div>
                   )}
                 </div>
 
@@ -335,14 +417,14 @@ export function SettingsView({
                         Saved AI Provider Keys
                       </h3>
                       <p className="text-[11px] text-slate-400 mt-1">
-                        Keys are encrypted at rest. Only masked versions are shown here.
+                        Keys are encrypted at rest and scoped to your user account.
                       </p>
                     </div>
                     <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
                   </div>
                   {(settings?.aiCredentials || []).length === 0 ? (
-                    <p className="text-xs text-slate-500">
-                      No external provider keys saved. The built-in engine works without a key.
+                    <p className="text-xs text-amber-300">
+                      No AI agent key saved yet. Add an API key above to enable repository code reviews.
                     </p>
                   ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-2">

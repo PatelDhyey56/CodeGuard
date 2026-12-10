@@ -39,49 +39,80 @@ code-checker/
 │       ├── db/
 │       │   └── database.ts      # SQLite schema, migrations, analytics queries, and CRUD layer
 │       ├── services/
-│       │   ├── gitProvider.ts   # GitHub & GitLab connection tests, OAuth, commit & branch-diff fetching
-│       │   ├── codeAnalyzer.ts  # Static diff rules, Major Production Changes, Risk Score engine, LLM runner
-│       │   ├── markdownStandardParser.ts # Extracts & enforces coding rules from uploaded .md files
-│       │   ├── reviewOrchestrator.ts     # Commit reviews, branch-diff reviews, score recalculation, polling
-│       │   ├── scheduler.ts     # Configurable background commit polling worker
-│       │   ├── slackService.ts  # Slack Block Kit formatter, webhook/bot delivery, and retry handler
-│       │   └── analyzer.test.ts # Unit tests (node:test via tsx)
+│       │   ├── analyzer.test.ts          # Unit & integration tests (node:test via tsx)
+│       │   ├── authService.ts            # Registration, login, session tokens & 10-char User ID generation
+│       │   ├── codeAnalyzer.ts           # Static diff rules, Major Production Changes, Risk Score engine, LLM runner
+│       │   ├── codeSuggestionEngine.ts   # Automated per-finding code fix generation & 1-commit/zip bundling
+│       │   ├── gitignoreHelper.ts        # `.gitignore` parser & matcher (globs, dir-only, negations, nested rules)
+│       │   ├── gitProvider.ts            # GitHub & GitLab connection tests, OAuth, commit & branch-diff fetching
+│       │   ├── issueLifecycle.ts         # Deduplication, commit-by-commit topic lifecycle, & log metric syncing
+│       │   ├── localFolderProvider.ts    # Local Git/non-Git folder scanning, upload persistence & .gitignore filtering
+│       │   ├── markdownStandardParser.ts # Extracts & enforces coding rules from uploaded .md files/folders
+│       │   ├── mdGenerator.ts            # Dynamic AI/template coding standard .md generator
+│       │   ├── reviewMemoryService.ts    # Personal `review-activity-memory.md` tracking across checks & fixes
+│       │   ├── reviewOrchestrator.ts     # Commit & branch-diff orchestration, unfixed-log guards & polling
+│       │   ├── scheduler.ts              # Configurable background commit polling worker
+│       │   └── slackService.ts           # Slack Block Kit formatter, webhook/bot delivery, and retry handler
 │       └── routes/
-│           ├── dashboard.ts     # GET /api/dashboard/analytics
-│           ├── repositories.ts  # Repository CRUD, test, branches, analyze, compare-branches
-│           ├── reviews.ts       # Review listing, detail, rerun, send-slack, recalculate-scores
-│           ├── standards.ts     # Language .md coding standards CRUD & rule extraction preview
-│           ├── slack.ts         # Slack delivery logs, test notification, retry
-│           ├── oauth.ts         # Read-only GitHub & GitLab OAuth handshake & session exchange
-│           ├── webhooks.ts      # GitHub & GitLab push webhook receivers
-│           └── settings.ts      # Runtime settings, risk policy, custom recommendations, sample seed
+│           ├── auth.ts                   # Register, login, logout, /me
+│           ├── dashboard.ts              # GET /api/dashboard/analytics
+│           ├── gitCredentials.ts         # Saved GitHub/GitLab username & key CRUD, verify, default toggle
+│           ├── oauth.ts                  # Read-only GitHub & GitLab OAuth handshake & session exchange
+│           ├── repositories.ts           # Repo/local upload CRUD, test, branches, analyze, compare, share, resolve topics
+│           ├── reviews.ts                # Review listing, detail, rerun, send-slack, suggestions approve/reject/commit/zip
+│           ├── settings.ts               # Runtime settings, risk policy, custom recommendations, sample seed
+│           ├── slack.ts                  # Slack delivery logs, test notification, retry
+│           ├── standards.ts              # Language .md coding standards CRUD, folder bundling, share & batch review
+│           └── webhooks.ts               # GitHub & GitLab push webhook receivers
 │
 └── client/
     ├── package.json
     ├── tsconfig.json
     ├── vite.config.ts
     └── src/
-        ├── App.tsx              # App shell, connected navigation, bottom Settings anchor, modals
-        ├── types.ts             # Frontend TypeScript interfaces
-        ├── api/client.ts        # Typed fetch API client
+        ├── App.tsx                       # App shell, navigation, auth/fullscreen VS Code routing, cross-tab sync
+        ├── types.ts                      # Frontend TypeScript interfaces
+        ├── api/client.ts                 # Typed fetch API client
+        ├── context/
+        │   └── PopupContext.tsx          # Confirmation modal (`confirmPopup`) & Toast queue (`showToast` / `notifyPopup`)
+        ├── utils/
+        │   ├── gitignore.ts              # Client-side `.gitignore` parser for folder uploads
+        │   ├── mdUpload.ts               # Project & `.md` file/folder picker + drag-and-drop readers
+        │   ├── reviewLifecycleWarning.ts # Unfixed-issue warnings, clean-review fix guards & Slack toast helper
+        │   └── vscodeLauncher.ts         # New-tab VS Code launcher + BroadcastChannel/storage cross-tab sync
         └── components/
+            ├── AuthView.tsx              # Login / signup UI
             ├── Badges.tsx                # Severity, verdict, provider, status, and Slack badges
-            ├── DashboardView.tsx         # KPI cards, 6 Recharts visualizations, spotlight & recent findings
-            ├── RepositoriesView.tsx      # Connected repositories, toggles, webhooks, & Branch Compare launcher
-            ├── RepoOnboardingModal.tsx   # Add repo wizard (Public/Private, PAT/OAuth, scope warnings)
-            ├── RepoBranchCompareModal.tsx# Per-repo popup modal for comparing two branches
             ├── BranchCompareView.tsx     # Two-branch diff workspace, .md selector, Slack auto-alert mode
+            ├── CheckOptionsBar.tsx       # Unified AI model & `.md` coding standard selector
+            ├── CommonPopupModal.tsx      # Confirmation popup modal
+            ├── DashboardView.tsx         # KPI cards, 6 Recharts visualizations, spotlight & recent findings
+            ├── DiffFilesViewer.tsx       # Collapsible unified hunk diff viewer
+            ├── FindingsList.tsx          # Line-level findings list with production impact & fixes
+            ├── FolderDropzone.tsx        # Drag & drop + folder/multi-file upload dropzone
+            ├── FullScreenVsCodePage.tsx  # Full-screen standalone Web VS Code workbench tab
+            ├── GitCredentialsPanel.tsx   # Manage saved GitHub/GitLab usernames & access keys
+            ├── IssueLifecycleBanner.tsx  # Deduplication & issue-topic resolution notice banner
+            ├── MajorChangesPanel.tsx     # Production impact areas & pre-deploy rollout checklists
+            ├── MdSuggestionsSection.tsx  # Suggested .md templates & custom recommendation builder
+            ├── ModalFrame.tsx            # Shared accessible modal container
+            ├── RepoBranchCompareModal.tsx# Per-repo modal wrapper for BranchCompareView
+            ├── RepoIssuesView.tsx        # Unified repository details (Past Logs, Open Topics, Single/Compare Checks)
+            ├── RepoOnboardingModal.tsx   # User-friendly Add/Edit & Delete modal (GitHub, GitLab, Local Folder upload)
+            ├── RepositoriesView.tsx      # Connected repos/folders workspace with top Check Agent bar & Access Tokens panel
+            ├── RepositoryCard.tsx        # Modular 2-column repo card with health tiles & quick action row
+            ├── ReviewDetailModal.tsx     # Full review inspector modal
             ├── ReviewsAndSlackView.tsx   # Unified Code Reviews & Slack Alerts module
             ├── ReviewsView.tsx           # Review history table, filters, bulk/single Slack send, recalculate scores
-            ├── SlackView.tsx             # Slack webhook/bot config, test alert, delivery logs & payload viewer
-            ├── ReviewDetailModal.tsx     # Full review inspector (breakdown, major changes, findings, commits, diffs)
             ├── RiskScoreBreakdownCard.tsx# Transparent 0–100 risk score factor breakdown & progress bar
-            ├── MajorChangesPanel.tsx     # Production impact areas & pre-deploy rollout checklists
-            ├── FindingsList.tsx          # Line-level findings list with production impact & fixes
-            ├── DiffFilesViewer.tsx       # Expandable unified hunk diff viewer
-            ├── SettingsView.tsx          # Bottom-pinned Settings hub (AI, Risk Policy, OAuth, Polling, .md Hub)
-            ├── MdSuggestionsSection.tsx  # Suggested .md templates & custom recommendation builder
-            └── StandardsView.tsx         # Language .md coding standards upload, edit, preview, & Default Mode
+            ├── SettingsView.tsx          # Settings hub (AI, Risk Policy, `.md` Coding Standards, Git Accounts & Polling)
+            ├── ShareRepoModal.tsx        # Share repositories & view users with access / private verification
+            ├── ShareStandardModal.tsx    # Share `.md` coding standards by 10-character User ID
+            ├── SlackView.tsx             # Slack webhook/bot config, test alert, delivery logs & payload viewer
+            ├── StandardsView.tsx         # Language `.md` coding standards upload, edit, preview, & Default Mode
+            ├── StatusBanner.tsx          # Shared inline status alert banner (`ok`, `err`, `warning`, `info`)
+            ├── ToastContainer.tsx        # Non-blocking top-right toast notifications (`info`, `success`, `warning`, `danger`)
+            └── WebVsCodeReviewPanel.tsx  # Interactive Web VS Code workbench (Split Diff, Live Editor, Approve/Reject, Commit/.zip)
 ```
 
 ---
@@ -147,27 +178,34 @@ code-checker/
 
 ## 4. Database Schema (`data/code-checker.db`)
 
-- `repositories`: Connected GitHub/GitLab repositories, encrypted read-only tokens, tracked branch, auto-review/Slack flags, webhook secret.
-- `code_reviews`: Commit and branch-diff reviews (`review_type`, `base_branch`, `target_branch`, `commits_count`, `risk_score`, `production_verdict`, `diff_files_json`, `commits_json`, `major_changes_json`, `risk_breakdown_json`, `applied_standards_json`).
-- `findings`: Line-level static & AI findings linked to `code_reviews` and `repositories`.
-- `coding_standards`: Uploaded/created `.md` guidelines per language with `is_default` flag and extracted rule count.
+- `repositories`: Connected GitHub/GitLab/local repositories, encrypted tokens, tracked branch, auto-review/Slack flags, webhook secret, `owner_user_id`, `git_credential_id`, `git_username`.
+- `user_git_credentials`: Saved encrypted GitHub & GitLab access tokens and `@gitUsername` accounts per user (`is_default`, `last_verified_at`).
+- `users`, `user_sessions`, `user_settings`: User profiles with unique 10-character `user_code`, revocable SHA-256 session tokens, and per-user runtime/AI/Slack settings.
+- `repository_shares` & `coding_standard_shares`: ID-gated sharing with permission status (`active` / `pending_verification`) and method (`public`, `recipient_key_verified`, `owner_granted`).
+- `code_reviews`, `findings`, `code_suggestions`, `repo_issue_topics`: Commit and branch-diff reviews, line findings, Web VS Code suggestions (`pending` / `approved` / `rejected` / `committed`), and open/resolved issue lifecycle tracking.
+- `coding_standards`: Uploaded/created `.md` guidelines per language (and personal review-activity memory) with `is_default` flag and extracted rule count.
 - `slack_notifications`: Delivery attempts, HTTP status, Block Kit JSON payload, and error logs.
-- `app_settings`: Encrypted AI/Slack/OAuth secrets, `riskScoringPolicyJson`, `customRecommendationsJson`, and polling configuration.
-- `oauth_states`: Short-lived OAuth CSRF state records.
+- `app_settings` & `oauth_states`: Encrypted fallback settings and short-lived OAuth CSRF state records.
 
 ---
 
 ## 5. Key API Endpoints
 
 - `GET /api/health` — Backend health check
+- `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` — Session auth & 10-char User ID
 - `GET /api/dashboard/analytics` — KPI & chart analytics by date range
-- `GET / POST / PATCH / DELETE /api/repositories` — Repository management
+- `GET / POST / PATCH / DELETE /api/git-credentials`, `POST /api/git-credentials/:id/verify`, `POST /api/git-credentials/:id/default` — Saved GitHub/GitLab usernames & keys
+- `GET / POST / PATCH / DELETE /api/repositories` — Repository CRUD (with credential auto-save/sync)
+- `POST /api/repositories/upload-local`, `POST /api/repositories/:id/upload-local` — Local folder upload (respecting `.gitignore`)
+- `POST /api/repositories/:id/share`, `DELETE /api/repositories/:id/share/:targetUserId`, `POST /api/repositories/:id/verify-share-access`, `POST /api/repositories/:id/grant-share-access` — Permission-gated sharing
+- `GET /api/repositories/:id/issue-topics`, `GET /api/repositories/:id/issues-overview`, `POST /api/repositories/:id/issue-topics/:topicId/resolve` — Open/fixed topic ledger & manual solve
 - `POST /api/repositories/test-connection` & `POST /api/repositories/:id/test` — Connectivity & read-only scope check
 - `GET /api/repositories/:id/branches` — Fetch repository branches
-- `POST /api/repositories/:id/analyze` — Analyze latest commit vs parent
+- `POST /api/repositories/:id/analyze` — Analyze latest commit/folder vs parent
 - `POST /api/repositories/:id/compare-branches` — Compare two branches with `.md` standards & high-risk Slack auto-send
 - `GET /api/reviews`, `GET /api/reviews/:id`, `POST /api/reviews/:id/rerun`, `POST /api/reviews/:id/send-slack`, `POST /api/reviews/recalculate-scores`
-- `GET / POST / PATCH / DELETE /api/standards`, `GET /api/standards/:id` — Manage language `.md` coding standards
+- `GET /api/reviews/:id/suggestions`, `PATCH /api/reviews/:id/suggestions/:sugId`, `POST /api/reviews/:id/suggestions/bulk-status`, `POST /api/reviews/:id/suggestions/commit`, `POST /api/reviews/:id/suggestions/download`, `GET /api/reviews/:id/suggestions/file-content` — Web VS Code suggestions & resolution workflow
+- `GET / POST / PATCH / DELETE /api/standards`, `POST /api/standards/upload-files`, `POST /api/standards/review-all-repos`, `POST /api/standards/:id/share` — Manage language `.md` coding standards & batch checks
 - `GET /api/slack/logs`, `POST /api/slack/test`, `POST /api/slack/logs/:id/retry`
 - `GET / PUT /api/settings`, `POST /api/settings/seed-sample`
 - `GET /api/oauth/:provider/start`, `GET /api/oauth/:provider/callback`, `GET /api/oauth/session/:key`
@@ -244,3 +282,14 @@ npm start             # Run compiled production backend
   - Protected workspace routes (`dashboard`, `repositories`, `reviews`, `slack`, `settings`, `standards`, `oauth/start`, `oauth/session`) via `requireAuth` and isolated repositories, analytics, reviews, issue topics, and Slack logs per user while leaving webhooks and OAuth callbacks functional.
   - Added strict ID-only remote repository sharing (`POST /api/repositories/:id/share`, `DELETE /api/repositories/:id/share/:targetUserId`) requiring the recipient's exact 10-character User ID, while strictly blocking sharing of `local` repositories and uploaded local files (`provider === 'local'`).
   - Added `AuthView.tsx`, `ShareRepoModal.tsx`, sidebar profile & copyable 10-character User ID card with **Logout** in `App.tsx`, and owner/shared guards + `"Private (Local Only)"` badges in `RepositoriesView.tsx`.
+- **2026-12-09 — Saved Git Accounts/Keys, Permission-Gated Sharing & Unified Repo Details:**
+  - Added `user_git_credentials` table and `/api/git-credentials` routes (`gitCredentials.ts`) + `GitCredentialsPanel.tsx` to save, verify, label, and set default GitHub/GitLab usernames and keys, with auto-save from repository add/edit modals and VS Code commit keys.
+  - Upgraded sharing so public repositories share immediately, local folders remain unshareable, private repositories require recipient PAT verification (`verify-share-access`) or explicit owner grant (`grant-share-access`), recipients see **Shared With You** tags, and senders see **Users With Access**.
+  - Added Web VS Code workbench (`WebVsCodeReviewPanel.tsx` + `FullScreenVsCodePage.tsx`) supporting split diff, live editing, **Final Approve & Download (.zip)**, **Final Approve & Create 1 Commit**, and personal `review-activity-memory.md` (`reviewMemoryService.ts`).
+  - Unified single-branch and two-branch comparison cleanly inside `RepoIssuesView`, moved agent/standard selection to a single top toolbar in `RepositoriesView`, and removed OAuth App manual config UI in favor of clear account/token onboarding.
+- **2026-12-10 — Deduplicated Review Log Guards, Redesign, Toast System, Cross-Tab Sync & `.gitignore` Filtering:**
+  - Updated `reviewOrchestrator.ts` and `issueLifecycle.ts` so unfixed re-checks preserve existing raised logs (instead of creating duplicates, wiping findings to `SAFE_TO_DEPLOY`, or inserting `failed / NEEDS_REVIEW` logs on pre-analysis fetch/rate-limit errors) and recalculate `code_reviews` verdicts/counts cleanly when issues are fixed (`updateReviewAfterFixes`, `resolveTopicManuallyAndSyncReview`).
+  - Extracted modular `RepositoryCard.tsx` with 3-tile health metrics and clean multi-action bar (**Scan/Check**, **See Logs & Fix**, **Compare & Branches**), moved repository deletion inside `RepoOnboardingModal.tsx` (with `CommonPopupModal` raised to `z-[70]`), and kept completed/clean reviews focused without auto-expanding code diffs (`DiffFilesViewer.tsx`) or fix editors (`hasPendingReviewFixes`).
+  - Fixed Web VS Code **Approve All / Reject All** enablement across `pending`/`approved`/`rejected` states, preserved inner/outer scroll positions on approve/reject clicks, and added cross-tab sync (`vscodeLauncher.ts`) so changes finished in a new VS Code tab reflect live in Logs and Repo pages.
+  - Added `ToastContainer.tsx` and upgraded `PopupContext` (`showToast` / `notifyPopup`) so informational alerts display non-blocking toasts instead of blocking modals.
+  - Added root and nested `.gitignore` parsing (`client/src/utils/gitignore.ts`, `mdUpload.ts`, `server/src/services/gitignoreHelper.ts`, `localFolderProvider.ts`) so gitignored files are automatically excluded during local folder upload and directory scanning.

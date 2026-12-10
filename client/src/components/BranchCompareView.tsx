@@ -20,6 +20,14 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { usePopup } from '../context/PopupContext';
+import {
+  hasPendingReviewFixes,
+  hasUnfixedRaisedIssues,
+  notifySlackDeliveryToast,
+  showUnfixedRaisedIssuesPopup,
+} from '../utils/reviewLifecycleWarning';
+import { subscribeReviewUpdatesAcrossTabs } from '../utils/vscodeLauncher';
 import {
   CodeReviewDetail,
   CodeReviewListItem,
@@ -39,6 +47,7 @@ import {
   CheckSelectionState,
   createInitialCheckSelection,
   formatCheckSelectionSummary,
+  guardUserAiKeyForReview,
   resolveCheckPayload,
 } from './CheckOptionsBar';
 import { DiffFilesViewer } from './DiffFilesViewer';
@@ -59,6 +68,7 @@ interface BranchCompareViewProps {
   sharedCheckSelection?: CheckSelectionState;
   hideCheckOptionsBar?: boolean;
   onOpenOnboarding: () => void;
+  onOpenAiSettings?: () => void;
   onNavigateStandards: () => void;
   onRefresh: () => void;
 }
@@ -74,9 +84,11 @@ export function BranchCompareView({
   sharedCheckSelection,
   hideCheckOptionsBar = false,
   onOpenOnboarding,
+  onOpenAiSettings,
   onNavigateStandards,
   onRefresh,
 }: BranchCompareViewProps) {
+  const popup = usePopup();
   const [selectedRepoId, setSelectedRepoId] = useState<string>(
     () => lockedRepository?.id || initialRepoId || repositories[0]?.id || ''
   );
@@ -220,8 +232,30 @@ export function BranchCompareView({
     }
   }, [selectedRepo, loadBranchesForRepo]);
 
+  useEffect(() => {
+    if (!result?.id) return;
+    const currentId = result.id;
+    return subscribeReviewUpdatesAcrossTabs((evt) => {
+      if (evt.reviewId === currentId) {
+        api
+          .getReviewDetail(currentId)
+          .then((res) => {
+            setResult(res.review);
+            if (!hasPendingReviewFixes(res.review)) {
+              setActiveSubTab((curr) => (curr === 'vscode_fixes' ? 'findings' : curr));
+            }
+            onRefresh();
+          })
+          .catch(() => {
+            // Keep existing comparison state
+          });
+      }
+    });
+  }, [result?.id, onRefresh]);
+
   async function handleCompare() {
     if (!selectedRepo) return;
+    if (!guardUserAiKeyForReview(settings, popup, onOpenAiSettings)) return;
     setComparing(true);
     setCompareError('');
     setToast('');
@@ -236,11 +270,7 @@ export function BranchCompareView({
         ...checkPayload,
       });
       setResult(review);
-      setActiveSubTab(
-        (review.suggestions?.length || 0) > 0 || review.findings.length > 0
-          ? 'vscode_fixes'
-          : 'diff'
-      );
+      setActiveSubTab(hasPendingReviewFixes(review) ? 'vscode_fixes' : 'findings');
       if (review.issueLifecycle?.deduplicated || review.issueLifecycle?.status === 'resolved') {
         setToast(review.issueLifecycle.message);
       } else if (
@@ -250,6 +280,13 @@ export function BranchCompareView({
         setToast(review.issueLifecycle.message);
       }
       onRefresh();
+      if (hasUnfixedRaisedIssues(review)) {
+        showUnfixedRaisedIssuesPopup({
+          popup,
+          review,
+          repoName: selectedRepo.name,
+        });
+      }
     } catch (err) {
       setCompareError(
         err instanceof Error ? err.message : 'Branch comparison failed.'
@@ -266,11 +303,7 @@ export function BranchCompareView({
     try {
       const { review } = await api.getReviewDetail(reviewId);
       setResult(review);
-      setActiveSubTab(
-        (review.suggestions?.length || 0) > 0 || review.findings.length > 0
-          ? 'vscode_fixes'
-          : 'diff'
-      );
+      setActiveSubTab(hasPendingReviewFixes(review) ? 'vscode_fixes' : 'findings');
     } catch (err) {
       setCompareError(
         err instanceof Error ? err.message : 'Failed to load branch comparison.'
@@ -286,11 +319,7 @@ export function BranchCompareView({
     setToast('');
     try {
       const { slackLog } = await api.sendReviewToSlack(result.id);
-      setToast(
-        slackLog.status === 'delivered'
-          ? `Branch comparison report sent to Slack (${slackLog.channel})`
-          : `Slack status: ${slackLog.status} — ${slackLog.errorMessage || ''}`
-      );
+      setToast(notifySlackDeliveryToast(popup, slackLog));
       const refreshed = await api.getReviewDetail(result.id);
       setResult(refreshed.review);
       onRefresh();
@@ -537,6 +566,7 @@ export function BranchCompareView({
                   value={checkSelection}
                   onChange={setCheckSelection}
                   onStandardsUpdated={onRefresh}
+                  onOpenAiSettings={onOpenAiSettings}
                   onError={(errMsg) => setCompareError(errMsg)}
                 />
               </div>
@@ -744,18 +774,20 @@ export function BranchCompareView({
             className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2"
           >
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setActiveSubTab('vscode_fixes')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
-                  activeSubTab === 'vscode_fixes'
-                    ? 'bg-sky-600 text-white'
-                    : 'text-sky-300 hover:text-white bg-sky-500/10 border border-sky-500/30'
-                }`}
-              >
-                <Code2 className="w-3.5 h-3.5" />
-                Web VS Code Fixes ({result.suggestions?.length || result.findings.length})
-              </button>
+              {hasPendingReviewFixes(result) && (
+                <button
+                  type="button"
+                  onClick={() => setActiveSubTab('vscode_fixes')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                    activeSubTab === 'vscode_fixes'
+                      ? 'bg-sky-600 text-white'
+                      : 'text-sky-300 hover:text-white bg-sky-500/10 border border-sky-500/30'
+                  }`}
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  Web VS Code Fixes ({result.suggestions?.length || result.findings.length})
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setActiveSubTab('diff')}
@@ -844,12 +876,24 @@ export function BranchCompareView({
 
           {activeSubTab === 'findings' && (
             <FindingsList
-              findings={filteredFindings}
-              emptyMessage="No line-level risk findings detected between these branches."
-              onOpenInVsCode={(finding) => openVsCodeForFile(finding.filePath)}
-              onOpenAllInVsCode={() => openVsCodeForFile(null)}
-              onOpenInNewTab={(finding) =>
-                openWebVsCodeTab(result.id, finding?.filePath || null)
+              findings={hasPendingReviewFixes(result) ? filteredFindings : []}
+              emptyMessage={
+                result.status === 'completed' && !hasPendingReviewFixes(result)
+                  ? 'Branch comparison completed cleanly — no open issues and no code changes needed.'
+                  : 'No line-level risk findings detected between these branches.'
+              }
+              onOpenInVsCode={
+                hasPendingReviewFixes(result)
+                  ? (finding) => openVsCodeForFile(finding.filePath)
+                  : undefined
+              }
+              onOpenAllInVsCode={
+                hasPendingReviewFixes(result) ? () => openVsCodeForFile(null) : undefined
+              }
+              onOpenInNewTab={
+                hasPendingReviewFixes(result)
+                  ? (finding) => openWebVsCodeTab(result.id, finding?.filePath || null)
+                  : undefined
               }
             />
           )}

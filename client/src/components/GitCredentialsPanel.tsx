@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import { usePopup } from '../context/PopupContext';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { GitCredential, GitCredentialProvider } from '../types';
 import { formatRelativeTime } from './Badges';
 import { StatusBanner } from './StatusBanner';
@@ -235,9 +236,10 @@ export function GitCredentialsPanel({
     }
   }
 
-  function handleCopyUsername(cred: GitCredential) {
+  async function handleCopyUsername(cred: GitCredential) {
     if (!cred.gitUsername) return;
-    navigator.clipboard?.writeText(cred.gitUsername);
+    const copied = await copyTextToClipboard(cred.gitUsername);
+    if (!copied) return;
     setCopiedId(cred.id);
     setTimeout(() => setCopiedId(null), 1600);
   }

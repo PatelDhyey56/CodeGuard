@@ -8,11 +8,16 @@ import {
   getPublicSettings,
   insertFindings,
   listRepositories,
+  resolveUserAiAgentConfig,
   updateRepository,
   updateSettings,
 } from '../db/database.js';
 import { AuthenticatedRequest } from '../middleware/auth.js';
-import { analyzeCommitComparison, PROVIDER_MODEL_CATALOG } from '../services/codeAnalyzer.js';
+import {
+  analyzeCommitComparison,
+  PROVIDER_MODEL_CATALOG,
+  testAiProviderConnection,
+} from '../services/codeAnalyzer.js';
 import { parseUnifiedPatch } from '../services/gitProvider.js';
 import { buildSlackReviewPayload } from '../services/slackService.js';
 import { startAutoReviewScheduler } from '../services/scheduler.js';
@@ -66,6 +71,14 @@ router.put('/', (req: Request, res: Response) => {
       defaultMdFolderPath?: string;
     };
 
+    if (body.aiProvider === 'builtin') {
+      res.status(400).json({
+        error:
+          'Local built-in analyzer is disabled. Choose OpenAI, Google Gemini, Anthropic Claude, or Custom and save your own AI agent API key.',
+      });
+      return;
+    }
+
     const updated = updateSettings(body, userId);
     startAutoReviewScheduler();
     res.json({
@@ -77,6 +90,39 @@ router.put('/', (req: Request, res: Response) => {
   } catch (err) {
     res.status(400).json({
       error: err instanceof Error ? err.message : 'Failed to update settings.',
+    });
+  }
+});
+
+router.post('/test-ai', async (req: Request, res: Response) => {
+  try {
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    const body = (req.body || {}) as {
+      aiProvider?: AiProviderType;
+      aiApiKey?: string;
+      aiBaseUrl?: string;
+    };
+    const provider = body.aiProvider;
+    if (!provider || provider === 'builtin') {
+      res.status(400).json({
+        ok: false,
+        error: 'Select OpenAI, Google Gemini, Anthropic Claude, or Custom to test.',
+      });
+      return;
+    }
+
+    const saved = resolveUserAiAgentConfig(userId, provider);
+    const keyToTest = body.aiApiKey?.trim() || saved.apiKey;
+    const result = await testAiProviderConnection({
+      provider,
+      apiKey: keyToTest,
+      baseUrl: body.aiBaseUrl?.trim() || saved.baseUrl,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'AI key verification failed.',
     });
   }
 });

@@ -1,7 +1,8 @@
 import { FormEvent, useState } from 'react';
-import { FolderUp, FileText, Share2, Trash2, UserPlus, Users } from 'lucide-react';
+import { Check, Copy, FolderUp, FileText, Share2, Trash2, UserPlus, Users } from 'lucide-react';
 import { api } from '../api/client';
 import { CodingStandard } from '../types';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { ModalFrame } from './ModalFrame';
 import { StatusBanner } from './StatusBanner';
 
@@ -19,6 +20,7 @@ export function ShareStandardModal({
   const [targetUserCode, setTargetUserCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [copiedUserCode, setCopiedUserCode] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   if (!standard) return null;
@@ -164,9 +166,25 @@ export function ShareStandardModal({
                         @{share.sharedWithUsername}
                       </span>
                     </div>
-                    <div className="mt-1 inline-flex items-center px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-[11px] font-mono text-indigo-300">
-                      ID: {share.sharedWithUserCode}
-                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ok = await copyTextToClipboard(share.sharedWithUserCode);
+                        if (ok) {
+                          setCopiedUserCode(share.sharedWithUserCode);
+                          setTimeout(() => setCopiedUserCode(null), 1800);
+                        }
+                      }}
+                      title="Copy user ID"
+                      className="mt-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-[11px] font-mono text-indigo-300 transition-colors"
+                    >
+                      <span>ID: {share.sharedWithUserCode}</span>
+                      {copiedUserCode === share.sharedWithUserCode ? (
+                        <Check className="w-3 h-3 text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3 h-3 text-indigo-300" />
+                      )}
+                    </button>
                   </div>
                   <button
                     type="button"

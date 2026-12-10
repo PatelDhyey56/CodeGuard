@@ -33,6 +33,7 @@ import {
   saveUploadedLocalWorkspace,
   testLocalFolderConnection,
 } from '../services/localFolderProvider.js';
+import { resolveTopicManuallyAndSyncReview } from '../services/issueLifecycle.js';
 import {
   runBranchComparisonReview,
   runRepositoryReview,
@@ -273,7 +274,7 @@ router.post('/', async (req: Request, res: Response) => {
       authMethod: resolvedAuthMethod,
       plainToken: isLocal ? null : resolvedPlainToken,
       tokenScopeSummary: resolvedScopeSummary,
-      autoReviewEnabled: body.autoReviewEnabled ?? true,
+      autoReviewEnabled: body.autoReviewEnabled ?? false,
       slackEnabled: body.slackEnabled ?? true,
       slackChannelOverride: body.slackChannelOverride?.trim() || null,
       localHasGit,
@@ -282,19 +283,10 @@ router.post('/', async (req: Request, res: Response) => {
       gitUsername: resolvedGitUsername,
     });
 
-    let initialReview = null;
-    if (body.runInitialAnalysis) {
-      try {
-        initialReview = await runRepositoryReview(created.id, 'manual');
-      } catch {
-        // Repo stays created; initial review failure is recorded in code_reviews
-      }
-    }
-
     const refreshed = getRepositoryById(created.id) || created;
     res.status(201).json({
       repository: toPublicRepoDto(refreshed, userId || undefined),
-      initialReview,
+      initialReview: null,
     });
   } catch (err) {
     res.status(400).json({
@@ -343,26 +335,17 @@ router.post('/upload-local', async (req: Request, res: Response) => {
       authMethod: 'none',
       plainToken: null,
       tokenScopeSummary: `Uploaded Snapshot (${writtenCount} files)`,
-      autoReviewEnabled: body.autoReviewEnabled ?? true,
+      autoReviewEnabled: body.autoReviewEnabled ?? false,
       slackEnabled: body.slackEnabled ?? true,
       slackChannelOverride: body.slackChannelOverride?.trim() || null,
       localHasGit: false,
       ownerUserId: userId,
     });
 
-    let initialReview = null;
-    if (body.runInitialAnalysis) {
-      try {
-        initialReview = await runRepositoryReview(created.id, 'manual');
-      } catch {
-        // Repo stays created; initial review failure recorded cleanly
-      }
-    }
-
     const refreshed = getRepositoryById(created.id) || created;
     res.status(201).json({
       repository: toPublicRepoDto(refreshed, userId || undefined),
-      initialReview,
+      initialReview: null,
       writtenCount,
     });
   } catch (err) {
@@ -427,18 +410,9 @@ router.post('/:id/upload-local', async (req: Request, res: Response) => {
       ...(body.resetSnapshot ? { localSnapshotJson: 'null' } : {}),
     });
 
-    let review = null;
-    if (body.runInitialAnalysis) {
-      try {
-        review = await runRepositoryReview(id, 'manual');
-      } catch {
-        // Update succeeded; scan failure recorded if any
-      }
-    }
-
     res.json({
       repository: toPublicRepoDto(updated!, userId),
-      review,
+      review: null,
       writtenCount,
     });
   } catch (err) {
@@ -1056,6 +1030,38 @@ router.get('/:id/issues-overview', (req: Request, res: Response) => {
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Failed to load repository issues overview.',
+    });
+  }
+});
+
+router.post('/:id/issue-topics/:topicId/resolve', (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id);
+    const topicId = String(req.params.topicId);
+    const userId = (req as AuthenticatedRequest).authUser?.id;
+    const repo = getRepositoryById(id);
+    if (!repo) {
+      res.status(404).json({ error: 'Repository not found.' });
+      return;
+    }
+    if (userId && !canUserAccessRepository(userId, id)) {
+      res.status(403).json({ error: 'Access denied for this repository.' });
+      return;
+    }
+
+    const result = resolveTopicManuallyAndSyncReview({
+      repositoryId: id,
+      topicId,
+    });
+    if (!result.solvedTopic) {
+      res.status(404).json({ error: 'Issue topic not found on this repository.' });
+      return;
+    }
+
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to mark issue topic as solved.',
     });
   }
 });

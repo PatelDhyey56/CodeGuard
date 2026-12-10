@@ -3,6 +3,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import path from 'node:path';
 import fs from 'node:fs';
+import os from 'node:os';
 import envConfig from './config/env.js';
 import { closeDb, getDb } from './db/database.js';
 import dashboardRoutes from './routes/dashboard.js';
@@ -21,6 +22,31 @@ import logger from './utils/logger.js';
 
 const app = express();
 
+const allowedOrigins = new Set([
+  envConfig.appBaseUrl,
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+]);
+
+function isLocalNetworkOrigin(origin: string): boolean {
+  return /^https?:\/\/(localhost|127\.0\.0\.1|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})(:\d+)?$/i.test(
+    origin
+  );
+}
+
+function getLocalNetworkUrls(port: number): string[] {
+  const interfaces = os.networkInterfaces();
+  const urls: string[] = [];
+  for (const entries of Object.values(interfaces)) {
+    for (const entry of entries || []) {
+      if (entry.family === 'IPv4' && !entry.internal) {
+        urls.push(`http://${entry.address}:${port}`);
+      }
+    }
+  }
+  return urls;
+}
+
 app.use(
   helmet({
     contentSecurityPolicy: false,
@@ -28,7 +54,13 @@ app.use(
 );
 app.use(
   cors({
-    origin: [envConfig.appBaseUrl, 'http://localhost:5173', 'http://127.0.0.1:5173'],
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.has(origin) || isLocalNetworkOrigin(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(new Error(`Origin ${origin} not allowed by CORS`));
+    },
     credentials: true,
   })
 );
@@ -66,8 +98,11 @@ if (fs.existsSync(clientDist)) {
   });
 }
 
-const server = app.listen(envConfig.port, () => {
-  logger.info(`CodeGuard AI API listening on http://localhost:${envConfig.port}`);
+const server = app.listen(envConfig.port, '0.0.0.0', () => {
+  const lanUrls = getLocalNetworkUrls(envConfig.port);
+  logger.info(
+    `CodeGuard AI API listening on http://localhost:${envConfig.port}${lanUrls.length > 0 ? ` (LAN: ${lanUrls.join(', ')})` : ''}`
+  );
   startAutoReviewScheduler();
 });
 

@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { CodeReviewDetail, Repository } from '../types';
+import { subscribeReviewUpdatesAcrossTabs } from '../utils/vscodeLauncher';
 import { WebVsCodeReviewPanel } from './WebVsCodeReviewPanel';
 
 interface FullScreenVsCodePageProps {
@@ -22,7 +23,7 @@ export function FullScreenVsCodePage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  async function loadReview() {
+  const loadReview = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
@@ -35,11 +36,19 @@ export function FullScreenVsCodePage({
     } finally {
       setLoading(false);
     }
-  }
+  }, [reviewId]);
 
   useEffect(() => {
-    loadReview();
-  }, [reviewId]);
+    void loadReview();
+  }, [loadReview]);
+
+  useEffect(() => {
+    return subscribeReviewUpdatesAcrossTabs((payload) => {
+      if (payload.reviewId === reviewId) {
+        void loadReview();
+      }
+    });
+  }, [reviewId, loadReview]);
 
   const repository = review
     ? repositories.find((r) => r.id === review.repositoryId) || null
