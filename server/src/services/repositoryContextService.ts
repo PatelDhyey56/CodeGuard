@@ -84,21 +84,31 @@ async function cloneRemoteRepository(repo: RepositoryRecord, branch: string): Pr
   return { dir: tempDir, sha: stdout.trim() };
 }
 
-export async function refreshRepositoryContext(repo: RepositoryRecord, branchOverride?: string): Promise<RepositoryRecord> {
+export async function refreshRepositoryContext(
+  repo: RepositoryRecord,
+  branchOverride?: string,
+  inspectWorkspace?: (workspace: { root: string; files: Record<string, string> }) => Promise<void>
+): Promise<RepositoryRecord> {
   let tempDir: string | null = null;
   let files: Record<string, string>;
+  let workspaceRoot: string;
   let sourceSha = repo.lastCheckedCommitSha || crypto.createHash('sha1').update(`${repo.url}:${repo.updatedAt}`).digest('hex');
   const branch = branchOverride || repo.selectedBranch || repo.defaultBranch || 'main';
 
   try {
     if (repo.provider === 'local') {
+      workspaceRoot = repo.url;
       files = await collectFolderTextFiles(repo.url);
       sourceSha = crypto.createHash('sha1').update(JSON.stringify(files)).digest('hex');
     } else {
       const cloned = await cloneRemoteRepository(repo, branch);
       tempDir = cloned.dir;
+      workspaceRoot = cloned.dir;
       sourceSha = cloned.sha;
       files = await collectFolderTextFiles(cloned.dir);
+    }
+    if (inspectWorkspace) {
+      await inspectWorkspace({ root: workspaceRoot, files });
     }
   } finally {
     if (tempDir) await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);

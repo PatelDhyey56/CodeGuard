@@ -10,6 +10,8 @@ import {
   analyzeCommitComparison,
   calculateProductionRiskScore,
   detectMajorProductionChanges,
+  normalizeCategory,
+  normalizeSeverity,
   PROVIDER_MODEL_CATALOG,
   resolveModelCandidates,
 } from './codeAnalyzer.js';
@@ -32,8 +34,14 @@ import {
   testLocalFolderConnection,
 } from './localFolderProvider.js';
 import { createGitignoreMatcher } from './gitignoreHelper.js';
+import { filterFindingsToChangedLines } from './localLintService.js';
 import { generateAiCodingStandard } from './mdGenerator.js';
-import { generateCodeSuggestionsForFindings } from './codeSuggestionEngine.js';
+import {
+  applySuggestionsToFileContent,
+  generateCodeSuggestionsForFindings,
+  validateGeneratedFileSyntax,
+  validateTypeScriptProjectChanges,
+} from './codeSuggestionEngine.js';
 import { decryptSecret, encryptSecret } from '../utils/crypto.js';
 import express from 'express';
 import {
@@ -80,7 +88,10 @@ import {
   reviewAllRepositoriesWithStandards,
   runRepositoryReview,
 } from './reviewOrchestrator.js';
-import { ensureUserReviewMemoryStandard } from './reviewMemoryService.js';
+import {
+  ensureUserReviewMemoryStandard,
+  updateUserReviewMemoryOnDecisions,
+} from './reviewMemoryService.js';
 import {
   authenticateSessionToken,
   loginUser,
@@ -112,6 +123,11 @@ test('parseGitRepositoryUrl parses GitHub and GitLab HTTPS & SSH URLs', () => {
   assert.equal(gl.fullPath, 'acme/platform/auth-gateway');
 });
 
+test('external AI severity and category normalization handles uppercase labels', () => {
+  assert.equal(normalizeSeverity('HIGH'), 'high');
+  assert.equal(normalizeCategory('SECURITY'), 'security');
+});
+
 test('parseUnifiedPatch tracks line numbers and additions/deletions accurately', () => {
   const patch = `@@ -10,4 +10,5 @@ function demo() {
    const a = 1;
@@ -128,6 +144,52 @@ test('parseUnifiedPatch tracks line numbers and additions/deletions accurately',
   assert.equal(parsed.hunks[0].lines[1].oldLineNumber, 11);
   assert.equal(parsed.hunks[0].lines[2].type, 'add');
   assert.equal(parsed.hunks[0].lines[2].newLineNumber, 11);
+});
+
+test('local lint findings are limited to added lines in changed files', () => {
+  const changedFiles = [{
+    filename: 'src/handler.ts',
+    status: 'modified' as const,
+    additions: 1,
+    deletions: 1,
+    patch: '',
+    hunks: [{
+      header: '@@ -9,3 +9,3 @@',
+      oldStart: 9,
+      oldLines: 3,
+      newStart: 9,
+      newLines: 3,
+      lines: [
+        { type: 'context' as const, oldLineNumber: 9, newLineNumber: 9, content: 'const before = true;' },
+        { type: 'del' as const, oldLineNumber: 10, newLineNumber: null, content: 'const value = false;' },
+        { type: 'add' as const, oldLineNumber: null, newLineNumber: 10, content: 'const value: unknown = true;' },
+        { type: 'context' as const, oldLineNumber: 11, newLineNumber: 11, content: 'return value;' },
+      ],
+    }],
+  }];
+  const makeFinding = (filePath: string, lineNumber: number | null, title: string) => ({
+    severity: 'medium' as const,
+    category: 'code_quality' as const,
+    title,
+    description: title,
+    productionImpact: 'Test finding',
+    recommendation: 'Fix the lint issue.',
+    filePath,
+    lineNumber,
+    codeSnippet: null,
+    ruleId: `LINT-${title}`,
+    source: 'static_engine' as const,
+  });
+
+  const findings = filterFindingsToChangedLines([
+    makeFinding('src/handler.ts', 3, 'legacy error'),
+    makeFinding('src/handler.ts', 9, 'context error'),
+    makeFinding('src/handler.ts', 10, 'new-line error'),
+    makeFinding('src/handler.ts', null, 'file-level error'),
+    makeFinding('src/other.ts', 10, 'other-file error'),
+  ], changedFiles);
+
+  assert.deepEqual(findings.map((finding) => finding.title), ['new-line error']);
 });
 
 test('encryptSecret and decryptSecret round-trip cleanly', () => {
@@ -571,6 +633,203 @@ test('Markdown code suggestions return exact replacements without review comment
   });
 
   assert.equal(generated.length, 0);
+});
+
+test('code suggestions require an exact changed-line match and AI-provided replacement', () => {
+  const finding = {
+    id: 'finding-stale-line',
+    reviewId: 'review-stale-line',
+    repositoryId: 'repo-stale-line',
+    severity: 'high' as const,
+    category: 'security' as const,
+    title: 'TLS verification is disabled',
+    description: 'Certificate verification is disabled.',
+    productionImpact: 'Allows interception.',
+    recommendation: 'Enable certificate validation.',
+    filePath: 'src/client.ts',
+    lineNumber: 40,
+    codeSnippet: 'fetch(url, { agent: insecureAgent });',
+    ruleId: 'SEC-TLS-DISABLED',
+    source: 'ai_llm' as const,
+    createdAt: new Date().toISOString(),
+  };
+  const diffFiles = [{
+    filename: 'src/client.ts',
+    status: 'modified' as const,
+    additions: 1,
+    deletions: 1,
+    patch: '',
+    hunks: [{
+      header: '@@ -4 +4 @@',
+      oldStart: 4,
+      oldLines: 1,
+      newStart: 4,
+      newLines: 1,
+      lines: [{ type: 'add' as const, oldLineNumber: null, newLineNumber: 4, content: 'fetch(url, { agent: secureAgent });' }],
+    }],
+  }];
+  const aiSuggestedCodeByFindingKey = new Map([
+    ['src/client.ts:40:security', 'fetch(url);'],
+  ]);
+
+  assert.equal(generateCodeSuggestionsForFindings({
+    findings: [finding],
+    diffFiles,
+    aiSuggestedCodeByFindingKey,
+  }).length, 0);
+  assert.equal(generateCodeSuggestionsForFindings({
+    findings: [{ ...finding, codeSnippet: 'fetch(url, { agent: secureAgent });', lineNumber: 4 }],
+    diffFiles,
+  }).length, 0);
+  assert.equal(generateCodeSuggestionsForFindings({
+    findings: [{ ...finding, codeSnippet: 'fetch(url, { agent: secureAgent });', lineNumber: 4 }],
+    diffFiles,
+    aiSuggestedCodeByFindingKey: new Map([
+      ['src/client.ts:4:security', 'fetch(url);'],
+    ]),
+  }).length, 1);
+  const anchoredSuggestion = generateCodeSuggestionsForFindings({
+    findings: [{ ...finding, codeSnippet: 'fetch(url, { agent: secureAgent });' }],
+    diffFiles,
+    aiSuggestedCodeByFindingKey: aiSuggestedCodeByFindingKey,
+  });
+  assert.equal(anchoredSuggestion[0].lineNumber, 4);
+  const debugSuggestion = generateCodeSuggestionsForFindings({
+    findings: [{
+      ...finding,
+      ruleId: 'QUAL-DEBUG-LEFTOVER',
+      category: 'code_quality',
+      codeSnippet: 'console.log("debug");',
+      lineNumber: 4,
+    }],
+    diffFiles: [{
+      ...diffFiles[0],
+      hunks: [{
+        ...diffFiles[0].hunks[0],
+        lines: [{
+          type: 'add',
+          oldLineNumber: null,
+          newLineNumber: 4,
+          content: 'console.log("debug");',
+        }],
+      }],
+    }],
+  });
+  assert.equal(debugSuggestion.length, 1);
+  assert.equal(debugSuggestion[0].suggestedCode, '');
+});
+
+test('applying suggestions refuses stale or ambiguous anchors and validates TypeScript syntax', () => {
+  const baseSuggestion = {
+    id: 'suggestion-anchor',
+    reviewId: 'review-anchor',
+    repositoryId: 'repo-anchor',
+    findingId: null,
+    ruleId: 'AI-SECURITY',
+    severity: 'high' as const,
+    title: 'Remove unsafe option',
+    filePath: 'src/client.ts',
+    lineNumber: 99,
+    originalCode: 'const client = createClient({ insecure: true });',
+    suggestedCode: 'const client = createClient();',
+    explanation: 'Use secure defaults.',
+    status: 'approved' as const,
+    reviewedByUserId: null,
+    committedSha: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  const source = [
+    'const first = 1;',
+    'const client = createClient({ insecure: true });',
+    'const last = 3;',
+  ].join('\n');
+  const applied = applySuggestionsToFileContent(source, [baseSuggestion]);
+  assert.equal(applied.appliedCount, 1);
+  assert.ok(applied.updatedContent.includes('const client = createClient();'));
+
+  const removedDebug = applySuggestionsToFileContent(
+    'function run() {\n  console.log("debug");\n  return true;\n}',
+    [{
+      ...baseSuggestion,
+      ruleId: 'QUAL-DEBUG-LEFTOVER',
+      lineNumber: 2,
+      originalCode: '  console.log("debug");',
+      suggestedCode: '',
+    }]
+  );
+  assert.equal(removedDebug.appliedCount, 1);
+  assert.ok(!removedDebug.updatedContent.includes('console.log'));
+
+  const ambiguous = applySuggestionsToFileContent(
+    `${baseSuggestion.originalCode}\n${baseSuggestion.originalCode}`,
+    [baseSuggestion]
+  );
+  assert.equal(ambiguous.appliedCount, 0);
+  assert.equal(ambiguous.updatedContent, `${baseSuggestion.originalCode}\n${baseSuggestion.originalCode}`);
+
+  assert.throws(
+    () => validateGeneratedFileSyntax('src/client.ts', 'export const client = ;'),
+    /syntax errors/
+  );
+  assert.doesNotThrow(
+    () => validateGeneratedFileSyntax('src/client.ts', 'export const client = createClient();')
+  );
+});
+
+test('TypeScript project validation rejects newly introduced type errors', async () => {
+  const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'cc-ts-validation-'));
+  try {
+    await fs.writeFile(
+      path.join(projectRoot, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { strict: true, target: 'ES2022' }, include: ['src/**/*.ts'] }),
+      'utf-8'
+    );
+    await fs.mkdir(path.join(projectRoot, 'src'), { recursive: true });
+    await fs.writeFile(path.join(projectRoot, 'src', 'value.ts'), 'export const value: number = 1;\n', 'utf-8');
+    await fs.writeFile(path.join(projectRoot, 'src', 'legacy.ts'), 'export const legacy: number = "existing error";\n', 'utf-8');
+
+    assert.doesNotThrow(() => validateTypeScriptProjectChanges(projectRoot, [
+      { filePath: 'src/value.ts', updatedContent: 'export const value: number = 2;\n' },
+    ]));
+    assert.throws(
+      () => validateTypeScriptProjectChanges(projectRoot, [
+        { filePath: 'src/value.ts', updatedContent: 'export const value: number = "invalid";\n' },
+      ]),
+      /introduces TypeScript compilation errors/,
+    );
+  } finally {
+    await fs.rm(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test('personal review memory retains rejected code replacements', () => {
+  const suffix = Date.now().toString().slice(-6);
+  const user = registerUserProfile({
+    username: `memory_${suffix}`,
+    displayName: 'Memory Reviewer',
+    password: 'password123',
+  });
+  ensureUserReviewMemoryStandard(user.user.id);
+  const memory = updateUserReviewMemoryOnDecisions({
+    userId: user.user.id,
+    repositoryName: 'billing-service',
+    branch: 'main',
+    commitSha: 'abcdef123456',
+    items: [{
+      decision: 'rejected',
+      ruleId: 'AI-BUG_LOGIC',
+      title: 'Unsafe fallback',
+      severity: 'high',
+      filePath: 'src/billing.ts',
+      lineNumber: 12,
+      explanation: 'The fallback changes the billing behavior.',
+      originalCode: 'return amount;',
+      suggestedCode: 'return Math.max(0, amount);',
+    }],
+  });
+  assert.ok(memory?.content.includes('Do not repeat this rejected replacement'));
+  assert.ok(memory?.content.includes('return Math.max(0, amount);'));
 });
 
 test('issueLifecycle deduplicates same-commit re-checks, shows only new commit issues, and removes resolved topics', () => {
@@ -1432,6 +1691,8 @@ test('personal review-activity-memory.md auto-updates on review & fix and Web VS
   assert.equal(aliceMemInit.standardKind, 'review_memory');
   assert.equal(bobMemInit.standardKind, 'review_memory');
   assert.notEqual(aliceMemInit.id, bobMemInit.id);
+  assert.ok(aliceMemInit.content.includes('## Review Workflow and Local Checkers'));
+  assert.ok(aliceMemInit.content.includes('Run available repository-local checkers'));
 
   // Initialize temp git repo with 2 commits
   await execFileAsync('git', ['init', '-b', 'main'], { cwd: tmpGitDir });
@@ -1479,9 +1740,19 @@ test('personal review-activity-memory.md auto-updates on review & fix and Web VS
     ownerUserId: alice.user.id,
   });
 
+  const selectedAgentStandard = createCodingStandard({
+    title: 'Billing Agent Rules',
+    fileName: 'AGENTS.md',
+    language: 'typescript',
+    content: '# Billing Agent Rules\nAlways use BILLING_AGENT_RULE_MARKER in billing code.',
+    ownerUserId: alice.user.id,
+  });
+  let capturedAiPrompt = '';
   const app = express();
   app.use(express.json());
-  app.post('/mock-llm/v1/chat/completions', (_req, res) => {
+  app.post('/mock-llm/v1/chat/completions', (req, res) => {
+    const messages = req.body?.messages as Array<{ role: string; content: string }> | undefined;
+    capturedAiPrompt = messages?.map((message) => message.content).join('\n') || '';
     res.json({
       choices: [
         {
@@ -1513,6 +1784,7 @@ test('personal review-activity-memory.md auto-updates on review & fix and Web VS
       standards: Array<{ id: string; standardKind?: string }>;
     };
     assert.ok(aliceStdJson.standards.some((s) => s.id === aliceMemInit.id));
+    assert.ok(aliceStdJson.standards.some((s) => s.id === selectedAgentStandard.id));
     assert.ok(!aliceStdJson.standards.some((s) => s.id === bobMemInit.id));
 
     // 2b. Review is blocked when user has no personal AI agent key configured (and rejects builtin)
@@ -1555,10 +1827,19 @@ test('personal review-activity-memory.md auto-updates on review & fix and Web VS
     // 3. Run code review as Alice -> raises issues + generates suggestions + updates Alice's review memory
     const review = await runRepositoryReview(repo.id, 'manual', {
       viewerUserId: alice.user.id,
+      standardMode: 'selected',
+      standardIds: [selectedAgentStandard.id],
     });
     assert.ok(review);
     assert.equal(review.analyzerEngine, 'custom');
-    assert.ok(review.findings.length >= 1);
+    assert.ok(review.summary.includes('User AI agent review completed.'));
+    assert.ok(
+      review.appliedStandards.some((standard) => standard.title === 'Billing Agent Rules')
+    );
+    assert.ok(capturedAiPrompt.includes('BILLING_AGENT_RULE_MARKER'));
+    assert.ok(capturedAiPrompt.includes('mandatory review requirements'));
+    assert.ok(capturedAiPrompt.includes('REQUIRED FOR THIS REVIEW'));
+    assert.ok(capturedAiPrompt.includes('Personal Review Memory'));
     const detailWithSuggestions = getCodeReviewDetail(review.id);
     assert.ok(detailWithSuggestions?.suggestions && detailWithSuggestions.suggestions.length >= 1);
 
@@ -1567,6 +1848,8 @@ test('personal review-activity-memory.md auto-updates on review & fix and Web VS
     assert.ok(aliceMemAfterRaise);
     assert.ok(aliceMemAfterRaise.content.includes(repo.name));
     assert.ok(aliceMemAfterRaise.content.includes('**[OPEN]**'));
+    assert.ok(aliceMemAfterRaise.content.includes('## Compact Context for AI'));
+    assert.ok(aliceMemAfterRaise.content.includes('Reviewed languages: TypeScript (1 review)'));
     assert.ok(!bobMemAfterRaise?.content.includes(repo.name));
 
     // 4. Fetch & approve/reject suggestions via HTTP API
@@ -1600,6 +1883,7 @@ test('personal review-activity-memory.md auto-updates on review & fix and Web VS
     assert.ok(memAfterReject?.content.includes('## User Approval & Rejection Decisions'));
     assert.ok(memAfterReject?.content.includes('**[REJECTED]**'));
     assert.ok(memAfterReject?.content.includes('Rejected: **1**'));
+    assert.ok(memAfterReject?.content.includes('## Review Workflow and Local Checkers'));
 
     // Approve ALL suggestions (switches personal review-activity-memory.md decision to APPROVED)
     const bulkApproveRes = await fetch(
@@ -1620,6 +1904,8 @@ test('personal review-activity-memory.md auto-updates on review & fix and Web VS
     assert.ok(memAfterApprove?.content.includes('**[APPROVED]**'));
     assert.ok(memAfterApprove?.content.includes('Approved Fixes: **1**'));
     assert.ok(memAfterApprove?.content.includes('Rejected: **0**'));
+    assert.ok(memAfterApprove?.content.includes('Approved change patterns:'));
+    assert.ok(memAfterApprove?.content.includes(listSugData.suggestions[0].title));
 
     // Fetch full file content (upper & lower context lines + updated preview) for Web VS Code
     const filePreviewRes = await fetch(
@@ -1917,6 +2203,7 @@ test('personal review-activity-memory.md auto-updates on review & fix and Web VS
     server.close();
     deleteCodingStandard(aliceMemInit.id);
     deleteCodingStandard(bobMemInit.id);
+    deleteCodingStandard(selectedAgentStandard.id);
     deleteRepository(repo.id);
     const db = getDb();
     db.prepare('DELETE FROM users WHERE id IN (?, ?)').run(alice.user.id, bob.user.id);
@@ -2222,22 +2509,45 @@ test('re-checking repository with unfixed issues creates no duplicate or wiped l
     assert.equal(otherBranchSameCommit.issueLifecycle?.activeOpenCount, openCountInitial);
     assert.equal(listCodeReviews({ repositoryId: repo.id }).length, 1);
 
-    // 4. Adding an unrelated commit without fixing src/auth.ts must NOT wipe review findings or verdict
-    await fs.writeFile(path.join(tmpGitDir, 'README.md'), '# Updated docs\n', 'utf-8');
-    await execFileAsync('git', ['add', 'README.md'], { cwd: tmpGitDir });
-    await execFileAsync('git', ['commit', '-m', 'docs: update readme'], { cwd: tmpGitDir });
+    // 4. A changed but still-vulnerable source line refreshes the existing review snapshot
+    await fs.writeFile(
+      appFile,
+      [
+        'export function runUserExpr(userInput: string) {',
+        '  const jwtSecret = "sk_live_hardcoded_secret_value_12345";',
+        "  return eval(userInput + jwtSecret + '!');",
+        '}',
+      ].join('\n'),
+      'utf-8'
+    );
+    await execFileAsync('git', ['add', 'src/auth.ts'], { cwd: tmpGitDir });
+    await execFileAsync('git', ['commit', '-m', 'refactor: still unsafe auth helper'], {
+      cwd: tmpGitDir,
+    });
+    const latestCommitSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], {
+      cwd: tmpGitDir,
+    })).stdout.trim();
 
-    const unrelatedCommitRecheck = await runRepositoryReview(repo.id, 'manual', {
+    const stillVulnerableRecheck = await runRepositoryReview(repo.id, 'manual', {
       viewerUserId: owner.user.id,
     });
-    assert.ok(unrelatedCommitRecheck);
-    assert.equal(unrelatedCommitRecheck.id, firstReview.id);
+    assert.ok(stillVulnerableRecheck);
+    assert.equal(stillVulnerableRecheck.id, firstReview.id);
+    assert.equal(stillVulnerableRecheck.commitSha, latestCommitSha);
+    assert.ok(stillVulnerableRecheck.diffFiles.some((file) => file.filename === 'src/auth.ts'));
+    assert.ok(stillVulnerableRecheck.diffFiles.some((file) =>
+      file.hunks.some((hunk) => hunk.lines.some((line) => line.content.includes("jwtSecret + '!'") && line.type === 'add'))
+    ));
     assert.equal(listCodeReviews({ repositoryId: repo.id }).length, 1);
-    assert.equal(unrelatedCommitRecheck.issueLifecycle?.deduplicated, true);
-    assert.equal(unrelatedCommitRecheck.issueLifecycle?.status, 'already_raised');
-    assert.equal(unrelatedCommitRecheck.issueLifecycle?.activeOpenCount, openCountInitial);
-    assert.ok(unrelatedCommitRecheck.findings.length > 0);
-    assert.notEqual(unrelatedCommitRecheck.productionVerdict, 'SAFE_TO_DEPLOY');
+    assert.equal(stillVulnerableRecheck.issueLifecycle?.deduplicated, false);
+    assert.notEqual(stillVulnerableRecheck.issueLifecycle?.status, 'clean');
+    assert.ok((stillVulnerableRecheck.issueLifecycle?.activeOpenCount || 0) > 0);
+    assert.equal(
+      stillVulnerableRecheck.findings.length,
+      stillVulnerableRecheck.issueLifecycle?.newTopics.length
+    );
+    assert.ok((stillVulnerableRecheck.issueLifecycle?.alreadyRaisedTopics.length || 0) > 0);
+    assert.notEqual(stillVulnerableRecheck.productionVerdict, 'SAFE_TO_DEPLOY');
 
     // 5. Batch review-all reports unfixed open issues metadata cleanly
     const batchRes = await reviewAllRepositoriesWithStandards({

@@ -785,7 +785,7 @@ export function BranchCompareView({
                   }`}
                 >
                   <Code2 className="w-3.5 h-3.5" />
-                  Web VS Code Fixes ({result.suggestions?.length || result.findings.length})
+                  Web VS Code Fixes ({result.suggestions?.length ?? 0})
                 </button>
               )}
               <button
@@ -834,7 +834,7 @@ export function BranchCompareView({
                 }`}
               >
                 <ShieldAlert className="w-3.5 h-3.5" />
-                Line-Level Findings ({result.findings.length})
+                New Diff Findings ({result.findings.length})
               </button>
               <button
                 type="button"

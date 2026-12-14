@@ -428,6 +428,8 @@ export function RepositoriesView({
           <button
             type="button"
             onClick={() => setShowAccessTokensPanel((v) => !v)}
+            aria-expanded={showAccessTokensPanel}
+            aria-controls="repository-access-panel"
             className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border text-xs font-medium transition-colors ${
               showAccessTokensPanel
                 ? 'bg-indigo-600/20 border-indigo-500 text-indigo-200'
@@ -435,7 +437,7 @@ export function RepositoriesView({
             }`}
           >
             <KeyRound className="w-3.5 h-3.5 text-indigo-400" />
-            Git Accounts &amp; Keys ({gitCredentials.length})
+            Git accounts &amp; access ({gitCredentials.length})
             {showAccessTokensPanel ? (
               <ChevronUp className="w-3.5 h-3.5" />
             ) : (
@@ -453,7 +455,10 @@ export function RepositoriesView({
       </div>
 
       {showAccessTokensPanel && (
-        <div className="space-y-2">
+        <div id="repository-access-panel" className="space-y-2">
+          <p className="text-xs text-slate-400">
+            Manage the GitHub and GitLab accounts used to access your repositories.
+          </p>
           <GitCredentialsPanel
             compact
             credentials={gitCredentials}
@@ -481,10 +486,12 @@ export function RepositoriesView({
               <button
                 type="button"
                 onClick={() => setShowAgentOptions((v) => !v)}
+                aria-expanded={showAgentOptions}
+                aria-controls="repository-scan-settings"
                 className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-semibold text-white transition-colors"
               >
                 <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-400" />
-                <span>Agent &amp; .md Rules:</span>
+                <span>Scan settings:</span>
                 <span className="font-normal text-indigo-200">
                   {formatCheckSelectionSummary(globalCheckSelection, settings)}
                 </span>
@@ -495,7 +502,7 @@ export function RepositoriesView({
                 )}
               </button>
               <span className="text-[11px] text-slate-400">
-                Used by every <strong className="text-slate-300">Scan / Check</strong> button below
+                Choose which AI and coding rules to use for checks
               </span>
             </div>
 
@@ -506,7 +513,7 @@ export function RepositoriesView({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs text-indigo-300"
               >
                 <BookOpenCheck className="w-3.5 h-3.5" />
-                Manage .md ({standards.length})
+                Coding standards ({standards.length})
               </button>
               <button
                 type="button"
@@ -519,13 +526,13 @@ export function RepositoriesView({
                 ) : (
                   <Play className="w-3.5 h-3.5" />
                 )}
-                {runningBatchAll ? 'Checking All...' : 'Check All Repos'}
+                {runningBatchAll ? 'Checking all repositories...' : 'Check all repositories'}
               </button>
             </div>
           </div>
 
           {showAgentOptions && (
-            <div className="pt-3 border-t border-slate-800/80">
+            <div id="repository-scan-settings" className="pt-3 border-t border-slate-800/80">
               <CheckOptionsBar
                 compact
                 standards={standards}
@@ -542,16 +549,24 @@ export function RepositoriesView({
           {/* Search & Quick Status Filters */}
           <div className="pt-3 border-t border-slate-800/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
             <div className="relative flex-1">
+              <label htmlFor="repository-search" className="sr-only">
+                Search repositories
+              </label>
               <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
               <input
+                id="repository-search"
                 type="text"
                 value={repoSearch}
                 onChange={(e) => setRepoSearch(e.target.value)}
-                placeholder="Search repositories by name, folder path, branch, or @username..."
+                placeholder="Search by repository, folder, branch, or owner..."
                 className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
               />
             </div>
-            <div className="flex flex-wrap items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg p-0.5 self-start sm:self-auto">
+            <div
+              role="group"
+              aria-label="Filter repositories"
+              className="flex flex-wrap items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg p-0.5 self-start sm:self-auto"
+            >
               {(
                 [
                   { id: 'all', label: `All (${repositories.length})` },
@@ -582,6 +597,7 @@ export function RepositoriesView({
                   key={f.id}
                   type="button"
                   onClick={() => setRepoFilter(f.id)}
+                  aria-pressed={repoFilter === f.id}
                   className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
                     repoFilter === f.id
                       ? f.id === 'needs_fix'

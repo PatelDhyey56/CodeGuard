@@ -8,7 +8,8 @@
     "build": "npm --prefix server run build && npm --prefix client run build",
     "start": "npm --prefix server run start",
     "test": "npm --prefix server run test",
-    "install:all": "npm install && npm --prefix server install && npm --prefix client install"
+    "install:all": "npm install && npm --prefix server install && npm --prefix client install",
+    "checkers:install": "npm --prefix server run checkers:install"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"

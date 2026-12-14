@@ -12,6 +12,15 @@ import { extractMarkdownRules } from './markdownStandardParser.js';
 
 export const USER_REVIEW_MEMORY_FILE_NAME = 'review-activity-memory.md';
 
+const REVIEW_WORKFLOW_INSTRUCTIONS = [
+  '## Review Workflow and Local Checkers',
+  '- After pulling or loading a repository, identify its dominant languages, framework, existing coding patterns, project structure, and language-specific linter configuration.',
+  '- Run available repository-local checkers against changed source files before the AI review. Treat missing checkers as skipped, never as a clean result.',
+  '- Then review the code with the user-selected Markdown standards and this personal memory; the AI should verify local checker findings and identify additional contextual issues.',
+  "- Record explicit user approvals and rejections in this Markdown memory so future reviews can learn the user's accepted and rejected patterns.",
+  '- Complete the review only after both local checks and the AI standards-based review have run.',
+].join('\n');
+
 interface MemoryEntry {
   status: 'OPEN' | 'APPROVED' | 'REJECTED' | 'FIXED';
   repositoryName: string;
@@ -32,8 +41,54 @@ interface ApprovalPreference {
   ruleId: string;
   title: string;
   filePath: string;
+  language?: string;
   note: string;
+  originalCode?: string;
+  suggestedCode?: string;
   updatedAt: string;
+}
+
+const LANGUAGE_BY_EXTENSION: Record<string, string> = {
+  c: 'C',
+  cc: 'C++',
+  cpp: 'C++',
+  cs: 'C#',
+  css: 'CSS',
+  go: 'Go',
+  h: 'C/C++',
+  hpp: 'C++',
+  html: 'HTML',
+  java: 'Java',
+  js: 'JavaScript',
+  jsx: 'JavaScript',
+  json: 'JSON',
+  kt: 'Kotlin',
+  md: 'Markdown',
+  mjs: 'JavaScript',
+  mts: 'TypeScript',
+  php: 'PHP',
+  py: 'Python',
+  rb: 'Ruby',
+  rs: 'Rust',
+  scss: 'CSS',
+  sh: 'Shell',
+  sql: 'SQL',
+  swift: 'Swift',
+  ts: 'TypeScript',
+  tsx: 'TypeScript',
+  vue: 'Vue',
+  xml: 'XML',
+  yaml: 'YAML',
+  yml: 'YAML',
+};
+
+function languageForFilePath(filePath: string): string | null {
+  const fileName = filePath.split(/[\\/]/).pop()?.toLowerCase() || '';
+  if (fileName === 'dockerfile' || fileName.startsWith('dockerfile.')) {
+    return 'Docker';
+  }
+  const extension = fileName.includes('.') ? fileName.split('.').pop() || '' : '';
+  return LANGUAGE_BY_EXTENSION[extension] || null;
 }
 
 const RULE_TOKEN_HINT: Record<string, { directive: 'Never use' | 'Avoid'; token: string }> = {
@@ -53,7 +108,14 @@ function buildInitialMemoryMarkdown(displayName: string): string {
   return [
     `# Personal Code Review & Fix Learnings (${displayName})`,
     ``,
-    `> Auto-updated personal \`.md\` standard driven by your branch code reviews, raised issues, and verified code fixes.`,
+    `> Personal review context, updated after every completed review and explicit suggestion decision. Used to guide future AI reviews.`,
+    ``,
+    REVIEW_WORKFLOW_INSTRUCTIONS,
+    ``,
+    `## Compact Context for AI`,
+    `- Reviewed languages: _No completed reviews recorded yet._`,
+    `- Approved change patterns: _No approvals recorded yet._`,
+    `- Rejected change patterns: _No rejections recorded yet._`,
     ``,
     `## Learned Guardrails from Past Reviews`,
     `_Rules will appear here automatically as your code reviews raise and resolve issues._`,
@@ -69,11 +131,13 @@ function parseEntriesFromMarkdown(content: string): {
   guardrailLines: string[];
   preferences: ApprovalPreference[];
   manualNotes: string[];
+  reviewedLanguages: Record<string, number>;
 } {
   const entries: MemoryEntry[] = [];
   const guardrailLines: string[] = [];
   const preferences: ApprovalPreference[] = [];
   const manualNotes: string[] = [];
+  const reviewedLanguages: Record<string, number> = {};
 
   const metaMatch = content.match(/<!--\s*@review-memory-json:([\s\S]*?)-->/);
   if (metaMatch?.[1]) {
@@ -82,6 +146,7 @@ function parseEntriesFromMarkdown(content: string): {
         entries?: MemoryEntry[];
         guardrails?: string[];
         preferences?: ApprovalPreference[];
+        reviewedLanguages?: Record<string, number>;
       };
       if (Array.isArray(parsed.entries)) {
         entries.push(...parsed.entries);
@@ -92,12 +157,19 @@ function parseEntriesFromMarkdown(content: string): {
       if (Array.isArray(parsed.preferences)) {
         preferences.push(...parsed.preferences);
       }
+      if (parsed.reviewedLanguages && typeof parsed.reviewedLanguages === 'object') {
+        for (const [language, count] of Object.entries(parsed.reviewedLanguages)) {
+          if (typeof count === 'number' && Number.isFinite(count) && count > 0) {
+            reviewedLanguages[language] = count;
+          }
+        }
+      }
     } catch {
       // Ignore malformed metadata and regenerate cleanly
     }
   }
 
-  return { entries, guardrailLines, preferences, manualNotes };
+  return { entries, guardrailLines, preferences, manualNotes, reviewedLanguages };
 }
 
 function buildEntryKey(repoName: string, branch: string, ruleId: string, filePath: string, title: string): string {
@@ -109,6 +181,7 @@ function renderMemoryMarkdown(params: {
   entries: MemoryEntry[];
   guardrails: string[];
   preferences?: ApprovalPreference[];
+  reviewedLanguages?: Record<string, number>;
   lastUpdatedNote?: string;
 }): string {
   const openEntries = params.entries.filter((e) => e.status === 'OPEN');
@@ -126,13 +199,29 @@ function renderMemoryMarkdown(params: {
     preferences.length > 0
       ? preferences.slice(0, 60).map((p) => {
           const badge = p.decision === 'approved' ? '**[APPROVED]**' : '**[REJECTED]**';
+          const language = p.language || languageForFilePath(p.filePath);
+          const languageLabel = language ? ` [${language}]` : '';
           const detail =
             p.decision === 'approved'
-              ? `User approved fix — enforce pattern: _${p.note.slice(0, 140)}_`
-              : `User rejected suggestion — avoid forcing this pattern in similar edits (_${p.note.slice(0, 120)}_)`;
-          return `- ${badge} **${p.title}** (\`${p.ruleId}\`) in \`${p.filePath}\` — ${detail}`;
+              ? `approved pattern: _${p.note.slice(0, 100)}_`
+              : `rejected pattern: _${p.note.slice(0, 100)}_`;
+          const rejectedCode = p.decision === 'rejected' && p.suggestedCode
+            ? `\n  Do not repeat this rejected replacement without materially changing the approach:\n  \`\`\`\n${p.suggestedCode.slice(0, 500)}\n  \`\`\``
+            : '';
+          return `- ${badge} **${p.title}** (\`${p.ruleId}\`)${languageLabel} — ${detail}${rejectedCode}`;
         })
       : ['_No code suggestion approvals or rejections recorded yet._'];
+
+  const languageContext = Object.entries(params.reviewedLanguages || {})
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([language, count]) => `${language} (${count} ${count === 1 ? 'review' : 'reviews'})`);
+  const approvalContext = summarizePreferences(preferences, 'approved');
+  const rejectionContext = summarizePreferences(preferences, 'rejected');
+  const compactContext = [
+    `- Reviewed languages: ${languageContext.length ? languageContext.join(', ') : '_No completed reviews recorded yet._'}`,
+    `- Approved change patterns: ${approvalContext.length ? approvalContext.join('; ') : '_No approvals recorded yet._'}`,
+    `- Rejected change patterns: ${rejectionContext.length ? rejectionContext.join('; ') : '_No rejections recorded yet._'}`,
+  ];
 
   const formatEntryLine = (e: MemoryEntry): string => {
     const loc = `${e.filePath}${e.lineNumber ? `:${e.lineNumber}` : ''}`;
@@ -179,13 +268,19 @@ function renderMemoryMarkdown(params: {
     entries: params.entries.slice(0, 100),
     guardrails: params.guardrails.slice(0, 40),
     preferences: preferences.slice(0, 80),
+    reviewedLanguages: params.reviewedLanguages || {},
   });
 
   return [
     `# Personal Code Review & Fix Learnings (${params.displayName})`,
     ``,
-    `> Auto-updated personal \`.md\` standard driven by your branch code reviews, approval/rejection decisions, and verified fixes.`,
+    `> Personal review context, updated after every completed review and explicit suggestion decision. Use these preferences to guide future AI reviews.`,
     `> Active Open: **${openEntries.length}** | Approved Fixes: **${approvedEntries.length}** | Rejected: **${rejectedEntries.length}** | Verified Fixed: **${fixedEntries.length}**${params.lastUpdatedNote ? ` | Last Activity: ${params.lastUpdatedNote}` : ''}`,
+    ``,
+    REVIEW_WORKFLOW_INSTRUCTIONS,
+    ``,
+    `## Compact Context for AI`,
+    ...compactContext,
     ``,
     `## Learned Guardrails from Past Reviews`,
     ...guardrailBlock,
@@ -200,9 +295,36 @@ function renderMemoryMarkdown(params: {
   ].join('\n');
 }
 
+function summarizePreferences(
+  preferences: ApprovalPreference[],
+  decision: ApprovalPreference['decision']
+): string[] {
+  const seen = new Set<string>();
+  const summaries: string[] = [];
+  for (const preference of preferences) {
+    if (preference.decision !== decision) continue;
+    const key = `${preference.ruleId.toLowerCase()}::${preference.title.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    summaries.push(
+      `${preference.ruleId}: ${preference.title} — ${preference.note.slice(0, 90)}`
+    );
+    if (summaries.length === 8) break;
+  }
+  return summaries;
+}
+
 export function ensureUserReviewMemoryStandard(userId: string): CodingStandardRecord {
   const existing = getUserReviewMemoryStandard(userId);
-  if (existing) return existing;
+  if (existing) {
+    if (existing.content.includes('## Review Workflow and Local Checkers')) return existing;
+    const content = `${existing.content.trim()}\n\n${REVIEW_WORKFLOW_INSTRUCTIONS}\n`;
+    const extracted = extractMarkdownRules(content, 'general', existing.title);
+    return updateCodingStandard(existing.id, {
+      content,
+      extractedRulesCount: extracted.length,
+    }) || existing;
+  }
 
   const user = getUserById(userId);
   const displayName = user?.displayName || 'Developer';
@@ -230,6 +352,7 @@ export function updateUserReviewMemoryOnReview(params: {
   newTopics: RepoIssueTopicRecord[];
   resolvedTopics: RepoIssueTopicRecord[];
   alreadyRaisedTopics?: RepoIssueTopicRecord[];
+  reviewedFiles?: string[];
 }): CodingStandardRecord | null {
   if (!params.userId) return null;
 
@@ -247,6 +370,15 @@ export function updateUserReviewMemoryOnReview(params: {
   }
 
   const guardrailsSet = new Set<string>(parsed.guardrailLines);
+  const reviewedLanguages = { ...parsed.reviewedLanguages };
+  const languagesInReview = new Set(
+    (params.reviewedFiles || [])
+      .map(languageForFilePath)
+      .filter((language): language is string => Boolean(language))
+  );
+  for (const language of languagesInReview) {
+    reviewedLanguages[language] = (reviewedLanguages[language] || 0) + 1;
+  }
   const now = new Date().toISOString();
 
   const registerGuardrailForRule = (ruleId: string, title: string, recommendation: string) => {
@@ -353,7 +485,10 @@ export function updateUserReviewMemoryOnReview(params: {
     entries: nextEntries,
     guardrails: nextGuardrails,
     preferences: parsed.preferences,
-    lastUpdatedNote,
+    reviewedLanguages,
+    lastUpdatedNote: languagesInReview.size
+      ? `${lastUpdatedNote}; reviewed ${Array.from(languagesInReview).join(', ')}`
+      : lastUpdatedNote,
   });
 
   const extracted = extractMarkdownRules(nextContent, 'general', std.title);
@@ -435,6 +570,7 @@ export function updateUserReviewMemoryOnApprovedFix(params: {
     entries: nextEntries,
     guardrails: Array.from(guardrailsSet),
     preferences: parsed.preferences,
+    reviewedLanguages: parsed.reviewedLanguages,
     lastUpdatedNote: `${params.repositoryName} (${params.branch} @ ${params.commitSha.slice(0, 7)}: ${params.fixedItems.length} approved fix applied)`,
   });
 
@@ -458,6 +594,8 @@ export function updateUserReviewMemoryOnDecisions(params: {
     filePath: string;
     lineNumber: number | null;
     explanation: string;
+    originalCode?: string;
+    suggestedCode?: string;
   }>;
 }): CodingStandardRecord | null {
   if (!params.userId || params.items.length === 0) return null;
@@ -529,7 +667,10 @@ export function updateUserReviewMemoryOnDecisions(params: {
         ruleId: item.ruleId,
         title: item.title,
         filePath: item.filePath,
+        language: languageForFilePath(item.filePath) || undefined,
         note: item.explanation,
+        originalCode: item.originalCode?.slice(0, 500),
+        suggestedCode: item.suggestedCode?.slice(0, 500),
         updatedAt: now,
       });
       if (hintLine) guardrailsSet.add(hintLine);
@@ -540,7 +681,10 @@ export function updateUserReviewMemoryOnDecisions(params: {
         ruleId: item.ruleId,
         title: item.title,
         filePath: item.filePath,
+        language: languageForFilePath(item.filePath) || undefined,
         note: item.explanation,
+        originalCode: item.originalCode?.slice(0, 500),
+        suggestedCode: item.suggestedCode?.slice(0, 500),
         updatedAt: now,
       });
       if (hintLine) guardrailsSet.delete(hintLine);
@@ -568,6 +712,7 @@ export function updateUserReviewMemoryOnDecisions(params: {
     entries: nextEntries,
     guardrails: Array.from(guardrailsSet),
     preferences: nextPrefs,
+    reviewedLanguages: parsed.reviewedLanguages,
     lastUpdatedNote: `${params.repositoryName} (${params.branch} @ ${params.commitSha.slice(0, 7)}: ${activitySummary})`,
   });
 

@@ -1630,7 +1630,7 @@ export function RepoIssuesView({
                             }`}
                           >
                             <ShieldAlert className="w-3.5 h-3.5" />
-                            Detailed Findings ({reviewDetail.findings.length})
+                            New Diff Findings ({reviewDetail.findings.length})
                           </button>
                           <button
                             type="button"

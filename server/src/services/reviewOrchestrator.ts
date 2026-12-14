@@ -17,7 +17,6 @@ import {
   requireConfiguredUserAiAgent,
   updateRepository,
   resetCodeReviewResults,
-  updateReviewIssueLifecycle,
   updateReviewScoreAndVerdict,
   updateCodeReviewSnapshot,
 } from '../db/database.js';
@@ -42,7 +41,6 @@ import {
   buildScopeKey,
   checkDuplicateCommitAttempt,
   reconcileCommitIssueTopics,
-  topicToAnalyzedFinding,
 } from './issueLifecycle.js';
 import {
   detectStandardsMatchingDiff,
@@ -61,6 +59,7 @@ import {
 } from './reviewMemoryService.js';
 import { sendReviewToSlack } from './slackService.js';
 import { refreshRepositoryContext } from './repositoryContextService.js';
+import { runLocalLinters } from './localLintService.js';
 
 const activeRepoJobs = new Set<string>();
 const activeBranchCompareJobs = new Set<string>();
@@ -156,10 +155,7 @@ function summarizeAnalysisWithLifecycle(params: {
       ? `${lifecycle.message} ${params.analysis.summary}`.trim()
       : params.analysis.summary;
 
-  const findingsToStore =
-    lifecycle.alreadyRaisedTopics.length > 0
-      ? [...newFindings, ...lifecycle.alreadyRaisedTopics.map(topicToAnalyzedFinding)]
-      : newFindings;
+  const findingsToStore = newFindings;
 
   return {
     newFindings,
@@ -200,23 +196,28 @@ async function resolveStandardsForReview(
 
   if (standardMode === 'selected') {
     const ids = (standardIds || []).filter(Boolean);
+    if (ids.length === 0) {
+      throw new Error('Select at least one coding standard before starting this review.');
+    }
     const resolved: CodingStandardRecord[] = [];
     for (const id of ids) {
       if (id.startsWith('folder-file:')) {
-        try {
-          const loaded = await loadSingleMarkdownFileFromPath(
-            id.slice('folder-file:'.length),
-            folderPath || undefined
-          );
-          resolved.push(loaded);
-        } catch {
-          // skip unreadable folder file
-        }
+        const loaded = await loadSingleMarkdownFileFromPath(
+          id.slice('folder-file:'.length),
+          folderPath || undefined
+        );
+        resolved.push(loaded);
       } else {
         const found = getCodingStandardById(id);
-        if (found && (!effectiveUserId || canUserAccessStandard(effectiveUserId, found.id))) {
-          resolved.push(found);
+        if (!found) {
+          throw new Error(`The selected coding standard "${id}" no longer exists.`);
         }
+        if (effectiveUserId && !canUserAccessStandard(effectiveUserId, found.id)) {
+          throw new Error(
+            `You no longer have access to the selected coding standard "${found.title}".`
+          );
+        }
+        resolved.push(found);
       }
     }
     return resolved;
@@ -305,7 +306,18 @@ export async function runRepositoryReview(
       comparison = await fetchLatestCommitComparison(repo, branch);
     }
 
-    const contextRepo = await refreshRepositoryContext(repo, branch).catch((err) => {
+    let localLintFindings: AnalyzedFinding[] = [];
+    let localLintContext = 'Local repository checkers did not run.';
+    const contextRepo = await refreshRepositoryContext(repo, branch, async (workspace) => {
+      const localLint = await runLocalLinters({
+        workspaceRoot: workspace.root,
+        changedFiles: comparison.files,
+        sourceFiles: workspace.files,
+      });
+      localLintFindings = localLint.findings;
+      localLintContext = localLint.report;
+    }).catch((err) => {
+      localLintContext = `Local repository checkers could not run: ${err instanceof Error ? err.message : String(err)}`;
       logger.warn('Could not refresh repository agent context', { repositoryId: repo.id, error: String(err) });
       return repo;
     });
@@ -345,9 +357,9 @@ export async function runRepositoryReview(
       comparison.branch
     );
 
-    if (standardsUserId) {
-      ensureUserReviewMemoryStandard(standardsUserId);
-    }
+    const personalMemory = standardsUserId
+      ? ensureUserReviewMemoryStandard(standardsUserId)
+      : null;
 
     const standardMode = options?.standardMode || 'default';
     const standards = await resolveStandardsForReview(
@@ -357,12 +369,19 @@ export async function runRepositoryReview(
       options?.mdFolderPath,
       standardsUserId
     );
+    const personalReviewMemory = personalMemory &&
+      !standards.some((standard) => standard.id === personalMemory.id)
+      ? personalMemory.content
+      : '';
     const analysis = await analyzeCommitComparison(comparison, {
       standards,
       standardMode,
       aiProvider: resolvedAi.provider,
       aiModel: options?.aiModel,
       repositoryContext: contextRepo.repositoryContextMarkdown,
+      localLintContext,
+      localLintFindings,
+      personalReviewMemory,
       settingsUserId: aiKeyUserId,
       requireUserAiKey: true,
     });
@@ -385,29 +404,20 @@ export async function runRepositoryReview(
       latestBranchReview &&
       latestBranchReview.status === 'completed'
     ) {
-      const preservedLifecycle = {
+      finalized.lifecycle = {
         ...finalized.lifecycle,
         deduplicated: true,
         message: `Code review already raised ${finalized.lifecycle.alreadyRaisedTopics.length} open issue(s) (commit ${comparison.commitSha.slice(0, 7)}) that are not fixed yet. Please fix those logged issues first — no new log was created.`,
       };
-      updateReviewIssueLifecycle(latestBranchReview.id, preservedLifecycle);
-      updateRepository(repo.id, {
-        lastCheckedCommitSha: comparison.commitSha,
-        lastReviewStatus: 'completed',
-        lastReviewAt: new Date().toISOString(),
-        ...(detectedHasGit !== undefined ? { localHasGit: detectedHasGit } : {}),
-        ...(nextSnapshotJson !== undefined ? { localSnapshotJson: nextSnapshotJson } : {}),
-      });
-      logger.info('Preserved existing review log because raised issues remain unfixed', {
+      logger.info('Refreshing existing review log because raised issues remain unfixed', {
         repositoryId: repo.id,
         reviewId: latestBranchReview.id,
         commitSha: comparison.commitSha.slice(0, 7),
-        openTopics: preservedLifecycle.activeOpenCount,
+        openTopics: finalized.lifecycle.activeOpenCount,
       });
-      return getCodeReviewDetail(latestBranchReview.id);
     }
 
-    if (latestBranchReview && latestBranchReview.commitSha !== comparison.commitSha) {
+    if (latestBranchReview) {
       updateCodeReviewSnapshot(latestBranchReview.id, {
         branch: comparison.branch,
         commitSha: comparison.commitSha,
@@ -476,6 +486,7 @@ export async function runRepositoryReview(
       newTopics: finalized.lifecycle.newTopics,
       resolvedTopics: finalized.lifecycle.resolvedTopics,
       alreadyRaisedTopics: finalized.lifecycle.alreadyRaisedTopics,
+      reviewedFiles: comparison.files.map((file) => file.filename),
     });
 
     updateRepository(repo.id, {
@@ -597,7 +608,18 @@ export async function runBranchComparisonReview(
     const standardsUserId = options?.viewerUserId || repo.ownerUserId || null;
     const settings = getRuntimeSettings(settingsOwnerUserId);
     const comparison = await fetchBranchComparison(repo, base, target);
-    const contextRepo = await refreshRepositoryContext(repo, target).catch((err) => {
+    let localLintFindings: AnalyzedFinding[] = [];
+    let localLintContext = 'Local repository checkers did not run.';
+    const contextRepo = await refreshRepositoryContext(repo, target, async (workspace) => {
+      const localLint = await runLocalLinters({
+        workspaceRoot: workspace.root,
+        changedFiles: comparison.files,
+        sourceFiles: workspace.files,
+      });
+      localLintFindings = localLint.findings;
+      localLintContext = localLint.report;
+    }).catch((err) => {
+      localLintContext = `Local repository checkers could not run: ${err instanceof Error ? err.message : String(err)}`;
       logger.warn('Could not refresh branch repository agent context', { repositoryId: repo.id, error: String(err) });
       return repo;
     });
@@ -631,9 +653,9 @@ export async function runBranchComparisonReview(
       target
     );
 
-    if (standardsUserId) {
-      ensureUserReviewMemoryStandard(standardsUserId);
-    }
+    const personalMemory = standardsUserId
+      ? ensureUserReviewMemoryStandard(standardsUserId)
+      : null;
 
     const standardModeBranch = options?.standardMode || 'default';
     const standardsBranch = await resolveStandardsForReview(
@@ -643,12 +665,19 @@ export async function runBranchComparisonReview(
       options?.mdFolderPath,
       standardsUserId
     );
+    const personalReviewMemory = personalMemory &&
+      !standardsBranch.some((standard) => standard.id === personalMemory.id)
+      ? personalMemory.content
+      : '';
     const analysis = await analyzeCommitComparison(comparison, {
       standards: standardsBranch,
       standardMode: standardModeBranch,
       aiProvider: resolvedAi.provider,
       aiModel: options?.aiModel,
       repositoryContext: contextRepo.repositoryContextMarkdown,
+      localLintContext,
+      localLintFindings,
+      personalReviewMemory,
       settingsUserId: aiKeyUserId,
       requireUserAiKey: true,
     });
@@ -669,23 +698,21 @@ export async function runBranchComparisonReview(
       latestBranchReview &&
       latestBranchReview.status === 'completed'
     ) {
-      const preservedLifecycle = {
+      finalized.lifecycle = {
         ...finalized.lifecycle,
         deduplicated: true,
         message: `Branch comparison already has ${finalized.lifecycle.alreadyRaisedTopics.length} unfixed open issue(s). Please fix those logged issues first — no new log was created.`,
       };
-      updateReviewIssueLifecycle(latestBranchReview.id, preservedLifecycle);
-      logger.info('Preserved existing branch comparison review with unfixed raised issues', {
+      logger.info('Refreshing existing branch comparison review with unfixed raised issues', {
         repositoryId: repo.id,
         reviewId: latestBranchReview.id,
         baseBranch: base,
         targetBranch: target,
-        openTopics: preservedLifecycle.activeOpenCount,
+        openTopics: finalized.lifecycle.activeOpenCount,
       });
-      return getCodeReviewDetail(latestBranchReview.id)!;
     }
 
-    if (latestBranchReview && latestBranchReview.commitSha !== comparison.commitSha) {
+    if (latestBranchReview) {
       updateCodeReviewSnapshot(latestBranchReview.id, {
         branch: comparison.branch,
         baseBranch: base,
@@ -762,6 +789,7 @@ export async function runBranchComparisonReview(
       newTopics: finalized.lifecycle.newTopics,
       resolvedTopics: finalized.lifecycle.resolvedTopics,
       alreadyRaisedTopics: finalized.lifecycle.alreadyRaisedTopics,
+      reviewedFiles: comparison.files.map((file) => file.filename),
     });
 
     const isHighRisk =

@@ -106,20 +106,23 @@ export function DashboardView({
       {/* Header & Date Filter Bar */}
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 bg-slate-900/70 border border-slate-800 rounded-xl p-4">
         <div>
-          <h1 className="text-xl font-bold text-white tracking-tight">
-            Production Risk & Code Review Overview
-          </h1>
+          <h1 className="text-xl font-bold text-white tracking-tight">Overview</h1>
           <p className="text-sm text-slate-400 mt-0.5">
-            Automated commit-vs-parent analysis, vulnerability detection, and Slack alerting across your Git repositories.
+            See what CodeGuard has checked, what needs attention, and where to go next.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex items-center bg-slate-950 border border-slate-800 rounded-lg p-1">
+          <div
+            role="group"
+            aria-label="Filter dashboard by date"
+            className="inline-flex flex-wrap items-center bg-slate-950 border border-slate-800 rounded-lg p-1"
+          >
             {presets.map((p) => (
               <button
                 key={p.id}
                 onClick={() => onDateRangeChange(p.id)}
+                aria-pressed={dateRange === p.id}
                 className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
                   dateRange === p.id
                     ? 'bg-indigo-600 text-white shadow-sm'
@@ -188,7 +191,7 @@ export function DashboardView({
       )}
 
       {/* KPI Grid (Primary Metrics) */}
-      <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-3">
+      <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-4 gap-3">
         <KpiCard
           label="Connected Repos"
           value={kpis?.totalRepositories ?? 0}
@@ -707,19 +710,30 @@ function KpiCard({
   valueClass?: string;
   onClick?: () => void;
 }) {
-  return (
-    <div
-      onClick={onClick}
-      className={`bg-slate-900/70 border rounded-xl p-4 ${accent} ${
-        onClick ? 'cursor-pointer hover:border-indigo-500/50 transition-colors' : ''
-      }`}
-    >
+  const className = `bg-slate-900/70 border rounded-xl p-4 ${accent} ${
+    onClick ? 'text-left hover:border-indigo-500/50 hover:bg-slate-900 transition-colors' : ''
+  }`;
+  const content = (
+    <>
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-medium text-slate-400">{label}</span>
         {icon}
       </div>
       <div className={`text-2xl font-bold mt-2 ${valueClass}`}>{value}</div>
-    </div>
+      {onClick && (
+        <span className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-indigo-300">
+          View repositories
+          <ExternalLink className="w-3 h-3" />
+        </span>
+      )}
+    </>
+  );
+  return onClick ? (
+    <button type="button" onClick={onClick} className={className}>
+      {content}
+    </button>
+  ) : (
+    <div className={className}>{content}</div>
   );
 }
 

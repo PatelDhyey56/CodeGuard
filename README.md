@@ -21,7 +21,7 @@ An AI-powered Code Review, Two-Branch Comparison, Coding Standards Enforcement, 
   - Side-by-side suggested diffs with surrounding context lines, live full-file editor, **Approve / Reject / Approve All / Reject All** controls with scroll-position preservation, **Final Approve & Download (.zip)**, **Final Approve & Create 1 Commit**, new-tab VS Code mode with live cross-tab sync, and direct **Mark Solved** controls on the Repo Issues view.
   - Non-blocking Toast notifications for status/alerts and deduplicated review-log lifecycle tracking (preventing duplicate/failed `NEEDS_REVIEW` or wiped review logs while automatically hiding code diff/fix editors once reviews complete cleanly).
 - **Production Risk Score Engine, Slack Alerts & `.md` Coding Standards**
-  - Calibrated `0–100` scoring combining line-level findings, 7-area Major Production Changes, change blast radius, and optional AI adjustments, plus `.md` language rules/folder bundling, personal `review-activity-memory.md` learning, and Block Kit Slack alerts.
+  - Calibrated `0–100` scoring combining line-level findings, 7-area Major Production Changes, change blast radius, and optional AI adjustments, plus `.md` language rules/folder bundling, per-user `review-activity-memory.md` context updated after completed reviews (reviewed languages and concise approved/rejected change patterns), and Block Kit Slack alerts.
 
 ## Quick Start
 
@@ -35,6 +35,14 @@ cp .env.example .env
 # 3. Start both backend API (port 4000) and React UI (port 5173, exposed on localhost & local network)
 npm run dev
 ```
+
+For local-first lint checks before AI review, install the language checkers once:
+
+```bash
+npm run checkers:install
+```
+
+Checkers are stored under the local `data/checkers/` directory and run against changed files without modifying them. JavaScript/TypeScript, Python, PHP, and Laravel checkers are installed by this command; C# and Unity checks use `dotnet format` when the .NET SDK and a solution/project file are available.
 
 Open `http://localhost:5173` on this machine, or `http://<your-local-ip>:5173` from other devices on your local network.
 

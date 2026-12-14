@@ -287,25 +287,36 @@ export function App() {
   const primaryNavItems: Array<{
     id: ActiveTab;
     label: string;
+    description: string;
     icon: React.ReactNode;
     badge?: number;
   }> = [
     {
       id: 'dashboard',
-      label: 'Dashboard Overview',
+      label: 'Dashboard',
+      description: 'Health, risk, and recent activity',
       icon: <LayoutDashboard className="w-4 h-4" />,
     },
     {
       id: 'repositories',
-      label: 'Git Repositories',
+      label: 'Repositories',
+      description: 'Connect, scan, and manage projects',
       icon: <FolderGit2 className="w-4 h-4" />,
       badge: repositories.length + pendingPrivateInvites.length,
     },
     {
       id: 'reviews',
-      label: 'Reviews & Slack Alerts',
+      label: 'Reviews & Alerts',
+      description: 'Review findings and Slack delivery',
       icon: <GitPullRequest className="w-4 h-4" />,
       badge: failedSlackCount || reviews.length || undefined,
+    },
+    {
+      id: 'settings',
+      label: 'Settings',
+      description: 'AI, Git access, and coding standards',
+      icon: <Settings className="w-4 h-4" />,
+      badge: standards.length || undefined,
     },
   ];
 
@@ -360,7 +371,13 @@ export function App() {
           </div>
         </div>
 
-        <nav className="p-3 flex lg:flex-col gap-1 overflow-x-auto lg:overflow-y-auto lg:flex-1">
+        <nav
+          aria-label="Main navigation"
+          className="p-3 flex lg:flex-col gap-1 overflow-x-auto lg:overflow-y-auto lg:flex-1"
+        >
+          <div className="hidden lg:block px-3 pt-1 pb-2 text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-500">
+            Workspace
+          </div>
           {primaryNavItems.map((item) => (
             <button
               key={item.id}
@@ -371,7 +388,9 @@ export function App() {
                 }
                 setActiveTab(item.id);
               }}
-              className={`flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              aria-current={activeTab === item.id ? 'page' : undefined}
+              title={item.description}
+              className={`flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 lg:w-full ${
                 activeTab === item.id
                   ? 'bg-indigo-600 text-white shadow-sm'
                   : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/60'
@@ -379,10 +398,26 @@ export function App() {
             >
               <span className="flex items-center gap-2.5 min-w-0">
                 <span className="shrink-0">{item.icon}</span>
-                <span className="truncate">{item.label}</span>
+                <span className="min-w-0 text-left">
+                  <span className="block truncate">{item.label}</span>
+                  <span
+                    className={`hidden lg:block mt-0.5 text-[10px] font-normal truncate ${
+                      activeTab === item.id ? 'text-indigo-100/80' : 'text-slate-500'
+                    }`}
+                  >
+                    {item.description}
+                  </span>
+                </span>
               </span>
               {item.badge !== undefined && (
                 <span
+                  aria-label={`${item.badge} ${
+                    item.id === 'repositories'
+                      ? 'repositories and invitations'
+                      : item.id === 'reviews'
+                        ? 'reviews or failed alerts'
+                        : 'coding standards'
+                  }`}
                   className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
                     activeTab === item.id
                       ? 'bg-indigo-500 text-white'
@@ -394,46 +429,10 @@ export function App() {
               )}
             </button>
           ))}
-          <button
-            onClick={() => setActiveTab('settings')}
-            className={`lg:hidden flex items-center gap-2 px-3 py-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-              activeTab === 'settings'
-                ? 'bg-indigo-600 text-white shadow-sm'
-                : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/60'
-            }`}
-          >
-            <Settings className="w-4 h-4" />
-            Settings & AI
-          </button>
         </nav>
 
         {/* Bottom Sidebar Section statically pinned to viewport bottom */}
         <div className="mt-auto p-3 border-t border-slate-800 hidden lg:flex flex-col gap-3 shrink-0 bg-slate-900/95">
-          <button
-            onClick={() => setActiveTab('settings')}
-            className={`flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg text-xs font-medium transition-colors ${
-              activeTab === 'settings'
-                ? 'bg-indigo-600 text-white shadow-sm'
-                : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/60'
-            }`}
-          >
-            <span className="flex items-center gap-2.5 min-w-0">
-              <Settings className="w-4 h-4 shrink-0" />
-              <span className="truncate">Settings & .md Standards</span>
-            </span>
-            {standards.length > 0 && (
-              <span
-                className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
-                  activeTab === 'settings'
-                    ? 'bg-indigo-500 text-white'
-                    : 'bg-slate-800 text-slate-300'
-                }`}
-              >
-                {standards.length} .md
-              </span>
-            )}
-          </button>
-
           <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-2 text-xs">
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
@@ -485,6 +484,9 @@ export function App() {
                 User ID copied! Share it with teammates so they can grant you repo access.
               </div>
             )}
+            <div className="pt-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-500">
+              Setup shortcuts
+            </div>
             <button
               type="button"
               onClick={() => {

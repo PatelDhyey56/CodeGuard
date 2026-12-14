@@ -387,7 +387,7 @@ export function ReviewDetailModal({
                       }`}
                     >
                       <Code2 className="w-3.5 h-3.5" />
-                      Web VS Code Fixes ({review.suggestions?.length || review.findings.length})
+                      Web VS Code Fixes ({review.suggestions?.length ?? 0})
                     </button>
                   )}
                   <button
@@ -437,7 +437,7 @@ export function ReviewDetailModal({
                     }`}
                   >
                     <ShieldAlert className="w-3.5 h-3.5" />
-                    Risk Findings ({review.findings.length})
+                    New Diff Findings ({review.findings.length})
                   </button>
                   <button
                     onClick={() => setTab('slack')}

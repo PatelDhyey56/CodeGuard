@@ -62,11 +62,17 @@ export function IssueLifecycleBanner({ lifecycle }: IssueLifecycleBannerProps) {
       <p className="text-[11px] opacity-95">{lifecycle.message}</p>
 
       {lifecycle.alreadyRaisedTopics.length > 0 && (
+        <p className="text-[11px] opacity-90">
+          Risk totals include these unresolved issues. Findings below are limited to newly detected issues in this diff; code fixes include only safe suggestions anchored to changed lines.
+        </p>
+      )}
+
+      {lifecycle.alreadyRaisedTopics.length > 0 && (
         <div className="space-y-1.5 pt-2 border-t border-white/10">
           <div className="text-[11px] font-semibold text-amber-300">
             {isDedup
               ? `Created on Last Check (${lifecycle.alreadyRaisedTopics.length} unresolved):`
-              : `Previously Raised & Still Unfixed (${lifecycle.alreadyRaisedTopics.length} not duplicated below):`}
+              : `Previously Raised & Still Unfixed (${lifecycle.alreadyRaisedTopics.length} kept separate from current-diff findings):`}
           </div>
           <div className="space-y-1 max-h-40 overflow-y-auto">
             {lifecycle.alreadyRaisedTopics.map((topic) => (

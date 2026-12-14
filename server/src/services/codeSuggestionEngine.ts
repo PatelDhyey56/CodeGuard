@@ -10,6 +10,7 @@ import {
   FindingRecord,
   RepositoryRecord,
 } from '../types/index.js';
+import ts from 'typescript';
 import { decryptSecret } from '../utils/crypto.js';
 import { buildZipBuffer } from '../utils/zipBuilder.js';
 import { parseGitRepositoryUrl } from './gitProvider.js';
@@ -31,30 +32,29 @@ export interface GeneratedSuggestionInput {
 function getExactDiffLine(
   diffFiles: DiffFile[],
   filePath: string,
-  lineNumber: number | null
-): string | null {
+  lineNumber: number | null,
+  codeSnippet: string | null
+): { content: string; lineNumber: number | null } | null {
   const file = diffFiles.find((f) => f.filename === filePath);
   if (!file) return null;
-  if (lineNumber !== null) {
-    for (const h of file.hunks) {
-      for (const l of h.lines) {
-        if (l.type === 'add' && l.newLineNumber === lineNumber) {
-          return l.content;
-        }
-        if (l.type === 'del' && l.oldLineNumber === lineNumber) {
-          return l.content;
-        }
-        if (l.type === 'context' && (l.newLineNumber === lineNumber || l.oldLineNumber === lineNumber)) {
-          return l.content;
-        }
-      }
+  const currentLines = file.hunks.flatMap((hunk) =>
+    hunk.lines.filter((line) => line.type !== 'del')
+  );
+  const snippet = codeSnippet?.trim();
+  if (snippet) {
+    const matches = currentLines.filter((line) => line.content.trim() === snippet);
+    if (matches.length === 1) {
+      return { content: matches[0].content, lineNumber: matches[0].newLineNumber };
     }
+    if (lineNumber !== null) {
+      const match = matches.find((line) => line.newLineNumber === lineNumber);
+      return match ? { content: match.content, lineNumber: match.newLineNumber } : null;
+    }
+    return null;
   }
-  for (const h of file.hunks) {
-    const firstAdd = h.lines.find((l) => l.type === 'add');
-    if (firstAdd) return firstAdd.content;
-    const firstCtx = h.lines.find((l) => l.type === 'context' && l.content.trim());
-    if (firstCtx) return firstCtx.content;
+  if (lineNumber !== null) {
+    const match = currentLines.find((line) => line.newLineNumber === lineNumber);
+    return match ? { content: match.content, lineNumber: match.newLineNumber } : null;
   }
   return null;
 }
@@ -241,6 +241,16 @@ function transformLineForRule(
   }
 }
 
+function getSafeBuiltInReplacement(ruleId: string, originalLine: string): string | null {
+  if (
+    ruleId === 'QUAL-DEBUG-LEFTOVER' &&
+    /^\s*(?:console\.log\s*\(.*\);?|debugger\s*;?|pdb\.set_trace\s*\(\);?)\s*$/.test(originalLine)
+  ) {
+    return '';
+  }
+  return null;
+}
+
 export function generateCodeSuggestionsForFindings(params: {
   findings: FindingRecord[];
   diffFiles: DiffFile[];
@@ -259,28 +269,37 @@ export function generateCodeSuggestionsForFindings(params: {
       continue;
     }
 
-    const matchedLine =
-      getExactDiffLine(params.diffFiles, targetFilePath, f.lineNumber) ||
-      f.codeSnippet ||
-      '';
-    const rawSnippet = matchedLine.trim()
-      ? matchedLine
-      : `// Existing code at ${targetFilePath}${f.lineNumber ? `:${f.lineNumber}` : ''} — ${f.title}`;
-
-    const key = `${targetFilePath}:${f.lineNumber ?? 0}:${f.ruleId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const matchedLine = getExactDiffLine(
+      params.diffFiles,
+      targetFilePath,
+      f.lineNumber,
+      f.codeSnippet
+    );
+    if (!matchedLine || !matchedLine.content.trim()) continue;
+    const rawSnippet = matchedLine.content;
 
     const lookupKey = `${f.filePath}:${f.lineNumber ?? 0}:${f.category}`;
-    const aiCode = params.aiSuggestedCodeByFindingKey?.get(lookupKey);
-    const suggestedCode =
-      aiCode && aiCode.trim()
-        ? aiCode
-        : transformLineForRule(f.ruleId, rawSnippet, f.recommendation);
+    const rawAiCode = params.aiSuggestedCodeByFindingKey?.get(lookupKey);
+    let aiCode = rawAiCode?.trim()
+      ? rawAiCode
+          .replace(/^```[\w+-]*\r?\n/, '')
+          .replace(/\r?\n```$/, '')
+          .trimEnd()
+      : getSafeBuiltInReplacement(f.ruleId, rawSnippet);
+    if (aiCode === null || aiCode === undefined) continue;
+    if (aiCode.trim() && aiCode.trim() === rawSnippet.trim()) continue;
 
-    if (suggestedCode.trim() === rawSnippet.trim()) {
-      continue;
+    if (aiCode.trim()) {
+      const originalIndent = rawSnippet.match(/^[\t ]*/)?.[0] || '';
+      const firstReplacementLine = aiCode.split('\n')[0] || '';
+      if (originalIndent && firstReplacementLine && !/^[\t ]/.test(firstReplacementLine)) {
+        aiCode = `${originalIndent}${aiCode}`;
+      }
     }
+
+    const key = `${targetFilePath}:${rawSnippet.trim()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
 
     results.push({
       findingId: f.id,
@@ -288,9 +307,9 @@ export function generateCodeSuggestionsForFindings(params: {
       severity: f.severity,
       title: f.title,
       filePath: targetFilePath,
-      lineNumber: f.lineNumber,
+      lineNumber: matchedLine.lineNumber,
       originalCode: rawSnippet,
-      suggestedCode,
+      suggestedCode: aiCode,
       explanation: f.recommendation || f.description,
     });
   }
@@ -302,23 +321,23 @@ function locateSuggestionLineIndex(
   lines: string[],
   sug: Pick<CodeSuggestionRecord, 'lineNumber' | 'originalCode'>
 ): number {
-  const targetTrimmed = sug.originalCode.trim();
-  if (!targetTrimmed) return -1;
+  const targetLines = sug.originalCode.split('\n').map((line) => line.trim());
+  if (targetLines.length === 0 || targetLines.some((line) => !line)) return -1;
 
+  const matchesAt = (start: number) =>
+    start >= 0 &&
+    start + targetLines.length <= lines.length &&
+    targetLines.every((target, offset) => lines[start + offset].trim() === target);
   if (
     sug.lineNumber !== null &&
     sug.lineNumber >= 1 &&
-    sug.lineNumber <= lines.length
+    matchesAt(sug.lineNumber - 1)
   ) {
-    const idx = sug.lineNumber - 1;
-    if (lines[idx].trim() === targetTrimmed || lines[idx].includes(targetTrimmed)) {
-      return idx;
-    }
+    return sug.lineNumber - 1;
   }
 
-  return lines.findIndex(
-    (l) => l.trim() === targetTrimmed || l.includes(targetTrimmed)
-  );
+  const matches = lines.flatMap((_line, index) => matchesAt(index) ? [index] : []);
+  return matches.length === 1 ? matches[0] : -1;
 }
 
 export function applySuggestionsToFileContent(
@@ -334,23 +353,121 @@ export function applySuggestionsToFileContent(
   );
 
   for (const sug of sorted) {
-    const targetTrimmed = sug.originalCode.trim();
-    if (!targetTrimmed) continue;
-
     const matchedIdx = locateSuggestionLineIndex(lines, sug);
     if (matchedIdx !== -1) {
-      const existingLine = lines[matchedIdx];
-      if (existingLine.trim() === targetTrimmed) {
-        lines.splice(matchedIdx, 1, ...sug.suggestedCode.split('\n'));
-      } else {
-        const replaced = existingLine.replace(targetTrimmed, sug.suggestedCode.trim());
-        lines.splice(matchedIdx, 1, ...replaced.split('\n'));
-      }
+      const originalLineCount = sug.originalCode.split('\n').length;
+      const replacementLines = sug.suggestedCode === '' ? [] : sug.suggestedCode.split('\n');
+      lines.splice(matchedIdx, originalLineCount, ...replacementLines);
       appliedCount += 1;
     }
   }
 
   return { updatedContent: lines.join('\n'), appliedCount };
+}
+
+export function validateGeneratedFileSyntax(filePath: string, content: string): void {
+  const extension = path.extname(filePath).toLowerCase();
+  if (!['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts'].includes(extension)) return;
+
+  const result = ts.transpileModule(content, {
+    fileName: filePath,
+    reportDiagnostics: true,
+    compilerOptions: {
+      allowJs: true,
+      jsx: ts.JsxEmit.ReactJSX,
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2022,
+    },
+  });
+  const syntaxErrors = (result.diagnostics || [])
+    .filter((diagnostic) => diagnostic.category === ts.DiagnosticCategory.Error)
+    .map((diagnostic) => {
+      const position = diagnostic.file && diagnostic.start !== undefined
+        ? diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start)
+        : null;
+      const location = position ? `:${position.line + 1}:${position.character + 1}` : '';
+      return `${filePath}${location}: ${ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')}`;
+    });
+  if (syntaxErrors.length > 0) {
+    throw new Error(`Updated code has syntax errors:\n${syntaxErrors.join('\n')}`);
+  }
+}
+
+export function validateTypeScriptProjectChanges(
+  projectRoot: string,
+  changedFiles: Array<{ filePath: string; updatedContent: string }>
+): void {
+  const overrides = new Map(
+    changedFiles
+      .filter((file) => ['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts'].includes(path.extname(file.filePath).toLowerCase()))
+      .map((file) => [path.resolve(projectRoot, file.filePath), file.updatedContent])
+  );
+  if (overrides.size === 0) return;
+
+  const candidateConfigPath = path.join(projectRoot, 'tsconfig.json');
+  const configPath = ts.sys.fileExists(candidateConfigPath) ? candidateConfigPath : null;
+  const config = configPath ? ts.readConfigFile(configPath, ts.sys.readFile) : null;
+  const parsedConfig = configPath && config && !config.error
+    ? ts.parseJsonConfigFileContent(config.config, ts.sys, path.dirname(configPath))
+    : null;
+  const rootNames = new Set(parsedConfig?.fileNames || []);
+  for (const filePath of overrides.keys()) rootNames.add(filePath);
+  const compilerOptions: ts.CompilerOptions = {
+    ...(parsedConfig?.options || {
+      allowJs: true,
+      jsx: ts.JsxEmit.ReactJSX,
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2022,
+    }),
+    noEmit: true,
+  };
+
+  const collectErrors = (fileOverrides: Map<string, string>): ts.Diagnostic[] => {
+    const host = ts.createCompilerHost(compilerOptions);
+    const originalGetSourceFile = host.getSourceFile.bind(host);
+    const originalReadFile = host.readFile.bind(host);
+    host.getSourceFile = (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
+      const replacement = fileOverrides.get(path.resolve(fileName));
+      return replacement === undefined
+        ? originalGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile)
+        : ts.createSourceFile(fileName, replacement, languageVersion, true);
+    };
+    host.readFile = (fileName) => fileOverrides.get(path.resolve(fileName)) ?? originalReadFile(fileName);
+    const program = ts.createProgram([...rootNames], compilerOptions, host);
+    return ts.getPreEmitDiagnostics(program).filter(
+      (diagnostic) => diagnostic.category === ts.DiagnosticCategory.Error
+    );
+  };
+
+  const diagnosticKey = (diagnostic: ts.Diagnostic) => [
+    diagnostic.file ? path.resolve(diagnostic.file.fileName) : '',
+    diagnostic.code,
+    ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'),
+  ].join(':');
+  const baselineCounts = new Map<string, number>();
+  for (const diagnostic of collectErrors(new Map())) {
+    const key = diagnosticKey(diagnostic);
+    baselineCounts.set(key, (baselineCounts.get(key) || 0) + 1);
+  }
+
+  const introducedErrors: ts.Diagnostic[] = [];
+  for (const diagnostic of collectErrors(overrides)) {
+    const key = diagnosticKey(diagnostic);
+    const baselineCount = baselineCounts.get(key) || 0;
+    if (baselineCount > 0) baselineCounts.set(key, baselineCount - 1);
+    else introducedErrors.push(diagnostic);
+  }
+  if (introducedErrors.length === 0) return;
+
+  const messages = introducedErrors.map((diagnostic) => {
+    const location = diagnostic.file && diagnostic.start !== undefined
+      ? diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start)
+      : null;
+    const file = diagnostic.file ? path.relative(projectRoot, diagnostic.file.fileName) : 'tsconfig';
+    const line = location ? `:${location.line + 1}:${location.character + 1}` : '';
+    return `${file}${line}: ${ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')}`;
+  });
+  throw new Error(`Updated code introduces TypeScript compilation errors:\n${messages.join('\n')}`);
 }
 
 export async function loadFilePreviewWithSuggestions(params: {
@@ -399,8 +516,6 @@ export async function loadFilePreviewWithSuggestions(params: {
     const idx = locateSuggestionLineIndex(lines, s);
     if (idx !== -1) {
       suggestionLineMap[s.id] = idx + 1;
-    } else if (s.lineNumber !== null) {
-      suggestionLineMap[s.id] = Math.min(Math.max(1, s.lineNumber), Math.max(1, lines.length));
     }
   }
 
@@ -632,6 +747,7 @@ export async function buildUpdatedCodeBundle(params: {
     });
     if (Object.prototype.hasOwnProperty.call(customMap, filePath)) {
       const updatedContent = customMap[filePath];
+      validateGeneratedFileSyntax(filePath, updatedContent);
       files.push({
         filePath,
         originalContent: loaded.content,
@@ -642,14 +758,25 @@ export async function buildUpdatedCodeBundle(params: {
       if (patch) patchParts.push(patch);
     } else {
       const applied = applySuggestionsToFileContent(loaded.content, fileSuggestions);
+      if (applied.appliedCount !== fileSuggestions.length) {
+        throw new Error(
+          `Could not safely apply every selected suggestion in "${filePath}". The source may have changed; re-run the code review before applying fixes.`
+        );
+      }
+      validateGeneratedFileSyntax(filePath, applied.updatedContent);
       files.push({
         filePath,
         originalContent: loaded.content,
         updatedContent: applied.updatedContent,
         appliedCount: applied.appliedCount,
       });
-      patchParts.push(buildUnifiedPatchForFile(filePath, fileSuggestions));
+      const patch = buildUnifiedPatchFromStrings(filePath, loaded.content, applied.updatedContent);
+      if (patch) patchParts.push(patch);
     }
+  }
+
+  if (params.repo.provider === 'local') {
+    validateTypeScriptProjectChanges(params.repo.url, files);
   }
 
   const zipEntries = [
@@ -714,6 +841,7 @@ export async function commitApprovedSuggestions(params: {
   for (const [filePath, fileSuggestions] of byFile.entries()) {
     if (Object.prototype.hasOwnProperty.call(customMap, filePath)) {
       assertSafeRelativePath(params.repo.url || '.', filePath);
+      validateGeneratedFileSyntax(filePath, customMap[filePath]);
       preparedFiles.push({ filePath, updatedContent: customMap[filePath] });
       continue;
     }
@@ -734,12 +862,17 @@ export async function commitApprovedSuggestions(params: {
       loaded.content,
       fileSuggestions
     );
-    if (appliedCount === 0) {
+    if (appliedCount !== fileSuggestions.length) {
       throw new Error(
-        `Could not match target line in "${filePath}" on branch "${targetBranch}". Edit the full file in Web VS Code or download updated code.`
+        `Could not safely apply every selected suggestion in "${filePath}" on branch "${targetBranch}". The source may have changed; re-run the code review or edit the full file in Web VS Code.`
       );
     }
+    validateGeneratedFileSyntax(filePath, updatedContent);
     preparedFiles.push({ filePath, updatedContent });
+  }
+
+  if (params.repo.provider === 'local') {
+    validateTypeScriptProjectChanges(params.repo.url, preparedFiles);
   }
 
   // 1. Local repository or uploaded workspace

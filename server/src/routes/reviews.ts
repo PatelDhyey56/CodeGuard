@@ -337,6 +337,8 @@ router.patch('/:id/suggestions/:suggestionId', (req: Request, res: Response) => 
             filePath: updated.filePath,
             lineNumber: updated.lineNumber,
             explanation: updated.explanation,
+            originalCode: updated.originalCode,
+            suggestedCode: updated.suggestedCode,
           },
         ],
       });
@@ -387,6 +389,8 @@ router.post('/:id/suggestions/bulk-status', (req: Request, res: Response) => {
       filePath: string;
       lineNumber: number | null;
       explanation: string;
+      originalCode: string;
+      suggestedCode: string;
     }> = [];
 
     for (const s of current) {
@@ -405,6 +409,8 @@ router.post('/:id/suggestions/bulk-status', (req: Request, res: Response) => {
           filePath: rec.filePath,
           lineNumber: rec.lineNumber,
           explanation: rec.explanation,
+          originalCode: rec.originalCode,
+          suggestedCode: rec.suggestedCode,
         });
       }
     }

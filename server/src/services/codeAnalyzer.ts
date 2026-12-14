@@ -703,8 +703,8 @@ interface LlmJsonOutput {
   }>;
 }
 
-function normalizeSeverity(val?: string, context = '', category = ''): SeverityLevel {
-  const s = (val || '').toLower().trim();
+export function normalizeSeverity(val?: string, context = '', category = ''): SeverityLevel {
+  const s = (val || '').toLowerCase().trim();
   const base = s === 'critical' || s === 'high' || s === 'medium' || s === 'low' ? s : 'medium';
   const text = `${context} ${category}`.toLowerCase();
 
@@ -721,7 +721,7 @@ function normalizeSeverity(val?: string, context = '', category = ''): SeverityL
   return base;
 }
 
-function normalizeCategory(val?: string): FindingCategory {
+export function normalizeCategory(val?: string): FindingCategory {
   const c = (val || '').toLowerCase();
   const valid: FindingCategory[] = [
     'production_breaking',
@@ -1175,7 +1175,9 @@ async function runLlmAnalysis(
   model: string,
   baseUrl: string,
   standardsPromptText = '',
-  repositoryContext = ''
+  repositoryContext = '',
+  localLintContext = '',
+  personalReviewMemory = ''
 ): Promise<{
   summary: string;
   riskAdjustment: number;
@@ -1187,18 +1189,24 @@ async function runLlmAnalysis(
   const isBranchDiff = comparison.comparisonType === 'branch_diff';
 
   const standardsDirective = standardsPromptText
-    ? ' Also strictly check the diff against the provided Team Coding Standards (.md) guidelines and report any violations with the standard title.'
+    ? ' Treat the user-selected Coding Standards (.md) below as mandatory review requirements. Check every applicable changed file against every supplied rule. Report each concrete violation as a finding with the standard title and rule, even when it is a style or project-convention issue rather than a production/security risk. Do not ignore a rule because it is not a production risk, and do not invent violations when the diff complies.'
     : '';
 
   const systemPrompt = isBranchDiff
-    ? `You are a Principal Production Reliability & Application Security Engineer. Analyze the git branch-to-branch diff comparing the base branch (typically production/main) against the target branch. Identify ONLY genuine production-breaking changes, major architectural/schema/config/dependency risks, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks that could affect production if merged/deployed.${standardsDirective} Never add Fix (RULE-ID), TODO(RULE-ID), review labels, or explanatory comments to suggestedCode. suggestedCode must contain only valid exact replacement code. Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-4 sentence executive assessment highlighting the major changes that could affect production","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title","description":"what changed and why it is risky","productionImpact":"how it can break production","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"offending line","suggestedCode":"exact fixed replacement code for codeSnippet"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual severity.`
-    : `You are a Principal Production Reliability & Application Security Engineer. Analyze the git commit diff comparing the latest commit against its parent commit. Identify ONLY genuine production-breaking changes, bugs, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks.${standardsDirective} Never add Fix (RULE-ID), TODO(RULE-ID), review labels, or explanatory comments to suggestedCode. suggestedCode must contain only valid exact replacement code. Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-3 sentence executive risk assessment","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title","description":"what changed and why it is risky","productionImpact":"how it can break production","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"offending line","suggestedCode":"exact fixed replacement code for codeSnippet"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual severity.`;
+    ? `You are a Principal Production Reliability & Application Security Engineer. Analyze the git branch-to-branch diff comparing the base branch (typically production/main) against the target branch. Identify genuine production-breaking changes, major architectural/schema/config/dependency risks, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks that could affect production if merged/deployed.${standardsDirective} Never add Fix (RULE-ID), TODO(RULE-ID), review labels, or explanatory comments to suggestedCode. Only provide suggestedCode when it is a complete, syntactically valid, context-correct replacement for the exact codeSnippet; preserve the language, scope, types, imports, and existing APIs, and do not introduce undeclared names or dependencies. Do not add await unless the containing function is async. If a safe replacement cannot be determined from the diff and repository context, return suggestedCode:null. Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-4 sentence assessment of production risks and applicable coding-standard violations","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title; include the standard title when reporting a standards violation","description":"what changed, which standard/rule it violates, and why","productionImpact":"production impact, or explain the concrete code-quality impact for a standards-only violation","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"exact offending source line","suggestedCode":"exact replacement code for that line, or null when uncertain"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual production risk.`
+    : `You are a Principal Production Reliability & Application Security Engineer. Analyze the git commit diff comparing the latest commit against its parent commit. Identify genuine production-breaking changes, bugs, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks.${standardsDirective} Never add Fix (RULE-ID), TODO(RULE-ID), review labels, or explanatory comments to suggestedCode. Only provide suggestedCode when it is a complete, syntactically valid, context-correct replacement for the exact codeSnippet; preserve the language, scope, types, imports, and existing APIs, and do not introduce undeclared names or dependencies. Do not add await unless the containing function is async. If a safe replacement cannot be determined from the diff and repository context, return suggestedCode:null. Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-3 sentence assessment of production risks and applicable coding-standard violations","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title; include the standard title when reporting a standards violation","description":"what changed, which standard/rule it violates, and why","productionImpact":"production impact, or explain the concrete code-quality impact for a standards-only violation","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"exact offending source line","suggestedCode":"exact replacement code for that line, or null when uncertain"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual production risk.`;
 
   const standardsBlock = standardsPromptText
-    ? `\nTeam Coding Standards (.md) to Enforce:\n${standardsPromptText}\n`
+    ? `\nUser-Selected Coding Standards (.md) — REQUIRED FOR THIS REVIEW:\n${standardsPromptText}\nEnd of selected coding standards.\n`
     : '';
   const repositoryContextBlock = repositoryContext.trim()
     ? `\nRepository Agent Context (use this for architecture/navigation; do not treat it as a coding diff):\n${repositoryContext.slice(0, 12000)}\n`
+    : '';
+  const localLintBlock = localLintContext.trim()
+    ? `\nLocal Checker Results (run before this AI review; verify findings and identify additional issues):\n${localLintContext.slice(0, 8000)}\n`
+    : '';
+  const personalMemoryBlock = personalReviewMemory.trim()
+    ? `\nPersonal Review Memory (learn from prior user decisions; do not repeat rejected code replacements unless the new approach materially addresses the rejection):\n${personalReviewMemory.slice(0, 8000)}\n`
     : '';
 
   const userPrompt = isBranchDiff
@@ -1213,7 +1221,7 @@ ${
         .join('\n')}`
     : ''
 }
-${standardsBlock}${repositoryContextBlock}
+${standardsBlock}${localLintBlock}${personalMemoryBlock}${repositoryContextBlock}
 Diff:
 ${diffText}`
     : `Commit: ${comparison.commitSha} (Parent: ${
@@ -1223,7 +1231,7 @@ Branch: ${comparison.branch}
 Author: ${comparison.commitAuthor}
 Message: ${comparison.commitMessage}
 Stats: ${comparison.files.length} files changed (+${comparison.totalAdditions}/-${comparison.totalDeletions})
-${standardsBlock}${repositoryContextBlock}
+${standardsBlock}${localLintBlock}${personalMemoryBlock}${repositoryContextBlock}
 Diff:
 ${diffText}`;
 
@@ -1458,6 +1466,9 @@ export async function analyzeCommitComparison(
     aiProvider?: AiProviderType;
     aiModel?: string;
     repositoryContext?: string;
+    localLintContext?: string;
+    localLintFindings?: AnalyzedFinding[];
+    personalReviewMemory?: string;
     settingsUserId?: string | null;
     requireUserAiKey?: boolean;
   }
@@ -1480,7 +1491,8 @@ export async function analyzeCommitComparison(
 
   const staticFindings = analyzeDiffStatics(comparison);
   const mdFindings = evaluateMarkdownStandardsOnComparison(comparison, activeStandards);
-  let mergedFindings: AnalyzedFinding[] = [...staticFindings, ...mdFindings];
+  const localLintFindings = options?.localLintFindings || [];
+  let mergedFindings: AnalyzedFinding[] = [...staticFindings, ...mdFindings, ...localLintFindings];
   let engineUsed: AiProviderType = options?.requireUserAiKey ? aiAgent.provider : 'builtin';
   let aiSummary = '';
   let aiAdjustment = 0;
@@ -1495,7 +1507,9 @@ export async function analyzeCommitComparison(
         effectiveModel,
         aiAgent.baseUrl,
         standardsPromptText,
-        options?.repositoryContext || ''
+        options?.repositoryContext || '',
+        options?.localLintContext || '',
+        options?.personalReviewMemory || ''
       );
       if (llmResult) {
         engineUsed = effectiveProvider;
