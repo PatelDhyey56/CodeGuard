@@ -3,6 +3,7 @@ import {
   getCodeReviewDetail,
   getRuntimeSettings,
   listCodeReviews,
+  listCodeSuggestionsByReview,
   listRepoIssueTopics,
   resolveRepoIssueTopicsByIds,
   updateReviewAfterFixes,
@@ -159,8 +160,8 @@ export function reconcileCommitIssueTopics(params: {
   );
 
   const currentTopicKeys = new Set<string>();
-  const normalizedTouchedFiles = new Set(
-    params.touchedFiles.map((f) => f.filename.trim().replace(/\\/g, '/').toLowerCase())
+  const touchedFileByPath = new Map<string, DiffFile>(
+    params.touchedFiles.map((f) => [f.filename.trim().replace(/\\/g, '/').toLowerCase(), f])
   );
 
   for (const f of params.analyzedFindings) {
@@ -177,9 +178,24 @@ export function reconcileCommitIssueTopics(params: {
       idsToResolve.push(prev.id);
     } else {
       const prevFile = prev.filePath.trim().replace(/\\/g, '/').toLowerCase();
-      const isFileTouched = normalizedTouchedFiles.has(prevFile);
+      const touchedFile = touchedFileByPath.get(prevFile);
       const isGeneralScope = prevFile === 'repository' || prevFile === 'general' || prevFile === '(general)';
-      if (isFileTouched || (isGeneralScope && params.analyzedFindings.length === 0)) {
+      if (touchedFile) {
+        const isLineTouched =
+          touchedFile.status === 'removed' ||
+          prev.lineNumber === null ||
+          touchedFile.hunks.length === 0 ||
+          touchedFile.hunks.some((h) =>
+            h.lines.some(
+              (l) =>
+                (l.type === 'del' && l.oldLineNumber === prev.lineNumber) ||
+                (l.type === 'add' && l.newLineNumber === prev.lineNumber)
+            )
+          );
+        if (isLineTouched) {
+          idsToResolve.push(prev.id);
+        }
+      } else if (isGeneralScope && params.analyzedFindings.length === 0) {
         idsToResolve.push(prev.id);
       }
     }
@@ -293,16 +309,21 @@ export function solveIssuesFromApprovedSuggestions(params: {
       params.review.targetBranch
     );
 
+  const normalizeTopicPath = (p: string) =>
+    p.trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+
   const openTopicsAll = listRepoIssueTopics(params.review.repositoryId, {
     status: 'open',
   });
   const customFiles = new Set(
-    (params.customFilePaths || []).map((p) => p.trim().replace(/\\/g, '/').toLowerCase())
+    (params.customFilePaths || []).map(normalizeTopicPath)
   );
+  const approvedIdSet = new Set(params.approvedSuggestions.map((s) => s.id));
+  const reviewSuggestions = listCodeSuggestionsByReview(params.review.id);
 
   const matchedTopicIds: string[] = [];
   for (const topic of openTopicsAll) {
-    const topicFile = topic.filePath.trim().replace(/\\/g, '/').toLowerCase();
+    const topicFile = normalizeTopicPath(topic.filePath);
     const topicRule = topic.ruleId.trim().toLowerCase();
     const topicTitle = topic.title.trim().toLowerCase();
 
@@ -312,7 +333,7 @@ export function solveIssuesFromApprovedSuggestions(params: {
     }
 
     const matchedBySuggestion = params.approvedSuggestions.some((s) => {
-      const sugFile = s.filePath.trim().replace(/\\/g, '/').toLowerCase();
+      const sugFile = normalizeTopicPath(s.filePath);
       const sugRule = s.ruleId.trim().toLowerCase();
       const sugTitle = s.title.trim().toLowerCase();
       const sameFileOrGeneric =
@@ -321,7 +342,19 @@ export function solveIssuesFromApprovedSuggestions(params: {
     });
 
     if (matchedBySuggestion) {
-      matchedTopicIds.push(topic.id);
+      // Do not mark a multi-occurrence topic solved if other pending suggestions for the same file+rule remain unfixed
+      const hasUnselectedPendingSameRule = reviewSuggestions.some((s) => {
+        if (s.status !== 'pending' || approvedIdSet.has(s.id)) return false;
+        const sugFile = normalizeTopicPath(s.filePath);
+        const sugRule = s.ruleId.trim().toLowerCase();
+        const sugTitle = s.title.trim().toLowerCase();
+        const sameFileOrGeneric =
+          sugFile === topicFile || topicFile === 'general' || topicFile === 'repository';
+        return sameFileOrGeneric && (sugRule === topicRule || sugTitle === topicTitle);
+      });
+      if (!hasUnselectedPendingSameRule) {
+        matchedTopicIds.push(topic.id);
+      }
     }
   }
 

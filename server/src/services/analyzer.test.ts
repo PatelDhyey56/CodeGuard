@@ -10,6 +10,7 @@ import {
   analyzeCommitComparison,
   calculateProductionRiskScore,
   detectMajorProductionChanges,
+  filterAiFindingsToComparisonDiff,
   normalizeCategory,
   normalizeSeverity,
   PROVIDER_MODEL_CATALOG,
@@ -2539,9 +2540,9 @@ test('re-checking repository with unfixed issues creates no duplicate or wiped l
       file.hunks.some((hunk) => hunk.lines.some((line) => line.content.includes("jwtSecret + '!'") && line.type === 'add'))
     ));
     assert.equal(listCodeReviews({ repositoryId: repo.id }).length, 1);
-    assert.equal(stillVulnerableRecheck.issueLifecycle?.deduplicated, false);
-    assert.notEqual(stillVulnerableRecheck.issueLifecycle?.status, 'clean');
-    assert.ok((stillVulnerableRecheck.issueLifecycle?.activeOpenCount || 0) > 0);
+    assert.equal(stillVulnerableRecheck.issueLifecycle?.status, 'already_raised');
+    assert.equal(stillVulnerableRecheck.issueLifecycle?.deduplicated, true);
+    assert.equal(stillVulnerableRecheck.issueLifecycle?.activeOpenCount, openCountInitial);
     assert.equal(
       stillVulnerableRecheck.findings.length,
       stillVulnerableRecheck.issueLifecycle?.newTopics.length
@@ -2678,4 +2679,715 @@ test('local folder upload and filesystem scanner respect root and nested .gitign
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('snapshot diffing isolates sparse 2-line edits without marking unchanged middle lines as changed', async () => {
+  const baseLines = Array.from({ length: 120 }, (_, i) => {
+    if (i === 50) return "const legacyDebug = console.log('unchanged middle line');";
+    if (i === 60) return 'const legacyEval = eval("1+1");';
+    return `export const line_${i + 1} = ${i + 1};`;
+  });
+  const nextLines = [...baseLines];
+  nextLines[4] = 'export const line_5 = 500;';
+  nextLines[114] = 'export const line_115 = 11500;';
+
+  const comparison = buildFilesystemSnapshotComparison(
+    { 'src/large.ts': baseLines.join('\n') },
+    { 'src/large.ts': nextLines.join('\n') }
+  );
+
+  assert.equal(comparison.files.length, 1);
+  assert.equal(comparison.totalAdditions, 2);
+  assert.equal(comparison.totalDeletions, 2);
+  assert.equal(comparison.files[0].hunks.length, 2);
+
+  const analysis = await analyzeCommitComparison(comparison);
+  assert.equal(analysis.findings.length, 0);
+  assert.equal(analysis.productionVerdict, 'SAFE_TO_DEPLOY');
+});
+
+test('markdown standard parser skips positive clauses, review_memory duplicates, and config process.env false positives', async () => {
+  const mdContent = [
+    '# Team TS & React Guidelines',
+    '- `const` by default; `let` only when reassigned; never `var`',
+    '- **No callbacks.** Always `async`/`await`.',
+    '- **Use the central `responseDispatcher`** for every outgoing response. Never call native',
+    '- **Avoid `any`.** Model data with explicit `interface` / `type` in a shared `lib/`',
+    '- Use `logHelper.log(logShowAt, message, data)`, never native `console.log`.',
+    '- **Never read `process.env`** in controllers, helpers, or routes.',
+    '- Don\'t rename a valid `helpers/` to `lib/`.',
+  ].join('\n');
+
+  const rules = extractMarkdownRules(mdContent, 'typescript', 'Team Rules');
+  const tokens = rules.map((r) => r.token);
+  assert.ok(tokens.includes('var'));
+  assert.ok(tokens.includes('any'));
+  assert.ok(tokens.includes('console.log'));
+  assert.ok(tokens.includes('process.env'));
+  assert.equal(tokens.includes('const'), false);
+  assert.equal(tokens.includes('let'), false);
+  assert.equal(tokens.includes('async'), false);
+  assert.equal(tokens.includes('await'), false);
+  assert.equal(tokens.includes('responseDispatcher'), false);
+  assert.equal(tokens.includes('interface'), false);
+  assert.equal(tokens.includes('type'), false);
+  assert.equal(tokens.includes('lib/'), false);
+  assert.equal(tokens.includes('helpers/'), false);
+
+  const teamStandard: CodingStandardRecord = {
+    id: 'std-clean-clauses',
+    title: 'Team Rules',
+    fileName: 'team.md',
+    language: 'typescript',
+    description: 'Clean clause parsing',
+    content: mdContent,
+    isDefault: true,
+    extractedRulesCount: rules.length,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  const memoryStandard: CodingStandardRecord = {
+    id: 'std-memory-dup',
+    title: 'Personal Code Review & Fix Learnings',
+    fileName: 'review-activity-memory.md',
+    language: 'general',
+    description: 'Memory',
+    content: '- Avoid `: any` — **Type Safety Bypass (@ts-ignore / : any)**: Use explicit types.',
+    isDefault: true,
+    extractedRulesCount: 1,
+    standardKind: 'review_memory',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  const patch = parseUnifiedPatch(
+    [
+      '@@ -1,2 +1,5 @@',
+      '+export const port = Number(process.env.PORT || 3000);',
+      '+export async function loadData(payload: any): Promise<number> {',
+      '+  const value = await Promise.resolve(1);',
+      '+  return payload ? value : 0;',
+      '+}',
+    ].join('\n')
+  );
+
+  const comparison: CommitComparisonData = {
+    branch: 'main',
+    commitSha: '1234abcd',
+    parentCommitSha: '0000abcd',
+    commitMessage: 'feat: config and loader',
+    commitAuthor: 'Dev',
+    commitAuthorEmail: null,
+    committedAt: new Date().toISOString(),
+    compareUrl: null,
+    files: [
+      {
+        filename: 'src/lib/constants.ts',
+        status: 'modified',
+        additions: patch.additions,
+        deletions: patch.deletions,
+        patch: '',
+        hunks: patch.hunks,
+      },
+    ],
+    totalAdditions: patch.additions,
+    totalDeletions: patch.deletions,
+  };
+
+  const result = await analyzeCommitComparison(comparison, {
+    standards: [teamStandard, memoryStandard],
+    standardMode: 'selected',
+  });
+
+  // Only 1 deduplicated finding for `: any` (no `const`/`async`/`await` false positives, no `process.env` on constants.ts, no review_memory duplicate)
+  assert.equal(result.findings.length, 1);
+  assert.equal(result.findings[0].ruleId, 'QUAL-TS-ANY-BYPASS');
+  assert.equal(result.findings[0].severity, 'medium');
+});
+
+test('static rules avoid SQL/guard false positives and AI findings are strictly scoped to changed diff lines', async () => {
+  const patchText = [
+    '@@ -10,4 +10,5 @@',
+    ' const prefix = true;',
+    '-requireAuth(req);',
+    '+requireAuth(req, { strict: true });',
+    '+logHelper.info(`Game config update for ${gameSlug}`);',
+    ' return prefix;',
+  ].join('\n');
+  const parsed = parseUnifiedPatch(patchText);
+
+  const comparison: CommitComparisonData = {
+    branch: 'main',
+    commitSha: 'abcd1234',
+    parentCommitSha: '1234abcd',
+    commitMessage: 'chore: update log and auth options',
+    commitAuthor: 'Dev',
+    commitAuthorEmail: null,
+    committedAt: new Date().toISOString(),
+    compareUrl: null,
+    files: [
+      {
+        filename: 'src/routes/game.ts',
+        status: 'modified',
+        additions: parsed.additions,
+        deletions: parsed.deletions,
+        patch: patchText,
+        hunks: parsed.hunks,
+      },
+    ],
+    totalAdditions: parsed.additions,
+    totalDeletions: parsed.deletions,
+  };
+
+  // Static engine must NOT trigger SEC-SQL-INJECTION on "config update" or PROD-AUTH-REMOVED when requireAuth is still present on the added line
+  const staticResult = await analyzeCommitComparison(comparison);
+  assert.equal(staticResult.findings.length, 0);
+
+  // AI scoping must drop findings for untouched files, unchanged context lines, or lines outside the diff
+  const filteredAi = filterAiFindingsToComparisonDiff(
+    [
+      {
+        severity: 'high',
+        category: 'bug_logic',
+        title: 'Untouched file issue',
+        description: 'Outside diff',
+        productionImpact: 'None',
+        recommendation: 'Ignore',
+        filePath: 'src/other-untouched.ts',
+        lineNumber: 12,
+        codeSnippet: 'const x = 1;',
+        ruleId: 'AI-BUG_LOGIC',
+        source: 'ai_llm',
+      },
+      {
+        severity: 'medium',
+        category: 'code_quality',
+        title: 'Context line issue',
+        description: 'Context line',
+        productionImpact: 'None',
+        recommendation: 'Ignore',
+        filePath: 'src/routes/game.ts',
+        lineNumber: 10,
+        codeSnippet: 'const prefix = true;',
+        ruleId: 'AI-CODE_QUALITY',
+        source: 'ai_llm',
+      },
+      {
+        severity: 'medium',
+        category: 'bug_logic',
+        title: 'Out-of-hunk line issue',
+        description: 'Pre-existing line 99',
+        productionImpact: 'None',
+        recommendation: 'Ignore',
+        filePath: 'src/routes/game.ts',
+        lineNumber: 99,
+        codeSnippet: 'const oldCode = 42;',
+        ruleId: 'AI-BUG_LOGIC',
+        source: 'ai_llm',
+      },
+      {
+        severity: 'medium',
+        category: 'bug_logic',
+        title: 'Real changed-line issue',
+        description: 'On added line 12',
+        productionImpact: 'Minor',
+        recommendation: 'Validate gameSlug',
+        filePath: 'src/routes/game.ts',
+        lineNumber: 12,
+        codeSnippet: 'logHelper.info(`Game config update for ${gameSlug}`);',
+        ruleId: 'AI-BUG_LOGIC',
+        source: 'ai_llm',
+      },
+    ],
+    comparison
+  );
+
+  assert.equal(filteredAi.length, 1);
+  assert.equal(filteredAi[0].title, 'Real changed-line issue');
+
+  // Hallucinated AI snippet on a real changed lineNumber must be rejected (never overwrite real code)
+  const hallucinatedAi = filterAiFindingsToComparisonDiff(
+    [
+      {
+        severity: 'medium',
+        category: 'code_quality',
+        title: 'Hallucinated boolean cast',
+        description: 'Wrong snippet',
+        productionImpact: 'None',
+        recommendation: 'Simplify',
+        filePath: 'src/routes/game.ts',
+        lineNumber: 12,
+        codeSnippet: 'const isActive = !!user.active;',
+        suggestedCode: 'const isActive = user.active;',
+        ruleId: 'AI-CODE_QUALITY',
+        source: 'ai_llm',
+      },
+    ],
+    comparison
+  );
+  assert.equal(hallucinatedAi.length, 0);
+
+  // Safe deterministic suggestion handles LINT-no-extra-boolean-cast accurately
+  const boolDiffFiles = [
+    {
+      filename: 'src/process/process-request-helper.ts',
+      status: 'modified' as const,
+      additions: 1,
+      deletions: 0,
+      patch: '',
+      hunks: [
+        {
+          header: '@@ -32 +32 @@',
+          oldStart: 32,
+          oldLines: 1,
+          newStart: 32,
+          newLines: 1,
+          lines: [
+            {
+              type: 'add' as const,
+              oldLineNumber: null,
+              newLineNumber: 32,
+              content: '    let winReason = !!winnerId ? `User- ${winnerId}` : `Draw`;',
+            },
+          ],
+        },
+      ],
+    },
+  ];
+  const boolSuggestions = generateCodeSuggestionsForFindings({
+    findings: [
+      {
+        id: 'f-bool-1',
+        reviewId: 'r-bool-1',
+        repositoryId: 'repo-bool-1',
+        severity: 'medium',
+        category: 'code_quality',
+        title: 'Local lint: no-extra-boolean-cast',
+        description: 'Redundant double negation.',
+        productionImpact: 'Lint warning',
+        recommendation: 'Remove redundant !!',
+        filePath: 'src/process/process-request-helper.ts',
+        lineNumber: 32,
+        codeSnippet: null,
+        ruleId: 'LINT-no-extra-boolean-cast',
+        source: 'static_engine',
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    diffFiles: boolDiffFiles,
+  });
+  assert.equal(boolSuggestions.length, 1);
+  assert.equal(
+    boolSuggestions[0].suggestedCode,
+    '    let winReason = winnerId ? `User- ${winnerId}` : `Draw`;'
+  );
+
+  // CRLF line endings & minor line-shift tolerance in applySuggestionsToFileContent
+  const crlfSource = [
+    'const header = true;',
+    'console.log("debug");',
+    'const middle = 1;',
+    'console.log("debug");',
+    'const footer = false;',
+  ].join('\r\n');
+  const crlfApplied = applySuggestionsToFileContent(crlfSource, [
+    {
+      id: 's-crlf-1',
+      reviewId: 'r-crlf',
+      repositoryId: 'repo-crlf',
+      findingId: null,
+      ruleId: 'QUAL-DEBUG-LEFTOVER',
+      severity: 'low',
+      title: 'Debug log',
+      filePath: 'src/crlf.ts',
+      lineNumber: 3, // Shifted by 1 from line 2, closer to line 2 than line 4? Actually dist to line 2 = 1, dist to line 4 = 1 -> let's test lineNumber: 2 vs shifted lineNumber: 5 (closest to line 4!)
+      originalCode: 'console.log("debug");',
+      suggestedCode: '',
+      explanation: 'Remove debug log',
+      status: 'approved',
+      reviewedByUserId: null,
+      committedSha: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    },
+  ]);
+  assert.equal(crlfApplied.appliedCount, 0);
+
+  const crlfShifted = applySuggestionsToFileContent(crlfSource, [
+    {
+      id: 's-crlf-2',
+      reviewId: 'r-crlf',
+      repositoryId: 'repo-crlf',
+      findingId: null,
+      ruleId: 'QUAL-DEBUG-LEFTOVER',
+      severity: 'low',
+      title: 'Debug log',
+      filePath: 'src/crlf.ts',
+      lineNumber: 5, // shifted +1 from line 4 (distance 1 vs distance 3 from line 2)
+      originalCode: 'console.log("debug");',
+      suggestedCode: '',
+      explanation: 'Remove debug log',
+      status: 'approved',
+      reviewedByUserId: null,
+      committedSha: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    },
+  ]);
+  assert.equal(crlfShifted.appliedCount, 1);
+  assert.equal(crlfShifted.updatedContent.split('\n').length, 4);
+
+  // Deterministic built-in replacement wins over bogus AI suggestion for the same line
+  const deterministicOverAi = generateCodeSuggestionsForFindings({
+    findings: [
+      {
+        id: 'f-bool-2',
+        reviewId: 'r-bool-2',
+        repositoryId: 'repo-bool-2',
+        severity: 'medium',
+        category: 'code_quality',
+        title: 'Local lint: no-extra-boolean-cast',
+        description: 'Redundant double negation.',
+        productionImpact: 'Lint warning',
+        recommendation: 'Remove redundant !!',
+        filePath: 'src/process/process-request-helper.ts',
+        lineNumber: 32,
+        codeSnippet: null,
+        ruleId: 'LINT-no-extra-boolean-cast',
+        source: 'static_engine',
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    diffFiles: boolDiffFiles,
+    aiSuggestedCodeByFindingKey: new Map([
+      ['src/process/process-request-helper.ts:32:code_quality', '    const isActive = user.active;'],
+    ]),
+  });
+  assert.equal(deterministicOverAi.length, 1);
+  assert.equal(
+    deterministicOverAi[0].suggestedCode,
+    '    let winReason = winnerId ? `User- ${winnerId}` : `Draw`;'
+  );
+});
+
+test('analyzeCommitComparison ignores commented-out code inside multi-line block comments', async () => {
+  const result = await analyzeCommitComparison({
+    comparisonType: 'commit',
+    branch: 'main',
+    baseBranch: 'main',
+    targetBranch: 'main',
+    commitsCount: 1,
+    commits: [],
+    commitSha: 'comment-test-sha',
+    parentCommitSha: 'parent-sha',
+    commitMessage: 'commented route',
+    commitAuthor: 'Dev',
+    commitAuthorEmail: 'dev@example.com',
+    committedAt: new Date().toISOString(),
+    compareUrl: null,
+    totalAdditions: 5,
+    totalDeletions: 0,
+    files: [
+      {
+        filename: 'src/index.ts',
+        status: 'modified',
+        additions: 5,
+        deletions: 0,
+        changes: 5,
+        hunks: [
+          {
+            header: '@@ -90,0 +91,5 @@',
+            oldStart: 90,
+            oldLines: 0,
+            newStart: 91,
+            newLines: 5,
+            lines: [
+              { type: 'add', oldLineNumber: null, newLineNumber: 91, content: '/** Remove old route' },
+              { type: 'add', oldLineNumber: null, newLineNumber: 92, content: 'router.get(/\\/(.*)/, (req: any, res: any) => {' },
+              { type: 'add', oldLineNumber: null, newLineNumber: 93, content: '  if (fs.existsSync(`.${req.url}`)) {' },
+              { type: 'add', oldLineNumber: null, newLineNumber: 94, content: '  }' },
+              { type: 'add', oldLineNumber: null, newLineNumber: 95, content: '*/' },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+
+  assert.equal(
+    result.findings.some((f) => f.ruleId === 'PERF-SYNC-IO' || f.ruleId === 'QUAL-TS-ANY-BYPASS'),
+    false,
+    'Commented-out code inside /** ... */ should not be flagged as active code findings'
+  );
+});
+
+test('generateCodeSuggestionsForFindings produces TypeScript-verified solve codes for QUAL-TS-ANY-BYPASS and skips unsafe property dereferences', async () => {
+  const tsWorkspace = await fs.mkdtemp(path.join(os.tmpdir(), 'cc-ts-any-fix-'));
+  try {
+    await fs.writeFile(
+      path.join(tsWorkspace, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          module: 'commonjs',
+          target: 'es2016',
+          strict: false,
+          noEmit: true,
+        },
+        include: ['src/**/*.ts'],
+      })
+    );
+    await fs.mkdir(path.join(tsWorkspace, 'src'), { recursive: true });
+    const fileLines = [
+      'export function safeParam(payload: any): string {',
+      '  return JSON.stringify(payload);',
+      '}',
+      'export function unsafeParam(details: any): string {',
+      '  return details.gameMode.trim();',
+      '}',
+      'export function catchAny(): string {',
+      '  try {',
+      '    return "ok";',
+      '  } catch (e: any) {',
+      '    return String(e.message);',
+      '  }',
+      '}',
+      'export function mappedReturn(input: any): { gameMode: string } {',
+      '  return { gameMode: input.gameMode };',
+      '}',
+      'export function parseRoom(raw: { playerIds: string; items: number[] }) {',
+      '  const cloned = JSON.parse(JSON.stringify(raw.items));',
+      '  if (cloned.length > 0) {',
+      '    return {',
+      '      playerIds: JSON.parse(raw.playerIds),',
+      '    };',
+      '  } else {',
+      '',
+      '  }',
+      '  return { playerIds: [] };',
+      '}',
+    ];
+    await fs.writeFile(path.join(tsWorkspace, 'src', 'sample.ts'), fileLines.join('\n'));
+
+    const diffFiles = [
+      {
+        filename: 'src/sample.ts',
+        status: 'modified' as const,
+        additions: fileLines.length,
+        deletions: 0,
+        changes: fileLines.length,
+        hunks: [
+          {
+            header: `@@ -0,0 +1,${fileLines.length} @@`,
+            oldStart: 0,
+            oldLines: 0,
+            newStart: 1,
+            newLines: fileLines.length,
+            lines: fileLines.map((content, i) => ({
+              type: 'add' as const,
+              oldLineNumber: null,
+              newLineNumber: i + 1,
+              content,
+            })),
+          },
+        ],
+      },
+    ];
+
+    const makeFinding = (
+      id: string,
+      ruleId: string,
+      lineNumber: number,
+      codeSnippet: string | null,
+      category: 'code_quality' | 'bug_logic' = 'code_quality'
+    ) => ({
+      id,
+      reviewId: 'r-ts-any',
+      repositoryId: 'repo-ts-any',
+      severity: 'medium' as const,
+      category,
+      title: ruleId,
+      description: 'Issue',
+      productionImpact: 'Impact',
+      recommendation: 'Fix',
+      filePath: 'src/sample.ts',
+      lineNumber,
+      codeSnippet,
+      ruleId,
+      source: 'static_engine' as const,
+      createdAt: new Date().toISOString(),
+    });
+
+    const suggestions = generateCodeSuggestionsForFindings({
+      findings: [
+        makeFinding('f-safe', 'QUAL-TS-ANY-BYPASS', 1, 'export function safeParam(payload: any): string {'),
+        makeFinding('f-unsafe', 'QUAL-TS-ANY-BYPASS', 4, 'export function unsafeParam(details: any): string {'),
+        makeFinding('f-catch', 'QUAL-TS-ANY-BYPASS', 10, '  } catch (e: any) {'),
+        makeFinding('f-mapped', 'QUAL-TS-ANY-BYPASS', 14, 'export function mappedReturn(input: any): { gameMode: string } {'),
+        makeFinding('f-clone', 'BUG-UNSAFE-JSON-PARSE', 18, '  const cloned = JSON.parse(JSON.stringify(raw.items));', 'bug_logic'),
+        makeFinding('f-parse', 'BUG-UNSAFE-JSON-PARSE', 21, '      playerIds: JSON.parse(raw.playerIds),', 'bug_logic'),
+        makeFinding('f-empty', 'LINT-no-empty', 23, null),
+      ],
+      diffFiles,
+      projectRoot: tsWorkspace,
+    });
+
+    assert.equal(suggestions.length, 6);
+    assert.equal(
+      suggestions.find((s) => s.lineNumber === 1)?.suggestedCode,
+      'export function safeParam(payload: unknown): string {'
+    );
+    assert.equal(suggestions.find((s) => s.lineNumber === 4), undefined);
+    assert.equal(
+      suggestions.find((s) => s.lineNumber === 10)?.suggestedCode,
+      '  } catch (e) {'
+    );
+    assert.equal(
+      suggestions.find((s) => s.lineNumber === 14)?.suggestedCode,
+      'export function mappedReturn(input: { gameMode: string }): { gameMode: string } {'
+    );
+    assert.equal(
+      suggestions.find((s) => s.lineNumber === 18)?.suggestedCode,
+      '  const cloned = raw.items;'
+    );
+    assert.equal(
+      suggestions.find((s) => s.lineNumber === 21)?.suggestedCode,
+      '      playerIds: (() => { try { return JSON.parse(raw.playerIds); } catch { return []; } })(),'
+    );
+    assert.equal(suggestions.find((s) => s.lineNumber === 23)?.suggestedCode, '  }');
+    assert.equal(
+      suggestions.find((s) => s.lineNumber === 23)?.originalCode,
+      '  } else {\n\n  }'
+    );
+  } finally {
+    await fs.rm(tsWorkspace, { recursive: true, force: true });
+  }
+});
+
+test('multi-line code blocks are supported in user AI agent memory, AI diff scoping, and suggestion generation', async () => {
+  const uniqueSuffix = Date.now().toString(36);
+  const { user } = registerUserProfile({
+    username: `blockrule_${uniqueSuffix}`,
+    displayName: 'BlockRuleDev',
+    password: 'StrongPassword123!',
+  });
+  const mem = ensureUserReviewMemoryStandard(user.id);
+  assert.match(mem.content, /full multi-line code blocks/);
+  assert.match(mem.content, /suggestedCode replacement block/);
+
+  const multiBlockDiff = [
+    {
+      filename: 'src/worker.ts',
+      status: 'modified' as const,
+      additions: 3,
+      deletions: 0,
+      patch: '',
+      hunks: [
+        {
+          header: '@@ -10,2 +10,5 @@',
+          oldStart: 10,
+          oldLines: 2,
+          newStart: 10,
+          newLines: 5,
+          lines: [
+            { type: 'context' as const, oldLineNumber: 10, newLineNumber: 10, content: 'export async function loadConfig(raw: string) {' },
+            { type: 'add' as const, oldLineNumber: null, newLineNumber: 11, content: '  const parsed = JSON.parse(raw);' },
+            { type: 'add' as const, oldLineNumber: null, newLineNumber: 12, content: '  return parsed.host;' },
+            { type: 'context' as const, oldLineNumber: 11, newLineNumber: 13, content: '}' },
+          ],
+        },
+      ],
+    },
+  ];
+
+  const scoped = filterAiFindingsToComparisonDiff(
+    [
+      {
+        severity: 'high',
+        category: 'bug_logic',
+        title: 'Wrap JSON parse and property access in try/catch block',
+        description: 'Multi-line block throws if raw JSON is malformed.',
+        productionImpact: 'Crashes worker on malformed config.',
+        recommendation: 'Wrap block in try/catch with safe fallback.',
+        filePath: 'src/worker.ts',
+        lineNumber: 11,
+        codeSnippet: '  const parsed = JSON.parse(raw);\n  return parsed.host;',
+        suggestedCode:
+          '  try {\n    const parsed = JSON.parse(raw);\n    return parsed?.host ?? "localhost";\n  } catch {\n    return "localhost";\n  }',
+        ruleId: 'AI-BUG_LOGIC',
+        source: 'ai_llm',
+      },
+    ],
+    {
+      comparisonType: 'commit',
+      branch: 'main',
+      commitSha: 'block1234',
+      parentCommitSha: 'parent123',
+      commitMessage: 'worker',
+      commitAuthor: 'Dev',
+      commitAuthorEmail: 'dev@example.com',
+      committedAt: new Date().toISOString(),
+      compareUrl: null,
+      files: multiBlockDiff,
+      totalAdditions: 2,
+      totalDeletions: 0,
+    }
+  );
+  assert.equal(scoped.length, 1);
+  assert.equal(scoped[0].lineNumber, 11);
+
+  const generated = generateCodeSuggestionsForFindings({
+    findings: [
+      {
+        id: 'f-block-1',
+        reviewId: 'r-block-1',
+        repositoryId: 'repo-block-1',
+        severity: 'high',
+        category: 'bug_logic',
+        title: scoped[0].title,
+        description: scoped[0].description,
+        productionImpact: scoped[0].productionImpact,
+        recommendation: scoped[0].recommendation,
+        filePath: scoped[0].filePath,
+        lineNumber: scoped[0].lineNumber,
+        codeSnippet: scoped[0].codeSnippet,
+        ruleId: scoped[0].ruleId,
+        source: 'ai_llm',
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    diffFiles: multiBlockDiff,
+    aiSuggestedCodeByFindingKey: new Map([
+      [`${scoped[0].filePath}:${scoped[0].lineNumber ?? 0}:${scoped[0].category}`, scoped[0].suggestedCode!],
+    ]),
+  });
+  assert.equal(generated.length, 1);
+  assert.equal(generated[0].originalCode, '  const parsed = JSON.parse(raw);\n  return parsed.host;');
+
+  const applied = applySuggestionsToFileContent(
+    'export async function loadConfig(raw: string) {\n  const parsed = JSON.parse(raw);\n  return parsed.host;\n}\n',
+    [
+      {
+        id: 'sug-block-1',
+        reviewId: 'r-block-1',
+        repositoryId: 'repo-block-1',
+        findingId: 'f-block-1',
+        ruleId: 'AI-BUG_LOGIC',
+        severity: 'high',
+        title: generated[0].title,
+        filePath: generated[0].filePath,
+        lineNumber: generated[0].lineNumber,
+        originalCode: generated[0].originalCode,
+        suggestedCode: generated[0].suggestedCode,
+        explanation: generated[0].explanation,
+        status: 'approved',
+        reviewedByUserId: null,
+        committedSha: null,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    ]
+  );
+  assert.equal(applied.appliedCount, 1);
+  assert.match(applied.updatedContent, /try \{[\s\S]*catch \{[\s\S]*return "localhost";/);
 });

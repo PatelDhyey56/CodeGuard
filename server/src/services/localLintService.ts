@@ -342,8 +342,17 @@ export async function runLocalLinters(params: {
   if (profileContents.length > 0) {
     reports.push(`Local checker guidance:\n${profileContents.join('\n\n')}`);
   }
+  const filteredFindings = filterFindingsToChangedLines(findings, params.changedFiles);
+  reports.push(
+    filteredFindings.length > 0
+      ? `Changed-line local lint findings (${filteredFindings.length}):\n${filteredFindings
+          .slice(0, 25)
+          .map((f) => `- ${f.filePath}:${f.lineNumber ?? '?'} [${f.ruleId}] ${f.description}`)
+          .join('\n')}`
+      : 'Changed-line local lint findings: 0 (all added lines passed local linter checks).'
+  );
   return {
-    findings: filterFindingsToChangedLines(findings, params.changedFiles),
+    findings: filteredFindings,
     report: reports.join('\n'),
     languages,
   };

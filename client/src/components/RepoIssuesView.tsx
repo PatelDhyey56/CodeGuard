@@ -1576,7 +1576,9 @@ export function RepoIssuesView({
                               }`}
                             >
                               <Code2 className="w-3.5 h-3.5" />
-                              Web VS Code Fixes ({reviewDetail.suggestions?.length || 0})
+                              {reviewDetail.findings.length > (reviewDetail.suggestions?.length || 0)
+                                ? `Web VS Code (${reviewDetail.suggestions?.length || 0} fixes / ${reviewDetail.findings.length} issues)`
+                                : `Web VS Code Fixes (${reviewDetail.suggestions?.length || 0})`}
                             </button>
                           )}
                           <button

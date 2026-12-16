@@ -387,7 +387,9 @@ export function ReviewDetailModal({
                       }`}
                     >
                       <Code2 className="w-3.5 h-3.5" />
-                      Web VS Code Fixes ({review.suggestions?.length ?? 0})
+                      {review.findings.length > (review.suggestions?.length ?? 0)
+                        ? `Web VS Code (${review.suggestions?.length ?? 0} fixes / ${review.findings.length} issues)`
+                        : `Web VS Code Fixes (${review.suggestions?.length ?? 0})`}
                     </button>
                   )}
                   <button
@@ -507,6 +509,15 @@ export function ReviewDetailModal({
                     setReview((prev) => (prev ? { ...prev, suggestions: updated } : prev));
                   }}
                   onCommitted={() => {
+                    api
+                      .getReviewDetail(review.id)
+                      .then((res) => {
+                        setReview(res.review);
+                        if (!hasPendingReviewFixes(res.review)) {
+                          setTab('findings');
+                        }
+                      })
+                      .catch(() => {});
                     onUpdated();
                   }}
                 />

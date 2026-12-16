@@ -263,6 +263,7 @@ export function WebVsCodeReviewPanel({
   const paletteInputRef = useRef<HTMLInputElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const lastAppliedFocusRef = useRef<string | null>(null);
+  const pendingScrollLineRef = useRef<{ filePath: string; line: number } | null>(null);
 
   const captureScrollPositions = useCallback(() => {
     const innerTop = suggestionsScrollRef.current?.scrollTop ?? null;
@@ -362,13 +363,33 @@ export function WebVsCodeReviewPanel({
     );
   }, [review.suggestions]);
 
-  // All files in review (suggested + diffFiles)
+  // Review findings that do not yet have an automated line-level suggestion
+  const unmatchedFindings = useMemo(() => {
+    const coveredFindingIds = new Set(
+      suggestions.map((s) => s.findingId).filter((id): id is string => Boolean(id))
+    );
+    const coveredCoords = new Set(
+      suggestions.map(
+        (s) => `${s.filePath.replace(/\\/g, '/')}:${s.lineNumber ?? 0}:${s.ruleId}`
+      )
+    );
+    return (review.findings || []).filter((f) => {
+      if (coveredFindingIds.has(f.id)) return false;
+      const coord = `${f.filePath.replace(/\\/g, '/')}:${f.lineNumber ?? 0}:${f.ruleId}`;
+      return !coveredCoords.has(coord);
+    });
+  }, [review.findings, suggestions]);
+
+  const totalProblemsCount = suggestions.length + unmatchedFindings.length;
+
+  // All files in review (suggested + unmatched findings + diffFiles)
   const filesSummary = useMemo(() => {
     const map = new Map<
       string,
       {
         filePath: string;
         items: CodeSuggestion[];
+        manualFindingsCount: number;
         pending: number;
         approved: number;
         rejected: number;
@@ -381,6 +402,7 @@ export function WebVsCodeReviewPanel({
       map.set(df.filename, {
         filePath: df.filename,
         items: [],
+        manualFindingsCount: 0,
         pending: 0,
         approved: 0,
         rejected: 0,
@@ -398,6 +420,7 @@ export function WebVsCodeReviewPanel({
         bucket = {
           filePath: s.filePath,
           items: [],
+          manualFindingsCount: 0,
           pending: 0,
           approved: 0,
           rejected: 0,
@@ -413,8 +436,33 @@ export function WebVsCodeReviewPanel({
       bucket[s.status] += 1;
     }
 
-    return Array.from(map.values());
-  }, [suggestions, review.diffFiles, customFileContents]);
+    for (const f of unmatchedFindings) {
+      let bucket = map.get(f.filePath);
+      if (!bucket) {
+        bucket = {
+          filePath: f.filePath,
+          items: [],
+          manualFindingsCount: 0,
+          pending: 0,
+          approved: 0,
+          rejected: 0,
+          committed: 0,
+          isModifiedByUser: Object.prototype.hasOwnProperty.call(
+            customFileContents,
+            f.filePath
+          ),
+        };
+        map.set(f.filePath, bucket);
+      }
+      bucket.manualFindingsCount += 1;
+    }
+
+    return Array.from(map.values()).sort(
+      (a, b) =>
+        b.items.length + b.manualFindingsCount - (a.items.length + a.manualFindingsCount) ||
+        a.filePath.localeCompare(b.filePath)
+    );
+  }, [suggestions, unmatchedFindings, review.diffFiles, customFileContents]);
 
   const activeFilePath = useMemo(() => {
     if (selectedFile && filesSummary.some((f) => f.filePath === selectedFile)) {
@@ -466,6 +514,55 @@ export function WebVsCodeReviewPanel({
     [suggestions, activeFilePath]
   );
 
+  const activeFileManualFindings = useMemo(
+    () => unmatchedFindings.filter((f) => f.filePath === activeFilePath),
+    [unmatchedFindings, activeFilePath]
+  );
+
+  const openFileAtLineForEdit = useCallback(
+    (filePath: string, lineNumber?: number | null) => {
+      const targetPath = filePath || activeFilePath;
+      if (targetPath) {
+        selectFileTab(targetPath);
+        if (lineNumber && lineNumber >= 1) {
+          pendingScrollLineRef.current = { filePath: targetPath, line: lineNumber };
+        }
+      }
+      setEditorMode('live_editor');
+    },
+    [activeFilePath, selectFileTab]
+  );
+
+  useEffect(() => {
+    const pending = pendingScrollLineRef.current;
+    if (!pending) return;
+    if (editorMode !== 'live_editor' || loadingFilePreview) return;
+    const hasCustom = Object.prototype.hasOwnProperty.call(customFileContents, pending.filePath);
+    if (!hasCustom && filePreview?.filePath !== pending.filePath) return;
+
+    pendingScrollLineRef.current = null;
+    const targetLine = Math.max(1, pending.line);
+    const timer = setTimeout(() => {
+      const el = liveTextareaRef.current;
+      const approxScroll = Math.max(0, (targetLine - 6) * 21);
+      if (el) {
+        el.focus();
+        const textLines = el.value.split('\n');
+        let startOffset = 0;
+        for (let i = 0; i < Math.min(targetLine - 1, textLines.length); i += 1) {
+          startOffset += textLines[i].length + 1;
+        }
+        const lineLen = textLines[targetLine - 1]?.length ?? 0;
+        el.setSelectionRange(startOffset, startOffset + lineLen);
+        el.scrollTop = approxScroll;
+      }
+      if (liveGutterRef.current) liveGutterRef.current.scrollTop = approxScroll;
+      if (origPaneRef.current) origPaneRef.current.scrollTop = approxScroll;
+      setCursorPos({ line: targetLine, col: 1 });
+    }, 30);
+    return () => clearTimeout(timer);
+  }, [editorMode, activeFilePath, loadingFilePreview, filePreview, customFileContents]);
+
   const suggestionsSignature = useMemo(
     () =>
       activeFileSuggestions
@@ -513,13 +610,13 @@ export function WebVsCodeReviewPanel({
   const currentEditableText = useMemo(() => {
     if (!activeFilePath) return '';
     if (Object.prototype.hasOwnProperty.call(customFileContents, activeFilePath)) {
-      return customFileContents[activeFilePath];
+      return customFileContents[activeFilePath].replace(/\r\n/g, '\n');
     }
-    return filePreview?.updatedContent || filePreview?.originalContent || '';
+    return (filePreview?.updatedContent || filePreview?.originalContent || '').replace(/\r\n/g, '\n');
   }, [activeFilePath, customFileContents, filePreview]);
 
   const fileOrigLines = useMemo(
-    () => (filePreview ? filePreview.originalContent.split('\n') : []),
+    () => (filePreview ? filePreview.originalContent.replace(/\r\n/g, '\n').split('\n') : []),
     [filePreview]
   );
   const editableLines = useMemo(
@@ -639,6 +736,12 @@ export function WebVsCodeReviewPanel({
 
   const handleSaveCurrentFile = useCallback(() => {
     if (!activeFilePath) return;
+    if (
+      loadingFilePreview &&
+      !Object.prototype.hasOwnProperty.call(customFileContents, activeFilePath)
+    ) {
+      return;
+    }
     setCustomFileContents((prev) => ({
       ...prev,
       [activeFilePath]: currentEditableText,
@@ -647,7 +750,7 @@ export function WebVsCodeReviewPanel({
     setSavedToast(note);
     appendLog(note);
     setTimeout(() => setSavedToast(''), 2400);
-  }, [activeFilePath, currentEditableText, appendLog]);
+  }, [activeFilePath, currentEditableText, loadingFilePreview, customFileContents, appendLog]);
 
   const handleLiveEditorChange = (newVal: string) => {
     if (!activeFilePath) return;
@@ -807,7 +910,7 @@ export function WebVsCodeReviewPanel({
     setBanner(null);
     try {
       const res = await api.commitReviewSuggestions(review.id, {
-        suggestionIds: selectedIds.length > 0 ? selectedIds : undefined,
+        suggestionIds: selectedIds,
         customFileContents: editedFilesCount > 0 ? customFileContents : undefined,
         branch: commitBranch.trim() || defaultBranch,
         commitMessage: commitMessage.trim() || undefined,
@@ -858,7 +961,7 @@ export function WebVsCodeReviewPanel({
     setBanner(null);
     try {
       const res = await api.downloadReviewSuggestions(review.id, {
-        suggestionIds: selectedIds.length > 0 ? selectedIds : undefined,
+        suggestionIds: selectedIds,
         customFileContents: editedFilesCount > 0 ? customFileContents : undefined,
         branch: commitBranch.trim() || defaultBranch,
         recordFixActivity: true,
@@ -869,6 +972,7 @@ export function WebVsCodeReviewPanel({
         onSuggestionsUpdated?.(res.suggestions);
       }
       downloadBase64File(res.zipBase64, res.zipFileName, 'application/zip');
+      setCustomFileContents({});
       setFinalApprovalModal(null);
       notifyReviewUpdatedAcrossTabs(review.id, review.repositoryId);
       onCommitted?.(review.commitSha);
@@ -1180,8 +1284,8 @@ export function WebVsCodeReviewPanel({
           id: f.filePath,
           label: f.filePath,
           sublabel:
-            f.items.length > 0
-              ? `${f.items.length} suggestion(s)`
+            f.items.length + f.manualFindingsCount > 0
+              ? `${f.items.length + f.manualFindingsCount} issue(s)`
               : f.isModifiedByUser
                 ? 'Modified'
                 : 'Changed file',
@@ -1603,6 +1707,11 @@ export function WebVsCodeReviewPanel({
             </div>
 
             <div className="p-4 space-y-3 max-h-[70vh] overflow-y-auto">
+              {banner && banner.type === 'err' && (
+                <div className="p-3 rounded-lg bg-rose-950/75 border border-rose-500/50 text-rose-200 text-xs whitespace-pre-wrap">
+                  {banner.text}
+                </div>
+              )}
               <div className="p-3 rounded-lg bg-emerald-950/35 border border-emerald-500/35 text-emerald-200 leading-relaxed">
                 Confirming <strong>Final Approval</strong> will{' '}
                 {finalApprovalModal === 'zip'
@@ -1870,9 +1979,9 @@ export function WebVsCodeReviewPanel({
               title="Problems & Suggestions"
             >
               <AlertTriangle className="w-5 h-5" />
-              {suggestions.length > 0 && (
+              {totalProblemsCount > 0 && (
                 <span className="absolute bottom-2 right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-600 text-white text-[9px] font-bold flex items-center justify-center">
-                  {suggestions.length}
+                  {totalProblemsCount}
                 </span>
               )}
             </button>
@@ -1935,9 +2044,9 @@ export function WebVsCodeReviewPanel({
                               <span className="text-[10px] font-bold shrink-0">
                                 {fileGroup.isModifiedByUser ? (
                                   <span className="text-sky-300">M●</span>
-                                ) : fileGroup.items.length > 0 ? (
+                                ) : fileGroup.items.length + fileGroup.manualFindingsCount > 0 ? (
                                   <span className="text-amber-300">
-                                    {fileGroup.items.length}
+                                    {fileGroup.items.length + fileGroup.manualFindingsCount}
                                   </span>
                                 ) : null}
                               </span>
@@ -1946,8 +2055,10 @@ export function WebVsCodeReviewPanel({
                               {fileGroup.approved > 0 && (
                                 <span className="text-emerald-300">+{fileGroup.approved} ok</span>
                               )}
-                              {fileGroup.pending > 0 && (
-                                <span className="text-amber-300">{fileGroup.pending} pending</span>
+                              {fileGroup.pending + fileGroup.manualFindingsCount > 0 && (
+                                <span className="text-amber-300">
+                                  {fileGroup.pending + fileGroup.manualFindingsCount} fix
+                                </span>
                               )}
                               {fileGroup.committed > 0 && (
                                 <span className="text-sky-300">{fileGroup.committed} committed</span>
@@ -2107,7 +2218,7 @@ export function WebVsCodeReviewPanel({
             {activityTab === 'problems' && (
               <div className="flex-1 min-h-0 flex flex-col">
                 <div className="px-4 py-2 text-[11px] font-semibold uppercase tracking-wider text-[#bbbbbb] border-b border-[#1b1b1c] shrink-0">
-                  Problems ({suggestions.length})
+                  Problems ({totalProblemsCount})
                 </div>
                 <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[#1b1b1c]">
                   {suggestions.map((s) => (
@@ -2125,6 +2236,24 @@ export function WebVsCodeReviewPanel({
                       <div className="font-mono text-[10px] text-[#858585] truncate">
                         {s.filePath}
                         {s.lineNumber ? `:${s.lineNumber}` : ''}
+                      </div>
+                    </button>
+                  ))}
+                  {unmatchedFindings.map((f) => (
+                    <button
+                      key={`pf-${f.id}`}
+                      type="button"
+                      onClick={() => openFileAtLineForEdit(f.filePath, f.lineNumber)}
+                      className="w-full text-left px-3 py-2 hover:bg-[#2a2d2e] space-y-1 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <SeverityBadge severity={f.severity} />
+                        <StatusPill status="pending" />
+                      </div>
+                      <div className="text-white font-medium leading-snug">{f.title}</div>
+                      <div className="font-mono text-[10px] text-[#858585] truncate">
+                        {f.filePath}
+                        {f.lineNumber ? `:${f.lineNumber}` : ''}
                       </div>
                     </button>
                   ))}
@@ -2269,8 +2398,8 @@ export function WebVsCodeReviewPanel({
                 </span>
               ))}
               <span className="ml-2 text-[#6e6e6e]">
-                ({activeFileSuggestions.length} suggestion
-                {activeFileSuggestions.length === 1 ? '' : 's'})
+                ({activeFileSuggestions.length + activeFileManualFindings.length} suggestion
+                {activeFileSuggestions.length + activeFileManualFindings.length === 1 ? '' : 's'})
               </span>
             </div>
 
@@ -2396,11 +2525,24 @@ export function WebVsCodeReviewPanel({
                   </span>
                   <button
                     type="button"
+                    disabled={loadingFilePreview && !Object.prototype.hasOwnProperty.call(customFileContents, activeFilePath)}
                     onClick={handleSaveCurrentFile}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0e639c] hover:bg-[#1177bb] text-white text-[11px] font-semibold"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0e639c] hover:bg-[#1177bb] disabled:opacity-40 text-white text-[11px] font-semibold"
                   >
                     <Save className="w-3 h-3" />
                     Save (Ctrl+S)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={committing || !isOwner || (readyToCommitCount === 0 && !Object.prototype.hasOwnProperty.call(customFileContents, activeFilePath))}
+                    onClick={() => {
+                      handleSaveCurrentFile();
+                      openFinalApproval('commit');
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-[11px] font-semibold"
+                  >
+                    <GitCommitHorizontal className="w-3 h-3" />
+                    Save &amp; Solve Commit
                   </button>
                 </div>
               </div>
@@ -2466,6 +2608,8 @@ export function WebVsCodeReviewPanel({
                     <textarea
                       ref={liveTextareaRef}
                       value={currentEditableText}
+                      disabled={loadingFilePreview && !Object.prototype.hasOwnProperty.call(customFileContents, activeFilePath)}
+                      placeholder={loadingFilePreview ? 'Loading file content...' : ''}
                       onChange={(e) => handleLiveEditorChange(e.target.value)}
                       onScroll={handleEditTextareaScroll}
                       onClick={updateCursorFromTextarea}
@@ -2486,11 +2630,11 @@ export function WebVsCodeReviewPanel({
               style={{ overflowAnchor: 'none' }}
               className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 space-y-4"
             >
-              {activeFileSuggestions.length === 0 ? (
+              {activeFileSuggestions.length === 0 && activeFileManualFindings.length === 0 ? (
                 <div className="rounded-lg border border-[#333337] bg-[#252526]/60 p-8 text-center space-y-2.5">
                   <Code2 className="w-8 h-8 text-sky-400 mx-auto" />
                   <div className="text-xs font-semibold text-white">
-                    No automated line suggestions on {activeFilePath || 'this workspace'}
+                    No issues flagged on {activeFilePath || 'this workspace'}
                   </div>
                   <p className="text-[11px] text-[#969696]">
                     Click <strong>Edit Full Code</strong> above to inspect and edit every line directly inside vscode.dev.
@@ -2505,7 +2649,8 @@ export function WebVsCodeReviewPanel({
                   </button>
                 </div>
               ) : (
-                activeFileSuggestions.map((s) => {
+                <>
+                {activeFileSuggestions.map((s) => {
                   const isEditing = editingId === s.id;
                   const isBusy = busyId === s.id;
                   const origLines = s.originalCode.split('\n');
@@ -2801,7 +2946,103 @@ export function WebVsCodeReviewPanel({
                       )}
                     </div>
                   );
-                })
+                })}
+                {activeFileManualFindings.map((f) => {
+                  const anchorLine = f.lineNumber ?? null;
+                  const origLine =
+                    anchorLine !== null && fileOrigLines[anchorLine - 1] !== undefined
+                      ? fileOrigLines[anchorLine - 1]
+                      : f.codeSnippet || '';
+                  const origLines = origLine ? origLine.split('\n') : [];
+                  const upperStartIdx =
+                    anchorLine !== null && fileOrigLines.length > 0
+                      ? Math.max(0, anchorLine - 1 - contextRadius)
+                      : 0;
+                  const upperLines =
+                    anchorLine !== null && fileOrigLines.length > 0
+                      ? fileOrigLines.slice(upperStartIdx, Math.max(0, anchorLine - 1))
+                      : [];
+                  const lowerStartLine =
+                    anchorLine !== null ? anchorLine + Math.max(1, origLines.length) - 1 : 0;
+                  const lowerLines =
+                    anchorLine !== null && fileOrigLines.length > 0
+                      ? fileOrigLines.slice(
+                          lowerStartLine,
+                          Math.min(fileOrigLines.length, lowerStartLine + contextRadius)
+                        )
+                      : [];
+
+                  return (
+                    <div
+                      key={`mf-${f.id}`}
+                      className="rounded-lg border border-[#333337] bg-[#181818] overflow-hidden"
+                    >
+                      <div className="px-3.5 py-2 bg-[#252526] border-b border-[#333337] flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <SeverityBadge severity={f.severity} />
+                          <StatusPill status="pending" />
+                          <span className="text-[11px] font-mono text-[#969696]">
+                            {f.lineNumber ? `Line ${f.lineNumber}` : 'Snippet'} · {f.ruleId}
+                          </span>
+                          <span className="text-xs font-semibold text-white">{f.title}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => openFileAtLineForEdit(f.filePath, f.lineNumber)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#0e639c]/25 hover:bg-[#0e639c] text-sky-300 hover:text-white border border-[#0e639c]/50 text-[11px]"
+                        >
+                          <Code2 className="w-3 h-3" />
+                          Edit Full File
+                        </button>
+                      </div>
+                      <div className="px-3.5 py-1.5 text-[11px] text-[#bbbbbb] bg-[#1f1f22] border-b border-[#2d2d30]">
+                        <span className="text-sky-300 font-semibold">Suggested Fix: </span>
+                        {f.recommendation || f.description}
+                      </div>
+                      {origLines.length > 0 && (
+                        <div className="font-mono text-xs overflow-x-auto bg-[#141414] py-1.5">
+                          {upperLines.map((line, idx) => (
+                            <div
+                              key={`mfu-${idx}`}
+                              className="flex items-start px-3 py-0.5 text-[#858585] min-w-max"
+                            >
+                              <span className="w-9 shrink-0 select-none text-right pr-2 text-[10px] text-[#555555]">
+                                {upperStartIdx + idx + 1}
+                              </span>
+                              <span className="w-4 shrink-0 select-none"> </span>
+                              <span className="whitespace-pre">{line}</span>
+                            </div>
+                          ))}
+                          {origLines.map((line, idx) => (
+                            <div
+                              key={`mfo-${idx}`}
+                              className="flex items-start px-3 py-0.5 bg-rose-950/40 text-rose-100 min-w-max"
+                            >
+                              <span className="w-9 shrink-0 select-none text-right pr-2 text-[10px] text-rose-400">
+                                {(anchorLine ?? 1) + idx}
+                              </span>
+                              <span className="w-4 shrink-0 text-rose-400">-</span>
+                              <span className="whitespace-pre">{line}</span>
+                            </div>
+                          ))}
+                          {lowerLines.map((line, idx) => (
+                            <div
+                              key={`mfl-${idx}`}
+                              className="flex items-start px-3 py-0.5 text-[#858585] min-w-max"
+                            >
+                              <span className="w-9 shrink-0 select-none text-right pr-2 text-[10px] text-[#555555]">
+                                {lowerStartLine + idx + 1}
+                              </span>
+                              <span className="w-4 shrink-0 select-none"> </span>
+                              <span className="whitespace-pre">{line}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                </>
               )}
             </div>
           )}
@@ -2820,7 +3061,7 @@ export function WebVsCodeReviewPanel({
                         : 'text-[#858585] border-transparent hover:text-white'
                     }`}
                   >
-                    Problems ({suggestions.length})
+                    Problems ({totalProblemsCount})
                   </button>
                   <button
                     type="button"
@@ -2845,23 +3086,42 @@ export function WebVsCodeReviewPanel({
               </div>
               <div className="flex-1 min-h-0 overflow-y-auto p-2.5 text-xs font-mono">
                 {bottomTab === 'problems' ? (
-                  suggestions.map((s) => (
-                    <button
-                      key={`bt-${s.id}`}
-                      type="button"
-                      onClick={() => selectFileTab(s.filePath)}
-                      className="w-full text-left px-2 py-1 hover:bg-[#2a2d2e] rounded flex items-center justify-between gap-3"
-                    >
-                      <span className="flex items-center gap-2 truncate">
-                        <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                        <span className="text-white truncate">{s.title}</span>
-                      </span>
-                      <span className="text-[#858585] shrink-0">
-                        {s.filePath}
-                        {s.lineNumber ? `:${s.lineNumber}` : ''}
-                      </span>
-                    </button>
-                  ))
+                  <>
+                    {suggestions.map((s) => (
+                      <button
+                        key={`bt-${s.id}`}
+                        type="button"
+                        onClick={() => selectFileTab(s.filePath)}
+                        className="w-full text-left px-2 py-1 hover:bg-[#2a2d2e] rounded flex items-center justify-between gap-3"
+                      >
+                        <span className="flex items-center gap-2 truncate">
+                          <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          <span className="text-white truncate">{s.title}</span>
+                        </span>
+                        <span className="text-[#858585] shrink-0">
+                          {s.filePath}
+                          {s.lineNumber ? `:${s.lineNumber}` : ''}
+                        </span>
+                      </button>
+                    ))}
+                    {unmatchedFindings.map((f) => (
+                      <button
+                        key={`btf-${f.id}`}
+                        type="button"
+                        onClick={() => openFileAtLineForEdit(f.filePath, f.lineNumber)}
+                        className="w-full text-left px-2 py-1 hover:bg-[#2a2d2e] rounded flex items-center justify-between gap-3"
+                      >
+                        <span className="flex items-center gap-2 truncate">
+                          <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          <span className="text-white truncate">{f.title}</span>
+                        </span>
+                        <span className="text-[#858585] shrink-0">
+                          {f.filePath}
+                          {f.lineNumber ? `:${f.lineNumber}` : ''}
+                        </span>
+                      </button>
+                    ))}
+                  </>
                 ) : outputLogs.length === 0 ? (
                   <div className="text-[#858585]">VS Code session ready.</div>
                 ) : (
@@ -2885,6 +3145,7 @@ export function WebVsCodeReviewPanel({
                 onClick={() => {
                   if (!bulkBusy && approvableCount > 0) void handleBulkStatus('approved');
                 }}
+                title={`Approve all ${approvableCount} code suggestion(s)`}
                 className={`inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold ${
                   bulkBusy || approvableCount === 0 ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'
                 }`}
@@ -2899,6 +3160,7 @@ export function WebVsCodeReviewPanel({
                 onClick={() => {
                   if (!bulkBusy && rejectableCount > 0) void handleBulkStatus('rejected');
                 }}
+                title={`Reject all ${rejectableCount} code suggestion(s)`}
                 className={`inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-600/80 hover:bg-rose-500 text-white text-[11px] font-semibold ${
                   bulkBusy || rejectableCount === 0 ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'
                 }`}
@@ -2971,7 +3233,7 @@ export function WebVsCodeReviewPanel({
             title="Toggle Problems Panel (Ctrl+Shift+M)"
           >
             <AlertTriangle className="w-3 h-3" />
-            <span>{suggestions.length}</span>
+            <span>{totalProblemsCount}</span>
           </button>
         </div>
 

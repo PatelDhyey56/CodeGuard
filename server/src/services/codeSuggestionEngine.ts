@@ -40,8 +40,40 @@ function getExactDiffLine(
   const currentLines = file.hunks.flatMap((hunk) =>
     hunk.lines.filter((line) => line.type !== 'del')
   );
-  const snippet = codeSnippet?.trim();
+  const rawSnippet = codeSnippet ? codeSnippet.replace(/\r\n/g, '\n') : '';
+  const snippet = rawSnippet.trim();
   if (snippet) {
+    if (snippet.includes('\n')) {
+      const snippetLines = rawSnippet.split('\n').map((line) => line.trim());
+      while (snippetLines.length > 0 && snippetLines[0] === '') snippetLines.shift();
+      while (snippetLines.length > 0 && snippetLines[snippetLines.length - 1] === '') snippetLines.pop();
+      if (snippetLines.length > 1) {
+        const blockMatches: Array<{ content: string; lineNumber: number | null }> = [];
+        for (const hunk of file.hunks) {
+          const hunkCurrent = hunk.lines.filter((line) => line.type !== 'del');
+          for (let i = 0; i <= hunkCurrent.length - snippetLines.length; i++) {
+            const slice = hunkCurrent.slice(i, i + snippetLines.length);
+            if (slice.every((line, offset) => line.content.trim() === snippetLines[offset])) {
+              blockMatches.push({
+                content: slice.map((line) => line.content).join('\n'),
+                lineNumber: slice[0].newLineNumber,
+              });
+            }
+          }
+        }
+        if (blockMatches.length === 1) return blockMatches[0];
+        if (blockMatches.length > 1 && lineNumber !== null) {
+          const exact = blockMatches.find((m) => m.lineNumber === lineNumber);
+          if (exact) return exact;
+          const sorted = [...blockMatches].sort(
+            (a, b) => Math.abs((a.lineNumber ?? 0) - lineNumber) - Math.abs((b.lineNumber ?? 0) - lineNumber)
+          );
+          return sorted[0];
+        }
+        return null;
+      }
+    }
+
     const matches = currentLines.filter((line) => line.content.trim() === snippet);
     if (matches.length === 1) {
       return { content: matches[0].content, lineNumber: matches[0].newLineNumber };
@@ -241,23 +273,566 @@ function transformLineForRule(
   }
 }
 
-function getSafeBuiltInReplacement(ruleId: string, originalLine: string): string | null {
+export function getSafeBuiltInReplacement(ruleId: string, originalLine: string): string | null {
   if (
     ruleId === 'QUAL-DEBUG-LEFTOVER' &&
     /^\s*(?:console\.log\s*\(.*\);?|debugger\s*;?|pdb\.set_trace\s*\(\);?)\s*$/.test(originalLine)
   ) {
     return '';
   }
+
+  if (ruleId === 'LINT-no-extra-boolean-cast' || ruleId === 'LINT-@eslint/no-extra-boolean-cast') {
+    const replaced = originalLine
+      .replace(/(\b(?:if|while)\s*\(\s*)!!(?=[A-Za-z_$(])/g, '$1')
+      .replace(/(\bBoolean\s*\(\s*)!!(?=[A-Za-z_$(])/g, '$1')
+      .replace(/=\s*!!([A-Za-z_$][A-Za-z0-9_$.]*)\s*\?/g, '= $1 ?')
+      .replace(/([?:&|,(]\s*)!!([A-Za-z_$][A-Za-z0-9_$.]*)\s*(?=[?:&|)])/g, '$1$2');
+    if (replaced !== originalLine) return replaced;
+  }
+
+  if (ruleId === 'SEC-TLS-DISABLED') {
+    const replaced = originalLine
+      .replace(/rejectUnauthorized\s*:\s*false/g, 'rejectUnauthorized: true')
+      .replace(/NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*(['"])0\1/g, "NODE_TLS_REJECT_UNAUTHORIZED='1'")
+      .replace(/\bverify\s*=\s*False\b/g, 'verify=True')
+      .replace(/InsecureSkipVerify\s*:\s*true/g, 'InsecureSkipVerify: false');
+    if (replaced !== originalLine) return replaced;
+  }
+
+  if (ruleId === 'SEC-CORS-WILDCARD') {
+    const replaced = originalLine
+      .replace(/ignoreExpiration\s*:\s*true/g, 'ignoreExpiration: false')
+      .replace(/\bALLOW_ALL_ORIGINS\s*=\s*True\b/g, 'ALLOW_ALL_ORIGINS = False');
+    if (replaced !== originalLine) return replaced;
+  }
+
+  if (ruleId === 'SEC-RCE-EVAL') {
+    const replaced = originalLine
+      .replace(/shell\s*:\s*true\b/g, 'shell: false')
+      .replace(/\bshell\s*=\s*True\b/g, 'shell=False')
+      .replace(/\byaml\.load\s*\(/g, 'yaml.safe_load(');
+    if (replaced !== originalLine) return replaced;
+  }
+
   return null;
+}
+
+function findMatchingParenEnd(text: string, openParenIdx: number): number {
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  for (let i = openParenIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (inSingle || inDouble || inTemplate) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (inSingle && ch === "'") inSingle = false;
+      else if (inDouble && ch === '"') inDouble = false;
+      else if (inTemplate && ch === '`') inTemplate = false;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === '`') inTemplate = true;
+    else if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function buildJsonParseCandidates(originalLine: string): string[] {
+  const candidates: string[] = [];
+  const pushUnique = (val: string) => {
+    if (val !== originalLine && !candidates.includes(val)) candidates.push(val);
+  };
+
+  // 1. Simplify JSON.parse(JSON.stringify(x)) -> x cleanly
+  const cloneMatch = /JSON\.parse\s*\(\s*JSON\.stringify\s*\(/.exec(originalLine);
+  if (cloneMatch) {
+    const outerOpen = originalLine.indexOf('(', cloneMatch.index + 'JSON.parse'.length);
+    const innerOpen = cloneMatch.index + cloneMatch[0].length - 1;
+    const innerClose = findMatchingParenEnd(originalLine, innerOpen);
+    const outerClose = outerOpen !== -1 ? findMatchingParenEnd(originalLine, outerOpen) : -1;
+    if (innerClose !== -1 && outerClose !== -1 && outerClose > innerClose) {
+      const innerExpr = originalLine.slice(innerOpen + 1, innerClose).trim();
+      if (innerExpr) {
+        pushUnique(
+          `${originalLine.slice(0, cloneMatch.index)}${innerExpr}${originalLine.slice(outerClose + 1)}`
+        );
+      }
+    }
+  }
+
+  // 2. Guard remaining JSON.parse(arg) calls inside expressions / properties
+  const parseMatch = /\bJSON\.parse\s*\(/.exec(originalLine);
+  if (parseMatch) {
+    const openIdx = parseMatch.index + parseMatch[0].length - 1;
+    const closeIdx = findMatchingParenEnd(originalLine, openIdx);
+    if (closeIdx !== -1) {
+      const argExpr = originalLine.slice(openIdx + 1, closeIdx).trim();
+      const before = originalLine.slice(0, parseMatch.index);
+      const after = originalLine.slice(closeIdx + 1);
+      const hintText = `${before} ${argExpr}`;
+      const fallbacks: string[] = [];
+      if (/(?:ids|list|items|arr|bricks|rows|cols|keys)\b/i.test(hintText)) {
+        fallbacks.push('[]', 'null', '{}');
+      } else if (/(?:players|data|config|map|obj|meta|settings|options)\b/i.test(hintText)) {
+        fallbacks.push('{}', '[]', 'null');
+      } else {
+        fallbacks.push('null', '[]', '{}');
+      }
+      for (const fb of fallbacks) {
+        pushUnique(`${before}(() => { try { return JSON.parse(${argExpr}); } catch { return ${fb}; } })()${after}`);
+      }
+    }
+  }
+
+  return candidates;
+}
+
+function buildEmptyBlockEdit(
+  diffFiles: DiffFile[],
+  filePath: string,
+  lineNumber: number | null,
+  rawSnippet: string
+): { originalCode: string; suggestedCode: string } | null {
+  if (!/\}\s*else\s*\{\s*$/.test(rawSnippet) && !/^\s*else\s*\{\s*$/.test(rawSnippet)) {
+    return null;
+  }
+  const df = diffFiles.find((f) => f.filename === filePath);
+  if (!df) return null;
+  const lines = df.hunks.flatMap((h) => h.lines.filter((l) => l.type !== 'del'));
+  const startIdx =
+    lineNumber !== null
+      ? lines.findIndex((l) => l.newLineNumber === lineNumber)
+      : lines.findIndex((l) => l.content.trim() === rawSnippet.trim());
+  if (startIdx === -1) return null;
+
+  const collected: string[] = [lines[startIdx].content];
+  for (let i = startIdx + 1; i < Math.min(lines.length, startIdx + 10); i++) {
+    const txt = lines[i].content;
+    collected.push(txt);
+    if (/^\s*\}\s*$/.test(txt)) {
+      const indentMatch = rawSnippet.match(/^(\s*)/);
+      const indent = indentMatch ? indentMatch[1] : '';
+      return {
+        originalCode: collected.join('\n'),
+        suggestedCode: `${indent}}`,
+      };
+    }
+    if (txt.trim() !== '' && !txt.trim().startsWith('//')) {
+      return null;
+    }
+  }
+  return null;
+}
+
+function isTypeSafetyBypassFinding(ruleId: string, originalLine: string): boolean {
+  if (ruleId === 'QUAL-TS-ANY-BYPASS') return true;
+  if (
+    (ruleId.startsWith('MD-') || ruleId.startsWith('LINT-')) &&
+    /(@ts-ignore|@ts-nocheck|:\s*any\b|\bas\s+any\b)/.test(originalLine)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isAnyIdentifierSafeInDiff(
+  diffFiles: DiffFile[],
+  filePath: string,
+  lineNumber: number | null,
+  originalLine: string
+): boolean {
+  if (/@ts-ignore|@ts-nocheck/.test(originalLine) && !/:\s*any\b|\bas\s+any\b/.test(originalLine)) {
+    return true;
+  }
+  if (/\bcatch\s*\(/.test(originalLine)) {
+    // Only safe without tsconfig inspection if we know catch variable isn't dereferenced
+    const catchVar = originalLine.match(/\bcatch\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*any\s*\)/)?.[1];
+    if (!catchVar) return false;
+    const df = diffFiles.find((f) => f.filename === filePath);
+    if (!df) return false;
+    const lines = df.hunks.flatMap((h) => h.lines.filter((l) => l.type !== 'del'));
+    const startIdx = lineNumber !== null ? lines.findIndex((l) => l.newLineNumber === lineNumber) : -1;
+    const windowLines = lines.slice(startIdx >= 0 ? startIdx + 1 : 0, (startIdx >= 0 ? startIdx : 0) + 15);
+    const propRegex = new RegExp(`\\b${catchVar}\\s*(?:\\.|\\[|\\()`, 'g');
+    return !windowLines.some((l) => propRegex.test(l.content));
+  }
+
+  const typedIdentifiers: string[] = [];
+  const paramRegex = /\b([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*any\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = paramRegex.exec(originalLine)) !== null) {
+    typedIdentifiers.push(m[1]);
+  }
+  if (typedIdentifiers.length === 0) {
+    return /\bas\s+any\b/.test(originalLine);
+  }
+
+  const df = diffFiles.find((f) => f.filename === filePath);
+  if (!df) return false;
+  const lines = df.hunks.flatMap((h) => h.lines.filter((l) => l.type !== 'del'));
+  const startIdx = lineNumber !== null ? lines.findIndex((l) => l.newLineNumber === lineNumber) : -1;
+  const windowLines = lines.slice(
+    startIdx >= 0 ? startIdx + 1 : 0,
+    (startIdx >= 0 ? startIdx : 0) + 25
+  );
+  for (const ident of typedIdentifiers) {
+    const usageRegex = new RegExp(`\\b${ident}\\s*(?:\\.|\\[|\\()`, 'g');
+    if (windowLines.some((l) => usageRegex.test(l.content))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function buildTypeSafetyCandidates(
+  originalLine: string,
+  hasProjectTsVerifier: boolean
+): string[] {
+  const candidates: string[] = [];
+  const pushUnique = (val: string) => {
+    if (val !== originalLine && !candidates.includes(val)) {
+      candidates.push(val);
+    }
+  };
+
+  if (/@ts-ignore|@ts-nocheck/.test(originalLine)) {
+    pushUnique(
+      originalLine
+        .replace(/@ts-ignore/g, '@ts-expect-error')
+        .replace(/@ts-nocheck/g, '// Strict TypeScript checks enabled')
+    );
+  }
+
+  const catchMatch = /\bcatch\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*any\s*\)/.exec(originalLine);
+  if (catchMatch) {
+    const catchVar = catchMatch[1];
+    pushUnique(
+      originalLine.replace(/\bcatch\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*any\s*\)/g, 'catch ($1: unknown)')
+    );
+    if (hasProjectTsVerifier) {
+      pushUnique(
+        originalLine.replace(/\bcatch\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*any\s*\)/g, 'catch ($1)')
+      );
+      if (/\{\s*$/.test(originalLine)) {
+        const baseIndent = originalLine.match(/^([\t ]*)/)?.[1] || '';
+        const narrowedLine = originalLine.replace(
+          /\bcatch\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*any\s*\)/,
+          'catch (_caughtErr: unknown)'
+        );
+        pushUnique(
+          `${narrowedLine}\n${baseIndent}  const ${catchVar} = _caughtErr instanceof Error ? _caughtErr : new Error(String(_caughtErr));`
+        );
+      }
+    }
+  }
+
+  if (hasProjectTsVerifier && /\breq\s*:\s*any\b/.test(originalLine) && /\bres\s*:\s*any\b/.test(originalLine)) {
+    const httpQualified = originalLine
+      .replace(/\breq\s*:\s*any\b/g, 'req: http.IncomingMessage')
+      .replace(/\bres\s*:\s*any\b/g, 'res: http.ServerResponse')
+      .replace(/\bnext\s*:\s*any\b/g, 'next: () => void');
+    pushUnique(httpQualified);
+    const directNamed = originalLine
+      .replace(/\breq\s*:\s*any\b/g, 'req: IncomingMessage')
+      .replace(/\bres\s*:\s*any\b/g, 'res: ServerResponse')
+      .replace(/\bnext\s*:\s*any\b/g, 'next: () => void');
+    pushUnique(directNamed);
+  }
+
+  if (/:\s*any\b|\bas\s+any\b/.test(originalLine)) {
+    pushUnique(
+      originalLine
+        .replace(/:\s*any\b/g, ': unknown')
+        .replace(/\bas\s+any\b/g, 'as unknown')
+    );
+  }
+
+  return candidates;
+}
+
+interface TsCandidateVerifier {
+  verifyAndCommitCandidate: (params: {
+    filePath: string;
+    lineNumber: number | null;
+    originalCode: string;
+    candidateCode: string;
+  }) => boolean;
+  synthesizeTypedParamCandidates: (params: {
+    filePath: string;
+    lineNumber: number | null;
+    originalCode: string;
+  }) => string[];
+}
+
+function createTsCandidateVerifier(projectRoot?: string): TsCandidateVerifier | null {
+  if (!projectRoot || !ts.sys.directoryExists(projectRoot)) {
+    return null;
+  }
+
+  const candidateConfigPath = path.join(projectRoot, 'tsconfig.json');
+  const configPath = ts.sys.fileExists(candidateConfigPath) ? candidateConfigPath : null;
+  if (!configPath) {
+    return null;
+  }
+
+  const config = ts.readConfigFile(configPath, ts.sys.readFile);
+  if (config.error) {
+    return null;
+  }
+
+  const parsedConfig = ts.parseJsonConfigFileContent(config.config, ts.sys, path.dirname(configPath));
+  const compilerOptions: ts.CompilerOptions = {
+    ...parsedConfig.options,
+    noEmit: true,
+  };
+  const rootNames = new Set(parsedConfig.fileNames.map((f) => path.resolve(f)));
+  let baselineProgram: ts.Program | null = null;
+  let baselineCounts: Map<string, number> | null = null;
+  const acceptedFileOverrides = new Map<string, string>();
+  const diagnosticKey = (diagnostic: ts.Diagnostic) =>
+    [
+      diagnostic.file ? path.resolve(diagnostic.file.fileName) : '',
+      diagnostic.code,
+      ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'),
+    ].join(':');
+
+  const ensureBaseline = () => {
+    if (baselineProgram && baselineCounts) return;
+    baselineProgram = ts.createProgram([...rootNames], compilerOptions);
+    baselineCounts = new Map<string, number>();
+    for (const d of ts.getPreEmitDiagnostics(baselineProgram)) {
+      if (d.category !== ts.DiagnosticCategory.Error) continue;
+      const key = diagnosticKey(d);
+      baselineCounts.set(key, (baselineCounts.get(key) || 0) + 1);
+    }
+  };
+
+  return {
+    verifyAndCommitCandidate: ({ filePath, lineNumber, originalCode, candidateCode }) => {
+      const ext = path.extname(filePath).toLowerCase();
+      if (!['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'].includes(ext)) {
+        return true;
+      }
+      if (/^\.[cm]?jsx?$/i.test(ext) && !compilerOptions.allowJs) {
+        try {
+          validateGeneratedFileSyntax(filePath, candidateCode);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+
+      const absPath = path.resolve(projectRoot, filePath);
+      const currentContent = acceptedFileOverrides.get(absPath) ?? ts.sys.readFile(absPath);
+      if (typeof currentContent !== 'string') return false;
+
+      const applied = applySuggestionsToFileContent(currentContent, [
+        {
+          id: 'verify-candidate',
+          reviewId: 'verify',
+          repositoryId: 'verify',
+          findingId: null,
+          ruleId: 'VERIFY',
+          severity: 'medium',
+          title: 'Verify candidate',
+          filePath,
+          lineNumber,
+          originalCode,
+          suggestedCode: candidateCode,
+          explanation: '',
+          status: 'pending',
+          reviewedByUserId: null,
+          committedSha: null,
+          createdAt: '',
+          updatedAt: '',
+        },
+      ]);
+      if (applied.appliedCount !== 1) {
+        return false;
+      }
+
+      try {
+        validateGeneratedFileSyntax(filePath, applied.updatedContent);
+      } catch {
+        return false;
+      }
+
+      ensureBaseline();
+      if (!baselineProgram || !baselineCounts) return false;
+
+      const trialOverrides = new Map(acceptedFileOverrides);
+      trialOverrides.set(absPath, applied.updatedContent);
+      const allRootNames = new Set(rootNames);
+      allRootNames.add(absPath);
+
+      const host = ts.createCompilerHost(compilerOptions);
+      const originalGetSourceFile = host.getSourceFile.bind(host);
+      const originalReadFile = host.readFile.bind(host);
+      host.getSourceFile = (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
+        const resolved = path.resolve(fileName);
+        const overrideText = trialOverrides.get(resolved);
+        if (overrideText !== undefined) {
+          return ts.createSourceFile(fileName, overrideText, languageVersion, true);
+        }
+        const cached = baselineProgram?.getSourceFile(fileName);
+        return cached ?? originalGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile);
+      };
+      host.readFile = (fileName) => {
+        const resolved = path.resolve(fileName);
+        return trialOverrides.get(resolved) ?? originalReadFile(fileName);
+      };
+
+      const trialProgram = ts.createProgram([...allRootNames], compilerOptions, host, baselineProgram);
+      const remainingBaseline = new Map(baselineCounts);
+      for (const diagnostic of ts.getPreEmitDiagnostics(trialProgram)) {
+        if (diagnostic.category !== ts.DiagnosticCategory.Error) continue;
+        const key = diagnosticKey(diagnostic);
+        const count = remainingBaseline.get(key) || 0;
+        if (count > 0) {
+          remainingBaseline.set(key, count - 1);
+        } else {
+          return false;
+        }
+      }
+
+      acceptedFileOverrides.set(absPath, applied.updatedContent);
+      return true;
+    },
+    synthesizeTypedParamCandidates: ({ filePath, lineNumber, originalCode }) => {
+      if (lineNumber === null || path.extname(filePath).toLowerCase().search(/\.tsx?$/) === -1) {
+        return [];
+      }
+      const paramMatch = /\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*any\b/.exec(originalCode);
+      if (!paramMatch) return [];
+      const paramName = paramMatch[1];
+
+      ensureBaseline();
+      if (!baselineProgram) return [];
+      const absPath = path.resolve(projectRoot, filePath);
+      const sourceFile = baselineProgram.getSourceFile(absPath);
+      if (!sourceFile) return [];
+
+      type ConcreteFn =
+        | ts.FunctionDeclaration
+        | ts.ArrowFunction
+        | ts.FunctionExpression
+        | ts.MethodDeclaration;
+
+      const isConcreteFunction = (node: ts.Node): node is ConcreteFn =>
+        ts.isFunctionDeclaration(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isMethodDeclaration(node);
+
+      const checker = baselineProgram.getTypeChecker();
+      const findFn = (node: ts.Node): ConcreteFn | null => {
+        if (
+          isConcreteFunction(node) &&
+          node.parameters.some((p) => {
+            if (!ts.isIdentifier(p.name) || p.name.text !== paramName) return false;
+            const pos = sourceFile.getLineAndCharacterOfPosition(p.getStart(sourceFile));
+            return pos.line + 1 === lineNumber;
+          })
+        ) {
+          return node;
+        }
+        return ts.forEachChild(node, findFn) ?? null;
+      };
+      const foundFn = findFn(sourceFile);
+      if (!foundFn?.body) return [];
+
+      const propTypes = new Map<string, string>();
+      const inspectExpr = (node: ts.Node) => {
+        if (
+          ts.isPropertyAccessExpression(node) &&
+          ts.isIdentifier(node.expression) &&
+          node.expression.text === paramName
+        ) {
+          const propName = node.name.text;
+          let inferred = 'unknown';
+
+          // Check if directly assigned inside an object literal property with contextual type
+          const checkParent: ts.Node | undefined = node.parent;
+          if (ts.isPropertyAssignment(checkParent) && checkParent.initializer === node && ts.isObjectLiteralExpression(checkParent.parent)) {
+            const ctxType = checker.getContextualType(checkParent.parent);
+            const targetKey = ts.isIdentifier(checkParent.name) ? checkParent.name.text : propName;
+            const sym = ctxType?.getProperty(targetKey);
+            if (sym) {
+              const propType = checker.getTypeOfSymbolAtLocation(sym, checkParent);
+              const str = checker.typeToString(propType, undefined, ts.TypeFormatFlags.NoTruncation);
+              if (str && !/\bany\b/.test(str)) {
+                inferred = str;
+              }
+            }
+          } else if (
+            ts.isPropertyAccessExpression(checkParent) &&
+            checkParent.name.text === 'map' &&
+            ts.isCallExpression(checkParent.parent)
+          ) {
+            const callExpr = checkParent.parent;
+            let elemFields = '';
+            const cbArg = callExpr.arguments[0];
+            if (cbArg && isConcreteFunction(cbArg) && cbArg.parameters[0] && ts.isIdentifier(cbArg.parameters[0].name)) {
+              const cbParam = cbArg.parameters[0].name.text;
+              const subProps = new Set<string>();
+              const scanCb = (n: ts.Node) => {
+                if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === cbParam) {
+                  subProps.add(n.name.text);
+                }
+                ts.forEachChild(n, scanCb);
+              };
+              if (cbArg.body) scanCb(cbArg.body);
+              if (subProps.size > 0) {
+                elemFields = `{ ${Array.from(subProps).map((sp) => `${sp}: number`).join('; ')} }`;
+              }
+            }
+            if (elemFields) {
+              inferred = `Array<${elemFields}>`;
+            }
+          }
+
+          const prev = propTypes.get(propName);
+          if (!prev || prev === 'unknown') {
+            propTypes.set(propName, inferred);
+          } else if (prev !== inferred && inferred !== 'unknown' && !prev.includes(inferred)) {
+            propTypes.set(propName, `${prev} & ${inferred}`);
+          }
+        }
+        ts.forEachChild(node, inspectExpr);
+      };
+      if (foundFn.body) {
+        inspectExpr(foundFn.body);
+      }
+      if (propTypes.size === 0) return [];
+
+      const typeLiteral = `{ ${Array.from(propTypes.entries())
+        .map(([k, t]) => `${k}: ${t}`)
+        .join('; ')} }`;
+      const exactRegex = new RegExp(`(\\b${paramName}\\s*:\\s*)any\\b`);
+      const replaced = originalCode.replace(exactRegex, `$1${typeLiteral}`);
+      return replaced !== originalCode ? [replaced] : [];
+    },
+  };
 }
 
 export function generateCodeSuggestionsForFindings(params: {
   findings: FindingRecord[];
   diffFiles: DiffFile[];
   aiSuggestedCodeByFindingKey?: Map<string, string>;
+  projectRoot?: string;
 }): GeneratedSuggestionInput[] {
   const results: GeneratedSuggestionInput[] = [];
   const seen = new Set<string>();
+  const tsVerifier = createTsCandidateVerifier(params.projectRoot);
 
   for (const f of params.findings) {
     const isGenericPath = !f.filePath || f.filePath === 'repository' || f.filePath === 'general';
@@ -278,27 +853,145 @@ export function generateCodeSuggestionsForFindings(params: {
     if (!matchedLine || !matchedLine.content.trim()) continue;
     const rawSnippet = matchedLine.content;
 
-    const lookupKey = `${f.filePath}:${f.lineNumber ?? 0}:${f.category}`;
-    const rawAiCode = params.aiSuggestedCodeByFindingKey?.get(lookupKey);
-    let aiCode = rawAiCode?.trim()
-      ? rawAiCode
-          .replace(/^```[\w+-]*\r?\n/, '')
-          .replace(/\r?\n```$/, '')
-          .trimEnd()
-      : getSafeBuiltInReplacement(f.ruleId, rawSnippet);
-    if (aiCode === null || aiCode === undefined) continue;
-    if (aiCode.trim() && aiCode.trim() === rawSnippet.trim()) continue;
+    const key =
+      matchedLine.lineNumber !== null
+        ? `${targetFilePath}:line:${matchedLine.lineNumber}`
+        : `${targetFilePath}:snip:${rawSnippet.trim()}`;
+    if (seen.has(key)) continue;
 
-    if (aiCode.trim()) {
-      const originalIndent = rawSnippet.match(/^[\t ]*/)?.[0] || '';
-      const firstReplacementLine = aiCode.split('\n')[0] || '';
-      if (originalIndent && firstReplacementLine && !/^[\t ]/.test(firstReplacementLine)) {
-        aiCode = `${originalIndent}${aiCode}`;
+    const lookupKey = `${f.filePath}:${f.lineNumber ?? 0}:${f.category}`;
+    const fallbackLookupKey = `${targetFilePath}:${matchedLine.lineNumber ?? 0}:${f.category}`;
+    const rawAiCode =
+      params.aiSuggestedCodeByFindingKey?.get(lookupKey) ||
+      params.aiSuggestedCodeByFindingKey?.get(fallbackLookupKey);
+    const safeBuiltIn = getSafeBuiltInReplacement(f.ruleId, rawSnippet);
+    const cleanedAiCode =
+      rawAiCode?.trim() && !/\b(?:Fix|TODO)\s*\([A-Z0-9_-]+\)/i.test(rawAiCode)
+        ? rawAiCode
+            .replace(/^```[\w+-]*\r?\n/, '')
+            .replace(/\r?\n```$/, '')
+            .trimEnd()
+        : null;
+
+    let aiCode: string | null = safeBuiltIn;
+    let effectiveOriginalCode = rawSnippet;
+
+    if (aiCode === null && cleanedAiCode !== null && cleanedAiCode.trim() !== rawSnippet.trim()) {
+      const candidateOk = tsVerifier
+        ? tsVerifier.verifyAndCommitCandidate({
+            filePath: targetFilePath,
+            lineNumber: matchedLine.lineNumber,
+            originalCode: rawSnippet,
+            candidateCode: cleanedAiCode,
+          })
+        : true;
+      if (candidateOk) {
+        aiCode = cleanedAiCode;
       }
     }
 
-    const key = `${targetFilePath}:${rawSnippet.trim()}`;
-    if (seen.has(key)) continue;
+    if (aiCode === null && (f.ruleId === 'LINT-no-empty' || f.ruleId === 'LINT-@eslint/no-empty')) {
+      const emptyBlockEdit = buildEmptyBlockEdit(
+        params.diffFiles,
+        targetFilePath,
+        matchedLine.lineNumber,
+        rawSnippet
+      );
+      if (emptyBlockEdit) {
+        const candidateOk = tsVerifier
+          ? tsVerifier.verifyAndCommitCandidate({
+              filePath: targetFilePath,
+              lineNumber: matchedLine.lineNumber,
+              originalCode: emptyBlockEdit.originalCode,
+              candidateCode: emptyBlockEdit.suggestedCode,
+            })
+          : true;
+        if (candidateOk) {
+          effectiveOriginalCode = emptyBlockEdit.originalCode;
+          aiCode = emptyBlockEdit.suggestedCode;
+        }
+      }
+    }
+
+    if (aiCode === null && f.ruleId === 'BUG-UNSAFE-JSON-PARSE') {
+      const jsonCandidates = buildJsonParseCandidates(rawSnippet);
+      for (const candidate of jsonCandidates) {
+        if (tsVerifier) {
+          if (
+            tsVerifier.verifyAndCommitCandidate({
+              filePath: targetFilePath,
+              lineNumber: matchedLine.lineNumber,
+              originalCode: rawSnippet,
+              candidateCode: candidate,
+            })
+          ) {
+            aiCode = candidate;
+            break;
+          }
+        } else {
+          try {
+            validateGeneratedFileSyntax(targetFilePath, candidate);
+            aiCode = candidate;
+            break;
+          } catch {
+            // Try next fallback
+          }
+        }
+      }
+    }
+
+    if (aiCode === null && isTypeSafetyBypassFinding(f.ruleId, rawSnippet)) {
+      const candidates = [
+        ...buildTypeSafetyCandidates(rawSnippet, Boolean(tsVerifier)),
+        ...(tsVerifier
+          ? tsVerifier.synthesizeTypedParamCandidates({
+              filePath: targetFilePath,
+              lineNumber: matchedLine.lineNumber,
+              originalCode: rawSnippet,
+            })
+          : []),
+      ];
+      for (const candidate of candidates) {
+        if (candidate.trim() === rawSnippet.trim()) continue;
+        if (tsVerifier) {
+          if (
+            tsVerifier.verifyAndCommitCandidate({
+              filePath: targetFilePath,
+              lineNumber: matchedLine.lineNumber,
+              originalCode: rawSnippet,
+              candidateCode: candidate,
+            })
+          ) {
+            aiCode = candidate;
+            break;
+          }
+        } else if (isAnyIdentifierSafeInDiff(params.diffFiles, targetFilePath, matchedLine.lineNumber, rawSnippet)) {
+          try {
+            validateGeneratedFileSyntax(targetFilePath, candidate);
+            aiCode = candidate;
+            break;
+          } catch {
+            // Try next candidate or skip
+          }
+        }
+      }
+    }
+
+    if (aiCode === null || aiCode === undefined) continue;
+    if (aiCode.trim() && aiCode.trim() === effectiveOriginalCode.trim()) continue;
+
+    if (aiCode.trim() && effectiveOriginalCode === rawSnippet) {
+      const firstOrigLine = rawSnippet.split('\n')[0] || '';
+      const originalIndent = firstOrigLine.match(/^[\t ]*/)?.[0] || '';
+      const aiLines = aiCode.replace(/\r\n/g, '\n').split('\n');
+      const firstReplacementLine = aiLines[0] || '';
+      if (originalIndent && firstReplacementLine && !/^[\t ]/.test(firstReplacementLine)) {
+        aiCode = aiLines
+          .map((line) => (line.trim() && !/^[\t ]/.test(line) ? `${originalIndent}${line}` : line))
+          .join('\n');
+      }
+    }
+
     seen.add(key);
 
     results.push({
@@ -308,7 +1001,7 @@ export function generateCodeSuggestionsForFindings(params: {
       title: f.title,
       filePath: targetFilePath,
       lineNumber: matchedLine.lineNumber,
-      originalCode: rawSnippet,
+      originalCode: effectiveOriginalCode,
       suggestedCode: aiCode,
       explanation: f.recommendation || f.description,
     });
@@ -321,8 +1014,11 @@ function locateSuggestionLineIndex(
   lines: string[],
   sug: Pick<CodeSuggestionRecord, 'lineNumber' | 'originalCode'>
 ): number {
-  const targetLines = sug.originalCode.split('\n').map((line) => line.trim());
-  if (targetLines.length === 0 || targetLines.some((line) => !line)) return -1;
+  const targetLines = sug.originalCode
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.trim());
+  if (targetLines.length === 0 || targetLines.every((line) => !line)) return -1;
 
   const matchesAt = (start: number) =>
     start >= 0 &&
@@ -336,15 +1032,27 @@ function locateSuggestionLineIndex(
     return sug.lineNumber - 1;
   }
 
-  const matches = lines.flatMap((_line, index) => matchesAt(index) ? [index] : []);
-  return matches.length === 1 ? matches[0] : -1;
+  const matches = lines.flatMap((_line, index) => (matchesAt(index) ? [index] : []));
+  if (matches.length === 1) return matches[0];
+  if (matches.length > 1 && sug.lineNumber !== null && sug.lineNumber >= 1) {
+    const anchorIdx = sug.lineNumber - 1;
+    const ranked = matches
+      .map((idx) => ({ idx, dist: Math.abs(idx - anchorIdx) }))
+      .filter((item) => item.dist <= 15)
+      .sort((a, b) => a.dist - b.dist);
+    if (ranked.length === 1 || (ranked.length > 1 && ranked[0].dist < ranked[1].dist)) {
+      return ranked[0].idx;
+    }
+  }
+  return -1;
 }
 
 export function applySuggestionsToFileContent(
   fileContent: string,
   suggestions: CodeSuggestionRecord[]
 ): { updatedContent: string; appliedCount: number } {
-  const lines = fileContent.split('\n');
+  const normalizedContent = fileContent.replace(/\r\n/g, '\n');
+  const lines = normalizedContent.split('\n');
   let appliedCount = 0;
 
   // Apply bottom-up by lineNumber so earlier edits don't shift later line numbers
@@ -355,8 +1063,10 @@ export function applySuggestionsToFileContent(
   for (const sug of sorted) {
     const matchedIdx = locateSuggestionLineIndex(lines, sug);
     if (matchedIdx !== -1) {
-      const originalLineCount = sug.originalCode.split('\n').length;
-      const replacementLines = sug.suggestedCode === '' ? [] : sug.suggestedCode.split('\n');
+      const normalizedOrig = sug.originalCode.replace(/\r\n/g, '\n');
+      const normalizedSugg = sug.suggestedCode.replace(/\r\n/g, '\n');
+      const originalLineCount = normalizedOrig.split('\n').length;
+      const replacementLines = normalizedSugg === '' ? [] : normalizedSugg.split('\n');
       lines.splice(matchedIdx, originalLineCount, ...replacementLines);
       appliedCount += 1;
     }
@@ -509,7 +1219,8 @@ export async function loadFilePreviewWithSuggestions(params: {
     originalContent = df ? reconstructContentFromDiff(df) : '';
   }
 
-  const lines = originalContent.split('\n');
+  const normalizedOriginal = originalContent.replace(/\r\n/g, '\n');
+  const lines = normalizedOriginal.split('\n');
   const fileSuggestions = params.suggestions.filter((s) => s.filePath === params.filePath);
   const suggestionLineMap: Record<string, number> = {};
   for (const s of fileSuggestions) {
@@ -520,12 +1231,12 @@ export async function loadFilePreviewWithSuggestions(params: {
   }
 
   const activeSuggestions = fileSuggestions.filter((s) => s.status !== 'rejected');
-  const applied = applySuggestionsToFileContent(originalContent, activeSuggestions);
+  const applied = applySuggestionsToFileContent(normalizedOriginal, activeSuggestions);
 
   return {
     filePath: params.filePath,
     branch: targetBranch,
-    originalContent,
+    originalContent: normalizedOriginal,
     updatedContent: applied.updatedContent,
     appliedCount: applied.appliedCount,
     fromDiffFallback,
@@ -659,8 +1370,8 @@ function buildUnifiedPatchFromStrings(
   updatedContent: string,
   title = 'User edited code in Web VS Code'
 ): string {
-  const oldLines = originalContent.split('\n');
-  const newLines = updatedContent.split('\n');
+  const oldLines = originalContent.replace(/\r\n/g, '\n').split('\n');
+  const newLines = updatedContent.replace(/\r\n/g, '\n').split('\n');
   let start = 0;
   while (
     start < oldLines.length &&

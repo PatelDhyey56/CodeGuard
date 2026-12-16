@@ -12,12 +12,16 @@ import { extractMarkdownRules } from './markdownStandardParser.js';
 
 export const USER_REVIEW_MEMORY_FILE_NAME = 'review-activity-memory.md';
 
+const BLOCK_REVIEW_WORKFLOW_RULE =
+  '- Inspect both targeted single-line issues and full multi-line code blocks; whenever a real production fix requires changing a complete code block (such as try/catch error handling, catch(unknown) narrowing, async/await conversions, validation/early-return guards, or resource cleanup), provide the complete original codeSnippet block and full production-ready suggestedCode replacement block.';
+
 const REVIEW_WORKFLOW_INSTRUCTIONS = [
   '## Review Workflow and Local Checkers',
   '- After pulling or loading a repository, identify its dominant languages, framework, existing coding patterns, project structure, and language-specific linter configuration.',
   '- Run available repository-local checkers against changed source files before the AI review. Treat missing checkers as skipped, never as a clean result.',
   '- Then review the code with the user-selected Markdown standards and this personal memory; the AI should verify local checker findings and identify additional contextual issues.',
   "- Record explicit user approvals and rejections in this Markdown memory so future reviews can learn the user's accepted and rejected patterns.",
+  BLOCK_REVIEW_WORKFLOW_RULE,
   '- Complete the review only after both local checks and the AI standards-based review have run.',
 ].join('\n');
 
@@ -317,8 +321,14 @@ function summarizePreferences(
 export function ensureUserReviewMemoryStandard(userId: string): CodingStandardRecord {
   const existing = getUserReviewMemoryStandard(userId);
   if (existing) {
-    if (existing.content.includes('## Review Workflow and Local Checkers')) return existing;
-    const content = `${existing.content.trim()}\n\n${REVIEW_WORKFLOW_INSTRUCTIONS}\n`;
+    const hasWorkflowHeader = existing.content.includes('## Review Workflow and Local Checkers');
+    const hasBlockRule = existing.content.includes('full multi-line code blocks');
+    if (hasWorkflowHeader && hasBlockRule) return existing;
+
+    const workflowSectionRegex = /## Review Workflow and Local Checkers[\s\S]*?(?=\n## |\n<!--|$)/;
+    const content = hasWorkflowHeader
+      ? existing.content.replace(workflowSectionRegex, REVIEW_WORKFLOW_INSTRUCTIONS)
+      : `${existing.content.trim()}\n\n${REVIEW_WORKFLOW_INSTRUCTIONS}\n`;
     const extracted = extractMarkdownRules(content, 'general', existing.title);
     return updateCodingStandard(existing.id, {
       content,

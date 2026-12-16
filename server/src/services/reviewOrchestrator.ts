@@ -72,7 +72,8 @@ function persistReviewFindingsAndSuggestions(
   repositoryId: string,
   findingsToStore: AnalyzedFindingInput[],
   analyzedFindings: AnalyzedFinding[],
-  diffFiles: DiffFile[]
+  diffFiles: DiffFile[],
+  projectRoot?: string
 ): void {
   resetCodeReviewResults(reviewId);
   const insertedFindings = insertFindings(reviewId, repositoryId, findingsToStore);
@@ -91,6 +92,7 @@ function persistReviewFindingsAndSuggestions(
     findings: insertedFindings,
     diffFiles,
     aiSuggestedCodeByFindingKey,
+    projectRoot,
   });
   if (generatedSuggestions.length > 0) {
     insertCodeSuggestions(reviewId, repositoryId, generatedSuggestions);
@@ -453,7 +455,8 @@ export async function runRepositoryReview(
       repo.id,
       finalized.findingsToStore,
       analysis.findings,
-      comparison.files
+      comparison.files,
+      repo.provider === 'local' ? repo.url : undefined
     );
 
     const durationMs = Date.now() - startedAt;
@@ -755,7 +758,8 @@ export async function runBranchComparisonReview(
       repo.id,
       finalized.findingsToStore,
       analysis.findings,
-      comparison.files
+      comparison.files,
+      repo.provider === 'local' ? repo.url : undefined
     );
 
     const durationMs = Date.now() - startedAt;

@@ -105,7 +105,7 @@ const DIFF_RULES: DiffRule[] = [
     productionImpact: 'Attackers can read, corrupt, or delete entire production database tables via crafted inputs.',
     recommendation: 'Use parameterized prepared statements or ORM query bindings instead of template interpolation.',
     matchOn: 'add',
-    pattern: /((SELECT|INSERT|UPDATE|DELETE)\b[^;\n]*(\$\{[^}]+\}|'\s*\+\s*[a-zA-Z_$]|\+\s*[a-zA-Z_$][a-zA-Z0-9_.]*\s*\+\s*')|f["']\s*(SELECT|INSERT|UPDATE|DELETE)\b[^"']*\{[^}]+\})/i,
+    pattern: /((?:SELECT\s+(?:\*|[a-zA-Z0-9_.,\s`"[\]]+)\s+FROM|INSERT\s+INTO|UPDATE\s+[a-zA-Z0-9_."`[\]]+\s+SET|DELETE\s+FROM)\b[^;\n]*(?:\$\{[^}]+\}|'\s*\+\s*[a-zA-Z_$]|\+\s*[a-zA-Z_$][a-zA-Z0-9_.]*\s*\+\s*')|f["']\s*(?:SELECT\s+.+?\s+FROM|INSERT\s+INTO|UPDATE\s+\S+\s+SET|DELETE\s+FROM)\b[^"']*\{[^}]+\})/i,
     skipTestFiles: true,
   },
   {
@@ -328,6 +328,74 @@ const DIFF_RULES: DiffRule[] = [
   },
 ];
 
+function updateBlockCommentState(
+  lineContent: string,
+  currentlyInBlockComment: boolean
+): { lineIsCommentOnly: boolean; nextInBlockComment: boolean } {
+  let inComment = currentlyInBlockComment;
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let hasCodeChars = false;
+
+  for (let i = 0; i < lineContent.length; i++) {
+    const ch = lineContent[i];
+    const next = i + 1 < lineContent.length ? lineContent[i + 1] : '';
+
+    if (inComment) {
+      if (ch === '*' && next === '/') {
+        inComment = false;
+        i += 1;
+      }
+      continue;
+    }
+
+    if (inSingle || inDouble || inTemplate) {
+      hasCodeChars = true;
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (inSingle && ch === "'") inSingle = false;
+      else if (inDouble && ch === '"') inDouble = false;
+      else if (inTemplate && ch === '`') inTemplate = false;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      break;
+    }
+    if (ch === '/' && next === '*') {
+      inComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '#') {
+      if (!/^#(?:include|define|if|ifdef|ifndef|else|elif|endif|pragma)\b/.test(lineContent.slice(i))) {
+        break;
+      }
+    }
+
+    if (ch === "'") {
+      inSingle = true;
+      hasCodeChars = true;
+    } else if (ch === '"') {
+      inDouble = true;
+      hasCodeChars = true;
+    } else if (ch === '`') {
+      inTemplate = true;
+      hasCodeChars = true;
+    } else if (!/\s/.test(ch)) {
+      hasCodeChars = true;
+    }
+  }
+
+  return {
+    lineIsCommentOnly: !hasCodeChars,
+    nextInBlockComment: inComment,
+  };
+}
+
 function analyzeDiffStatics(comparison: CommitComparisonData): AnalyzedFinding[] {
   const findings: AnalyzedFinding[] = [];
   const seenKeys = new Set<string>();
@@ -375,16 +443,65 @@ function analyzeDiffStatics(comparison: CommitComparisonData): AnalyzedFinding[]
       });
     }
 
+    const addedLinesInFile = file.hunks.flatMap((h) =>
+      h.lines.filter((l) => l.type === 'add').map((l) => l.content)
+    );
+
     for (const hunk of file.hunks) {
+      const addedLinesInHunk = hunk.lines
+        .filter((l) => l.type === 'add')
+        .map((l) => l.content);
+      let inAddBlockComment = false;
+      let inDelBlockComment = false;
+
       for (const line of hunk.lines) {
-        if (line.type === 'context') continue;
+        if (line.type === 'context') {
+          const state = updateBlockCommentState(line.content, inAddBlockComment);
+          inAddBlockComment = state.nextInBlockComment;
+          inDelBlockComment = state.nextInBlockComment;
+          continue;
+        }
+        const commentState = updateBlockCommentState(
+          line.content,
+          line.type === 'add' ? inAddBlockComment : inDelBlockComment
+        );
+        if (line.type === 'add') {
+          inAddBlockComment = commentState.nextInBlockComment;
+        } else {
+          inDelBlockComment = commentState.nextInBlockComment;
+        }
+        const isCommentLine =
+          commentState.lineIsCommentOnly ||
+          /^\s*(?:\/\/|\/\*|\*|\#(?!include|define))/.test(line.content);
 
         for (const rule of DIFF_RULES) {
           if (rule.matchOn !== line.type) continue;
           if (rule.skipTestFiles && isTestFile) continue;
           if (rule.fileFilter && !rule.fileFilter.test(file.filename)) continue;
+          if (isCommentLine && rule.id !== 'SEC-SECRET-KEY') continue;
 
-          if (rule.pattern.test(line.content)) {
+          const match = line.content.match(rule.pattern);
+          if (match) {
+            // Skip "removed" warnings when the same guard/handler/env key is still present on an added line (modified, not removed)
+            if (rule.id === 'PROD-AUTH-REMOVED') {
+              const token = match[1];
+              if (token && addedLinesInFile.some((addLine) => addLine.includes(token))) {
+                continue;
+              }
+            } else if (rule.id === 'REL-ERROR-HANDLER-REMOVED') {
+              if (addedLinesInHunk.some((addLine) => rule.pattern.test(addLine))) {
+                continue;
+              }
+            } else if (rule.id === 'PROD-ENV-REMOVED') {
+              const rawToken = match[1] || '';
+              const envKey = rawToken.endsWith('=')
+                ? rawToken
+                : rawToken;
+              if (envKey && addedLinesInFile.some((addLine) => addLine.includes(envKey))) {
+                continue;
+              }
+            }
+
             const lineNum = line.type === 'add' ? line.newLineNumber : line.oldLineNumber;
             const dedupeKey = `${rule.id}:${file.filename}:${lineNum ?? 0}`;
             if (seenKeys.has(dedupeKey)) continue;
@@ -664,7 +781,7 @@ export function detectMajorProductionChanges(
   return majorChanges.sort((a, b) => rank[a.impactLevel] - rank[b.impactLevel]);
 }
 
-function formatCompactDiffForPrompt(files: DiffFile[], maxChars = 22000): string {
+function formatCompactDiffForPrompt(files: DiffFile[], maxChars = 32000): string {
   const chunks: string[] = [];
   let total = 0;
 
@@ -992,7 +1109,7 @@ async function invokeSingleProviderCall(params: {
       },
       body: JSON.stringify({
         model,
-        max_tokens: 2048,
+        max_tokens: 4096,
         temperature,
         system: systemPrompt,
         messages: [{ role: 'user', content: userPrompt }],
@@ -1168,6 +1285,239 @@ export async function invokeLlmPrompt(params: {
   return '';
 }
 
+function normalizeDiffFilePath(filePath: string): string {
+  return filePath.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function matchMultiLineBlockInDiff(
+  snippet: string,
+  matchedFile: DiffFile,
+  preferredLineNumber: number | null
+): { lineNumber: number } | null {
+  const snippetLines = snippet
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.trim());
+  while (snippetLines.length > 0 && snippetLines[0] === '') snippetLines.shift();
+  while (snippetLines.length > 0 && snippetLines[snippetLines.length - 1] === '') snippetLines.pop();
+  if (snippetLines.length <= 1) return null;
+
+  const candidates: Array<{ lineNumber: number; dist: number }> = [];
+  for (const hunk of matchedFile.hunks) {
+    const currentLines = hunk.lines.filter((line) => line.type !== 'del');
+    for (let start = 0; start <= currentLines.length - snippetLines.length; start++) {
+      const windowSlice = currentLines.slice(start, start + snippetLines.length);
+      const matchesAll = windowSlice.every(
+        (line, offset) => line.content.trim() === snippetLines[offset]
+      );
+      if (!matchesAll) continue;
+      if (!windowSlice.some((line) => line.type === 'add')) continue;
+      const startLineNum = windowSlice[0].newLineNumber;
+      if (startLineNum === null) continue;
+      candidates.push({
+        lineNumber: startLineNum,
+        dist: preferredLineNumber !== null ? Math.abs(startLineNum - preferredLineNumber) : 0,
+      });
+    }
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => a.dist - b.dist);
+  return { lineNumber: candidates[0].lineNumber };
+}
+
+function snippetMatchesLine(snippet: string, lineContent: string): boolean {
+  const s = snippet.trim();
+  const l = lineContent.trim();
+  if (!s || !l) return false;
+  if (s === l) return true;
+  if (s.length >= 6 && (l.includes(s) || s.includes(l))) return true;
+  return false;
+}
+
+export function filterAiFindingsToComparisonDiff(
+  findings: AnalyzedFinding[],
+  comparison: CommitComparisonData
+): AnalyzedFinding[] {
+  if (comparison.files.length === 0) return [];
+
+  const fileByPath = new Map<string, DiffFile>();
+  for (const file of comparison.files) {
+    fileByPath.set(normalizeDiffFilePath(file.filename), file);
+  }
+
+  const scoped: AnalyzedFinding[] = [];
+  for (const finding of findings) {
+    const normPath = normalizeDiffFilePath(finding.filePath);
+    const matchedFile =
+      fileByPath.get(normPath) ||
+      comparison.files.find(
+        (f) => normalizeDiffFilePath(f.filename).toLowerCase() === normPath.toLowerCase()
+      );
+    if (!matchedFile) continue;
+
+    if (matchedFile.hunks.length === 0) {
+      if (matchedFile.status === 'added' || matchedFile.status === 'removed') {
+        scoped.push({ ...finding, filePath: matchedFile.filename });
+      }
+      continue;
+    }
+
+    const changedLines: Array<{ lineNumber: number; content: string }> = [];
+    const changedLineNumbers = new Set<number>();
+    const contextLines: string[] = [];
+
+    for (const hunk of matchedFile.hunks) {
+      for (const line of hunk.lines) {
+        if (line.type === 'add' && line.newLineNumber !== null) {
+          changedLines.push({ lineNumber: line.newLineNumber, content: line.content });
+          changedLineNumbers.add(line.newLineNumber);
+        } else if (line.type === 'del' && line.oldLineNumber !== null) {
+          changedLines.push({ lineNumber: line.oldLineNumber, content: line.content });
+          changedLineNumbers.add(line.oldLineNumber);
+        } else if (line.type === 'context') {
+          contextLines.push(line.content);
+        }
+      }
+    }
+
+    if (changedLines.length === 0) continue;
+
+    const snippet = (finding.codeSnippet || '').trim();
+    const cleanedSuggested =
+      finding.suggestedCode &&
+      finding.suggestedCode.trim() &&
+      finding.suggestedCode.trim() !== snippet &&
+      !/\b(?:Fix|TODO)\s*\([A-Z0-9_-]+\)/i.test(finding.suggestedCode)
+        ? finding.suggestedCode
+        : null;
+
+    if (finding.lineNumber !== null && changedLineNumbers.has(finding.lineNumber)) {
+      if (snippet) {
+        const blockMatch = matchMultiLineBlockInDiff(snippet, matchedFile, finding.lineNumber);
+        if (blockMatch) {
+          scoped.push({
+            ...finding,
+            filePath: matchedFile.filename,
+            lineNumber: blockMatch.lineNumber,
+            suggestedCode: cleanedSuggested,
+          });
+          continue;
+        }
+        const linesAtNumber = changedLines.filter((cl) => cl.lineNumber === finding.lineNumber);
+        if (linesAtNumber.some((cl) => snippetMatchesLine(snippet, cl.content))) {
+          scoped.push({ ...finding, filePath: matchedFile.filename, suggestedCode: cleanedSuggested });
+          continue;
+        }
+        const matchedChangedLine = changedLines.find((cl) => snippetMatchesLine(snippet, cl.content));
+        if (matchedChangedLine) {
+          scoped.push({
+            ...finding,
+            filePath: matchedFile.filename,
+            lineNumber: matchedChangedLine.lineNumber,
+            suggestedCode: cleanedSuggested,
+          });
+        }
+        // Reject hallucinated snippets that do not match any changed line in this file
+        continue;
+      }
+      scoped.push({ ...finding, filePath: matchedFile.filename, suggestedCode: cleanedSuggested });
+      continue;
+    }
+
+    // If lineNumber was omitted or drifted, accept only if codeSnippet matches an actual changed line or contiguous multi-line block
+    if (snippet) {
+      const blockMatch = matchMultiLineBlockInDiff(snippet, matchedFile, finding.lineNumber);
+      if (blockMatch) {
+        scoped.push({
+          ...finding,
+          filePath: matchedFile.filename,
+          lineNumber: blockMatch.lineNumber,
+          suggestedCode: cleanedSuggested,
+        });
+        continue;
+      }
+      const matchedChangedLine = changedLines.find((cl) => snippetMatchesLine(snippet, cl.content));
+      if (matchedChangedLine) {
+        scoped.push({
+          ...finding,
+          filePath: matchedFile.filename,
+          lineNumber: matchedChangedLine.lineNumber,
+          suggestedCode: cleanedSuggested,
+        });
+      }
+    }
+  }
+
+  return scoped;
+}
+
+function buildPreDetectedFindingsContextBlock(
+  files: DiffFile[],
+  preDetectedFindings: AnalyzedFinding[],
+  maxChars = 16000
+): string {
+  if (preDetectedFindings.length === 0) return '';
+
+  const fileByPath = new Map<string, DiffFile>();
+  for (const file of files) {
+    fileByPath.set(normalizeDiffFilePath(file.filename), file);
+  }
+
+  const entries: string[] = [];
+  let used = 0;
+
+  for (const f of preDetectedFindings.slice(0, 40)) {
+    const normPath = normalizeDiffFilePath(f.filePath);
+    const diffFile =
+      fileByPath.get(normPath) ||
+      files.find((df) => normalizeDiffFilePath(df.filename).toLowerCase() === normPath.toLowerCase());
+    if (!diffFile) continue;
+
+    let contextLinesText = '';
+    if (diffFile.hunks.length > 0) {
+      const targetLineNum = f.lineNumber;
+      for (const hunk of diffFile.hunks) {
+        const idx = hunk.lines.findIndex(
+          (l) =>
+            (l.type === 'add' && l.newLineNumber === targetLineNum) ||
+            (l.type === 'del' && l.oldLineNumber === targetLineNum) ||
+            (f.codeSnippet && l.type !== 'del' && l.content.trim() === f.codeSnippet.trim())
+        );
+        if (idx !== -1) {
+          const start = Math.max(0, idx - 4);
+          const end = Math.min(hunk.lines.length, idx + 22);
+          contextLinesText = hunk.lines
+            .slice(start, end)
+            .map((l) => {
+              const ln = l.newLineNumber ?? l.oldLineNumber ?? '?';
+              const prefix = l.type === 'add' ? '+' : l.type === 'del' ? '-' : ' ';
+              return `    ${ln} ${prefix} ${l.content}`;
+            })
+            .join('\n');
+          break;
+        }
+      }
+    }
+
+    const entry = [
+      `- [${f.ruleId}] filePath="${diffFile.filename}" lineNumber=${f.lineNumber ?? 'null'} category="${f.category}" — ${f.title}`,
+      f.codeSnippet ? `  codeSnippet: ${f.codeSnippet}` : '',
+      contextLinesText ? `  Context:\n${contextLinesText}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    if (used + entry.length > maxChars) break;
+    entries.push(entry);
+    used += entry.length;
+  }
+
+  return entries.join('\n');
+}
+
+const SCOPE_PROMPT_DIRECTIVE =
+  'CRITICAL SCOPE RULE: Only report issues directly present in or introduced by the changed (+) or removed (-) lines of the diff below. NEVER report pre-existing issues on unchanged context lines or untouched files from Repository Agent Context. If only 1 or 2 lines changed, report only genuine issues on those changed lines—do not pad findings.';
+
 async function runLlmAnalysis(
   comparison: CommitComparisonData,
   provider: AiProviderType,
@@ -1177,7 +1527,8 @@ async function runLlmAnalysis(
   standardsPromptText = '',
   repositoryContext = '',
   localLintContext = '',
-  personalReviewMemory = ''
+  personalReviewMemory = '',
+  preDetectedFindings: AnalyzedFinding[] = []
 ): Promise<{
   summary: string;
   riskAdjustment: number;
@@ -1193,8 +1544,8 @@ async function runLlmAnalysis(
     : '';
 
   const systemPrompt = isBranchDiff
-    ? `You are a Principal Production Reliability & Application Security Engineer. Analyze the git branch-to-branch diff comparing the base branch (typically production/main) against the target branch. Identify genuine production-breaking changes, major architectural/schema/config/dependency risks, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks that could affect production if merged/deployed.${standardsDirective} Never add Fix (RULE-ID), TODO(RULE-ID), review labels, or explanatory comments to suggestedCode. Only provide suggestedCode when it is a complete, syntactically valid, context-correct replacement for the exact codeSnippet; preserve the language, scope, types, imports, and existing APIs, and do not introduce undeclared names or dependencies. Do not add await unless the containing function is async. If a safe replacement cannot be determined from the diff and repository context, return suggestedCode:null. Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-4 sentence assessment of production risks and applicable coding-standard violations","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title; include the standard title when reporting a standards violation","description":"what changed, which standard/rule it violates, and why","productionImpact":"production impact, or explain the concrete code-quality impact for a standards-only violation","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"exact offending source line","suggestedCode":"exact replacement code for that line, or null when uncertain"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual production risk.`
-    : `You are a Principal Production Reliability & Application Security Engineer. Analyze the git commit diff comparing the latest commit against its parent commit. Identify genuine production-breaking changes, bugs, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks.${standardsDirective} Never add Fix (RULE-ID), TODO(RULE-ID), review labels, or explanatory comments to suggestedCode. Only provide suggestedCode when it is a complete, syntactically valid, context-correct replacement for the exact codeSnippet; preserve the language, scope, types, imports, and existing APIs, and do not introduce undeclared names or dependencies. Do not add await unless the containing function is async. If a safe replacement cannot be determined from the diff and repository context, return suggestedCode:null. Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-3 sentence assessment of production risks and applicable coding-standard violations","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title; include the standard title when reporting a standards violation","description":"what changed, which standard/rule it violates, and why","productionImpact":"production impact, or explain the concrete code-quality impact for a standards-only violation","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"exact offending source line","suggestedCode":"exact replacement code for that line, or null when uncertain"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual production risk.`;
+    ? `You are a Principal Production Reliability & Application Security Engineer. Analyze the git branch-to-branch diff comparing the base branch (typically production/main) against the target branch. Identify genuine production-breaking changes, major architectural/schema/config/dependency risks, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks that could affect production if merged/deployed.${standardsDirective} ${SCOPE_PROMPT_DIRECTIVE} Always evaluate both exact 1-line fixes AND complete multi-line code-block fixes whenever a real production fix requires updating an entire block (such as try/catch error handling, catch (e: unknown) narrowing, async/await flows, validation guards, or cleanup blocks). Never add Fix (RULE-ID), TODO(RULE-ID), review labels, or explanatory comments to suggestedCode. Only provide suggestedCode when it is a complete, syntactically valid, context-correct replacement for the exact codeSnippet; preserve the language, scope, types, imports, and existing APIs, and do not introduce undeclared names or dependencies. Do not add await unless the containing function is async. If a safe replacement cannot be determined from the diff and repository context, return suggestedCode:null. Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-4 sentence assessment of production risks and applicable coding-standard violations","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title; include the standard title when reporting a standards violation","description":"what changed, which standard/rule it violates, and why","productionImpact":"production impact, or explain the concrete code-quality impact for a standards-only violation","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"exact offending source line or contiguous multi-line block","suggestedCode":"exact 1-line or full multi-line replacement block matching real production code, or null when uncertain"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual production risk.`
+    : `You are a Principal Production Reliability & Application Security Engineer. Analyze the git commit diff comparing the latest commit against its parent commit. Identify genuine production-breaking changes, bugs, security vulnerabilities, data loss risks, concurrency issues, or serious performance bottlenecks.${standardsDirective} ${SCOPE_PROMPT_DIRECTIVE} Always evaluate both exact 1-line fixes AND complete multi-line code-block fixes whenever a real production fix requires updating an entire block (such as try/catch error handling, catch (e: unknown) narrowing, async/await flows, validation guards, or cleanup blocks). Never add Fix (RULE-ID), TODO(RULE-ID), review labels, or explanatory comments to suggestedCode. Only provide suggestedCode when it is a complete, syntactically valid, context-correct replacement for the exact codeSnippet; preserve the language, scope, types, imports, and existing APIs, and do not introduce undeclared names or dependencies. Do not add await unless the containing function is async. If a safe replacement cannot be determined from the diff and repository context, return suggestedCode:null. Return STRICT JSON only (no markdown fences) matching: {"summary":"concise 2-3 sentence assessment of production risks and applicable coding-standard violations","riskAdjustment":0,"findings":[{"severity":"critical|high|medium|low","category":"production_breaking|security|performance|bug_logic|database|reliability|config_secrets|code_quality","title":"short title; include the standard title when reporting a standards violation","description":"what changed, which standard/rule it violates, and why","productionImpact":"production impact, or explain the concrete code-quality impact for a standards-only violation","recommendation":"specific fix","filePath":"path","lineNumber":12,"codeSnippet":"exact offending source line or contiguous multi-line block","suggestedCode":"exact 1-line or full multi-line replacement block matching real production code, or null when uncertain"}]}. riskAdjustment is an integer from -10 to +20 reflecting contextual production risk.`;
 
   const standardsBlock = standardsPromptText
     ? `\nUser-Selected Coding Standards (.md) — REQUIRED FOR THIS REVIEW:\n${standardsPromptText}\nEnd of selected coding standards.\n`
@@ -1209,6 +1560,14 @@ async function runLlmAnalysis(
     ? `\nPersonal Review Memory (learn from prior user decisions; do not repeat rejected code replacements unless the new approach materially addresses the rejection):\n${personalReviewMemory.slice(0, 8000)}\n`
     : '';
 
+  const preDetectedContext = buildPreDetectedFindingsContextBlock(
+    comparison.files,
+    preDetectedFindings
+  );
+  const preDetectedBlock = preDetectedContext
+    ? `\nDetected Findings Requiring Exact Code Fixes (inspect the exact line and Context shown below; include an entry with matching filePath, lineNumber, category, exact single-line OR full multi-line codeSnippet block, and a complete production-ready suggestedCode replacement—if a 1-line fix is unsafe or incomplete, provide the full multi-line block replacement; for QUAL-TS-ANY-BYPASS (: any / as any / @ts-ignore), prefer : unknown, as unknown, @ts-expect-error, catch narrowing, or an inline structural interface matching how parameters are used in Context instead of returning null; only return suggestedCode:null if no safe fix can be inferred; NEVER guess code for lines you cannot see):\n${preDetectedContext}\n`
+    : '';
+
   const userPrompt = isBranchDiff
     ? `Branch Comparison: ${comparison.baseBranch} -> ${comparison.targetBranch}
 Commits Ahead: ${comparison.commitsCount ?? comparison.commits?.length ?? 0}
@@ -1221,7 +1580,7 @@ ${
         .join('\n')}`
     : ''
 }
-${standardsBlock}${localLintBlock}${personalMemoryBlock}${repositoryContextBlock}
+${standardsBlock}${localLintBlock}${preDetectedBlock}${personalMemoryBlock}${repositoryContextBlock}
 Diff:
 ${diffText}`
     : `Commit: ${comparison.commitSha} (Parent: ${
@@ -1231,7 +1590,7 @@ Branch: ${comparison.branch}
 Author: ${comparison.commitAuthor}
 Message: ${comparison.commitMessage}
 Stats: ${comparison.files.length} files changed (+${comparison.totalAdditions}/-${comparison.totalDeletions})
-${standardsBlock}${localLintBlock}${personalMemoryBlock}${repositoryContextBlock}
+${standardsBlock}${localLintBlock}${preDetectedBlock}${personalMemoryBlock}${repositoryContextBlock}
 Diff:
 ${diffText}`;
 
@@ -1255,7 +1614,7 @@ ${diffText}`;
     .trim();
 
   const parsed = JSON.parse(cleaned) as LlmJsonOutput;
-  const aiFindings: AnalyzedFinding[] = (parsed.findings || []).map((f, idx) => ({
+  const rawAiFindings: AnalyzedFinding[] = (parsed.findings || []).map((f, idx) => ({
     severity: normalizeSeverity(
       f.severity,
       `${f.title || ''} ${f.description || ''} ${f.productionImpact || ''}`,
@@ -1267,13 +1626,14 @@ ${diffText}`;
     productionImpact:
       f.productionImpact || 'May cause unexpected failures or instability in production.',
     recommendation: f.recommendation || 'Review the highlighted diff carefully before deploying.',
-    filePath: f.filePath || comparison.files[0]?.filename || 'unknown',
+    filePath: f.filePath || '',
     lineNumber: typeof f.lineNumber === 'number' ? f.lineNumber : null,
     codeSnippet: f.codeSnippet || null,
     ruleId: `AI-${normalizeCategory(f.category).toUpperCase()}`,
     source: 'ai_llm',
     suggestedCode: typeof f.suggestedCode === 'string' && f.suggestedCode.trim() ? f.suggestedCode : null,
   }));
+  const aiFindings = filterAiFindingsToComparisonDiff(rawAiFindings, comparison);
 
   const rawAdj =
     typeof parsed.riskAdjustment === 'number' && Number.isFinite(parsed.riskAdjustment)
@@ -1458,6 +1818,94 @@ export function calculateProductionRiskScore(input: {
   };
 }
 
+const SEVERITY_PRIORITY: Record<SeverityLevel, number> = {
+  critical: 1,
+  high: 2,
+  medium: 3,
+  low: 4,
+};
+
+function inferFindingTopicKey(finding: AnalyzedFinding): string | null {
+  const text = `${finding.ruleId} ${finding.title} ${finding.description}`.toLowerCase();
+  if (
+    /(ts-any-bypass|forbidden pattern "(?:as |:\s*)?any"|no-explicit-any|\bany\b.*type safety)/i.test(text) ||
+    (finding.codeSnippet && /(@ts-ignore|@ts-nocheck|:\s*any\b|\bas\s+any\b)/.test(finding.codeSnippet) && /\b(any|type safety|ts-ignore)\b/i.test(text))
+  ) {
+    return 'ts-any';
+  }
+  if (/(debug statement|console\.log|pdb\.set_trace|\bdebugger\b)/i.test(text)) {
+    return 'debug-log';
+  }
+  if (/process\.env|prod-env-removed/i.test(text)) {
+    return 'process-env';
+  }
+  if (/\beval\(|sec-rce-eval|new function/i.test(text)) {
+    return 'eval-rce';
+  }
+  if (/json\.parse|unsafe-json-parse/i.test(text)) {
+    return 'json-parse';
+  }
+  if (/ignoreexpiration|cors-wildcard/i.test(text)) {
+    return 'cors-jwt';
+  }
+  if (/sql\s*injection|sec-sql-injection/i.test(text)) {
+    return 'sql-injection';
+  }
+  if (/relative parent import|relative import/i.test(text)) {
+    return 'relative-import';
+  }
+  if (/line length exceeds/i.test(text)) {
+    return 'line-length';
+  }
+  if (/forbidden pattern "var"|\bvar\b.*hoisting/i.test(text)) {
+    return 'no-var';
+  }
+  if (/settimeout/i.test(text)) {
+    return 'set-timeout';
+  }
+  if (/no-unused-vars|unused variable/i.test(text)) {
+    return 'unused-vars';
+  }
+  return null;
+}
+
+function appendUniqueFindings(
+  target: AnalyzedFinding[],
+  incoming: AnalyzedFinding[],
+  byCategorySig: Map<string, AnalyzedFinding>,
+  byTopicSig: Map<string, AnalyzedFinding>
+): void {
+  for (const f of incoming) {
+    const normPath = normalizeDiffFilePath(f.filePath);
+    const catSig = `${normPath}:${f.lineNumber ?? 0}:${f.category}`;
+    const topic = inferFindingTopicKey(f);
+    const topicSig = topic ? `${normPath}:${f.lineNumber ?? 0}:topic:${topic}` : null;
+
+    const existing = byCategorySig.get(catSig) || (topicSig ? byTopicSig.get(topicSig) : undefined);
+    if (!existing) {
+      target.push(f);
+      byCategorySig.set(catSig, f);
+      if (topicSig) byTopicSig.set(topicSig, f);
+    } else {
+      if (f.suggestedCode && !existing.suggestedCode) {
+        const snippetCompatible =
+          !existing.codeSnippet ||
+          !f.codeSnippet ||
+          snippetMatchesLine(f.codeSnippet, existing.codeSnippet);
+        if (
+          snippetCompatible &&
+          f.suggestedCode.trim() !== (existing.codeSnippet || '').trim()
+        ) {
+          existing.suggestedCode = f.suggestedCode;
+        }
+      }
+      if (SEVERITY_PRIORITY[f.severity] < SEVERITY_PRIORITY[existing.severity]) {
+        existing.severity = f.severity;
+      }
+    }
+  }
+}
+
 export async function analyzeCommitComparison(
   comparison: CommitComparisonData,
   options?: {
@@ -1492,7 +1940,12 @@ export async function analyzeCommitComparison(
   const staticFindings = analyzeDiffStatics(comparison);
   const mdFindings = evaluateMarkdownStandardsOnComparison(comparison, activeStandards);
   const localLintFindings = options?.localLintFindings || [];
-  let mergedFindings: AnalyzedFinding[] = [...staticFindings, ...mdFindings, ...localLintFindings];
+  let mergedFindings: AnalyzedFinding[] = [];
+  const existingByCatSig = new Map<string, AnalyzedFinding>();
+  const existingByTopicSig = new Map<string, AnalyzedFinding>();
+  appendUniqueFindings(mergedFindings, staticFindings, existingByCatSig, existingByTopicSig);
+  appendUniqueFindings(mergedFindings, mdFindings, existingByCatSig, existingByTopicSig);
+  appendUniqueFindings(mergedFindings, localLintFindings, existingByCatSig, existingByTopicSig);
   let engineUsed: AiProviderType = options?.requireUserAiKey ? aiAgent.provider : 'builtin';
   let aiSummary = '';
   let aiAdjustment = 0;
@@ -1509,25 +1962,14 @@ export async function analyzeCommitComparison(
         standardsPromptText,
         options?.repositoryContext || '',
         options?.localLintContext || '',
-        options?.personalReviewMemory || ''
+        options?.personalReviewMemory || '',
+        mergedFindings
       );
       if (llmResult) {
         engineUsed = effectiveProvider;
         aiSummary = llmResult.summary;
         aiAdjustment = llmResult.riskAdjustment;
-        const existingBySig = new Map(
-          mergedFindings.map((f) => [`${f.filePath}:${f.lineNumber ?? 0}:${f.category}`, f])
-        );
-        for (const af of llmResult.findings) {
-          const sig = `${af.filePath}:${af.lineNumber ?? 0}:${af.category}`;
-          const existing = existingBySig.get(sig);
-          if (!existing) {
-            mergedFindings.push(af);
-            existingBySig.set(sig, af);
-          } else if (af.suggestedCode && !existing.suggestedCode) {
-            existing.suggestedCode = af.suggestedCode;
-          }
-        }
+        appendUniqueFindings(mergedFindings, llmResult.findings, existingByCatSig, existingByTopicSig);
       }
     } catch (err) {
       if (options?.requireUserAiKey) {

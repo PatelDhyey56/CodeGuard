@@ -785,7 +785,9 @@ export function BranchCompareView({
                   }`}
                 >
                   <Code2 className="w-3.5 h-3.5" />
-                  Web VS Code Fixes ({result.suggestions?.length ?? 0})
+                  {result.findings.length > (result.suggestions?.length ?? 0)
+                    ? `Web VS Code (${result.suggestions?.length ?? 0} fixes / ${result.findings.length} issues)`
+                    : `Web VS Code Fixes (${result.suggestions?.length ?? 0})`}
                 </button>
               )}
               <button
@@ -907,6 +909,15 @@ export function BranchCompareView({
                 setResult((prev) => (prev ? { ...prev, suggestions: updated } : prev));
               }}
               onCommitted={() => {
+                api
+                  .getReviewDetail(result.id)
+                  .then((res) => {
+                    setResult(res.review);
+                    if (!hasPendingReviewFixes(res.review)) {
+                      setActiveSubTab('findings');
+                    }
+                  })
+                  .catch(() => {});
                 onRefresh();
               }}
             />

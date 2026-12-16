@@ -10,14 +10,17 @@ import {
   listCodeSuggestionsByReview,
   markCodeSuggestionsCommitted,
   updateCodeSuggestion,
+  updateRepository,
   upsertAutoSavedGitCredential,
 } from '../db/database.js';
 import { verifyGitAccountToken } from '../services/gitProvider.js';
+import { collectFolderTextFiles } from '../services/localFolderProvider.js';
 import { AuthenticatedRequest } from '../middleware/auth.js';
 import {
   buildUpdatedCodeBundle,
   commitApprovedSuggestions,
   generateCodeSuggestionsForFindings,
+  getSafeBuiltInReplacement,
   loadFilePreviewWithSuggestions,
 } from '../services/codeSuggestionEngine.js';
 import { solveIssuesFromApprovedSuggestions } from '../services/issueLifecycle.js';
@@ -185,20 +188,60 @@ router.post('/:id/rerun', async (req: Request, res: Response) => {
   }
 });
 
-function ensureSuggestionsForReview(detail: CodeReviewDetailDto) {
-  const existing =
+function ensureSuggestionsForReview(detail: CodeReviewDetailDto, repo?: RepositoryRecord) {
+  let existing =
     detail.suggestions && detail.suggestions.length > 0
       ? detail.suggestions
       : listCodeSuggestionsByReview(detail.id);
-  if (existing.length > 0 || detail.status !== 'completed' || detail.findings.length === 0) {
+  if (detail.status !== 'completed' || detail.findings.length === 0) {
     return existing;
   }
-  const generated = generateCodeSuggestionsForFindings({
-    findings: detail.findings,
-    diffFiles: detail.diffFiles,
+
+  // Heal stale pending suggestions when a guaranteed deterministic rule replacement differs
+  let healed = false;
+  existing = existing.map((s) => {
+    if (s.status !== 'pending') return s;
+    const deterministic = getSafeBuiltInReplacement(s.ruleId, s.originalCode);
+    if (deterministic !== null && deterministic.trim() !== s.suggestedCode.trim()) {
+      const updated = updateCodeSuggestion(s.id, { suggestedCode: deterministic });
+      if (updated) {
+        healed = true;
+        return updated;
+      }
+    }
+    return s;
   });
+  void healed;
+
+  const normalizeCoordPath = (fp: string) => fp.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  const coveredFindingIds = new Set(
+    existing.map((s) => s.findingId).filter((id): id is string => Boolean(id))
+  );
+  const coveredCoords = new Set(
+    existing.map((s) => `${normalizeCoordPath(s.filePath)}:line:${s.lineNumber ?? 0}`)
+  );
+
+  const uncoveredFindings = detail.findings.filter((f) => {
+    if (coveredFindingIds.has(f.id)) return false;
+    if (f.lineNumber !== null) {
+      const coord = `${normalizeCoordPath(f.filePath)}:line:${f.lineNumber}`;
+      if (coveredCoords.has(coord)) return false;
+    }
+    return true;
+  });
+  if (uncoveredFindings.length === 0) {
+    return existing;
+  }
+
+  const generated = generateCodeSuggestionsForFindings({
+    findings: uncoveredFindings,
+    diffFiles: detail.diffFiles,
+    projectRoot: repo?.provider === 'local' ? repo.url : undefined,
+  }).filter((g) => !coveredCoords.has(`${normalizeCoordPath(g.filePath)}:line:${g.lineNumber ?? 0}`));
   if (generated.length === 0) return existing;
-  return insertCodeSuggestions(detail.id, detail.repositoryId, generated);
+
+  const inserted = insertCodeSuggestions(detail.id, detail.repositoryId, generated);
+  return [...existing, ...inserted];
 }
 
 function loadAuthorizedReviewAndRepo(
@@ -230,7 +273,7 @@ router.get('/:id/suggestions', (req: Request, res: Response) => {
       return;
     }
 
-    const suggestions = ensureSuggestionsForReview(auth.review);
+    const suggestions = ensureSuggestionsForReview(auth.review, auth.repo);
     res.json({
       suggestions,
       repositoryProvider: auth.repo.provider,
@@ -260,7 +303,7 @@ router.get('/:id/suggestions/file-content', async (req: Request, res: Response) 
     }
 
     const branch = req.query.branch ? String(req.query.branch) : undefined;
-    const suggestions = ensureSuggestionsForReview(auth.review);
+    const suggestions = ensureSuggestionsForReview(auth.review, auth.repo);
     const preview = await loadFilePreviewWithSuggestions({
       repo: auth.repo,
       review: auth.review,
@@ -481,12 +524,12 @@ router.post('/:id/suggestions/commit', async (req: Request, res: Response) => {
     const customPaths = new Set(Object.keys(customFileContents));
 
     const allSuggestions = listCodeSuggestionsByReview(auth.review.id);
-    const idSet = Array.isArray(body.suggestionIds) && body.suggestionIds.length > 0
+    const idSet = Array.isArray(body.suggestionIds)
       ? new Set(body.suggestionIds)
       : null;
 
     const approvedToCommit = allSuggestions.filter((s) =>
-      idSet
+      idSet !== null
         ? idSet.has(s.id) && s.status !== 'rejected'
         : s.status === 'approved' || (customPaths.has(s.filePath) && s.status !== 'rejected')
     );
@@ -591,6 +634,18 @@ router.post('/:id/suggestions/commit', async (req: Request, res: Response) => {
       actionLabel: 'commit',
     });
 
+    if (auth.repo.provider === 'local' && !auth.repo.localHasGit) {
+      try {
+        const snapshotFiles = await collectFolderTextFiles(auth.repo.url);
+        updateRepository(auth.repo.id, {
+          localSnapshotJson: JSON.stringify(snapshotFiles),
+          lastReviewAt: new Date().toISOString(),
+        });
+      } catch {
+        // Non-fatal if snapshot folder cannot be re-read
+      }
+    }
+
     res.json({
       ...commitResult,
       suggestions: listCodeSuggestionsByReview(auth.review.id),
@@ -628,12 +683,12 @@ router.post('/:id/suggestions/download', async (req: Request, res: Response) => 
     const customPaths = new Set(Object.keys(customFileContents));
 
     const allSuggestions = listCodeSuggestionsByReview(auth.review.id);
-    const idSet = Array.isArray(body.suggestionIds) && body.suggestionIds.length > 0
+    const idSet = Array.isArray(body.suggestionIds)
       ? new Set(body.suggestionIds)
       : null;
 
     const selected = allSuggestions.filter((s) =>
-      idSet
+      idSet !== null
         ? idSet.has(s.id) && s.status !== 'rejected'
         : s.status === 'approved' ||
           s.status === 'committed' ||

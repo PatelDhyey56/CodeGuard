@@ -217,6 +217,183 @@ export function parseGitRawDiffToFiles(rawDiff: string): DiffFile[] {
   return diffFiles;
 }
 
+interface LineDiffOp {
+  type: 'equal' | 'add' | 'del';
+  oldLineNumber: number | null;
+  newLineNumber: number | null;
+  content: string;
+}
+
+function computeMiddleOpsLcs(
+  oldLines: string[],
+  newLines: string[],
+  oldOffset: number,
+  newOffset: number,
+  m: number,
+  n: number
+): LineDiffOp[] {
+  const cols = n + 1;
+  const dp = new Int32Array((m + 1) * cols);
+
+  for (let i = m - 1; i >= 0; i -= 1) {
+    const row = i * cols;
+    const nextRow = (i + 1) * cols;
+    const oldLine = oldLines[oldOffset + i];
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (oldLine === newLines[newOffset + j]) {
+        dp[row + j] = dp[nextRow + j + 1] + 1;
+      } else {
+        const down = dp[nextRow + j];
+        const right = dp[row + j + 1];
+        dp[row + j] = down >= right ? down : right;
+      }
+    }
+  }
+
+  const ops: LineDiffOp[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (oldLines[oldOffset + i] === newLines[newOffset + j]) {
+      ops.push({
+        type: 'equal',
+        oldLineNumber: oldOffset + i + 1,
+        newLineNumber: newOffset + j + 1,
+        content: newLines[newOffset + j],
+      });
+      i += 1;
+      j += 1;
+    } else if (dp[(i + 1) * cols + j] >= dp[i * cols + j + 1]) {
+      ops.push({
+        type: 'del',
+        oldLineNumber: oldOffset + i + 1,
+        newLineNumber: null,
+        content: oldLines[oldOffset + i],
+      });
+      i += 1;
+    } else {
+      ops.push({
+        type: 'add',
+        oldLineNumber: null,
+        newLineNumber: newOffset + j + 1,
+        content: newLines[newOffset + j],
+      });
+      j += 1;
+    }
+  }
+  while (i < m) {
+    ops.push({
+      type: 'del',
+      oldLineNumber: oldOffset + i + 1,
+      newLineNumber: null,
+      content: oldLines[oldOffset + i],
+    });
+    i += 1;
+  }
+  while (j < n) {
+    ops.push({
+      type: 'add',
+      oldLineNumber: null,
+      newLineNumber: newOffset + j + 1,
+      content: newLines[newOffset + j],
+    });
+    j += 1;
+  }
+  return ops;
+}
+
+function computeMiddleOpsMyers(
+  oldLines: string[],
+  newLines: string[],
+  oldOffset: number,
+  newOffset: number,
+  n: number,
+  m: number
+): LineDiffOp[] | null {
+  const maxD = Math.min(n + m, 1000);
+  const offset = maxD;
+  const v = new Int32Array(2 * maxD + 1);
+  const trace: Int32Array[] = [];
+
+  for (let d = 0; d <= maxD; d += 1) {
+    trace.push(v.slice(offset - d, offset + d + 1));
+    for (let k = -d; k <= d; k += 2) {
+      let x: number;
+      if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
+        x = v[offset + k + 1];
+      } else {
+        x = v[offset + k - 1] + 1;
+      }
+      let y = x - k;
+      while (x < n && y < m && oldLines[oldOffset + x] === newLines[newOffset + y]) {
+        x += 1;
+        y += 1;
+      }
+      v[offset + k] = x;
+      if (x >= n && y >= m) {
+        const revOps: LineDiffOp[] = [];
+        let curX = n;
+        let curY = m;
+        for (let step = d; step > 0; step -= 1) {
+          const prevV = trace[step];
+          const stepK = curX - curY;
+          let prevK: number;
+          if (
+            stepK === -step ||
+            (stepK !== step && prevV[step + stepK - 1] < prevV[step + stepK + 1])
+          ) {
+            prevK = stepK + 1;
+          } else {
+            prevK = stepK - 1;
+          }
+          const prevX = prevV[step + prevK];
+          const prevY = prevX - prevK;
+          while (curX > prevX && curY > prevY) {
+            curX -= 1;
+            curY -= 1;
+            revOps.push({
+              type: 'equal',
+              oldLineNumber: oldOffset + curX + 1,
+              newLineNumber: newOffset + curY + 1,
+              content: newLines[newOffset + curY],
+            });
+          }
+          if (curX > prevX) {
+            curX -= 1;
+            revOps.push({
+              type: 'del',
+              oldLineNumber: oldOffset + curX + 1,
+              newLineNumber: null,
+              content: oldLines[oldOffset + curX],
+            });
+          } else if (curY > prevY) {
+            curY -= 1;
+            revOps.push({
+              type: 'add',
+              oldLineNumber: null,
+              newLineNumber: newOffset + curY + 1,
+              content: newLines[newOffset + curY],
+            });
+          }
+        }
+        while (curX > 0 && curY > 0) {
+          curX -= 1;
+          curY -= 1;
+          revOps.push({
+            type: 'equal',
+            oldLineNumber: oldOffset + curX + 1,
+            newLineNumber: newOffset + curY + 1,
+            content: newLines[newOffset + curY],
+          });
+        }
+        revOps.reverse();
+        return revOps;
+      }
+    }
+  }
+  return null;
+}
+
 function buildTextFileDiff(
   filename: string,
   oldText: string | undefined,
@@ -282,7 +459,7 @@ function buildTextFileDiff(
     };
   }
 
-  // Modified file: trim shared prefix/suffix to build compact hunk
+  // Modified file: compute minimal line-level diff hunks (never mark unchanged middle lines as changed)
   const oldLines = (oldText || '').split(/\r?\n/);
   const newLines = (newText || '').split(/\r?\n/);
   let start = 0;
@@ -301,81 +478,159 @@ function buildTextFileDiff(
     newEnd -= 1;
   }
 
-  const contextBeforeStart = Math.max(0, start - 2);
-  const contextAfterOldEnd = Math.min(oldLines.length - 1, oldEnd + 2);
-  const contextAfterNewEnd = Math.min(newLines.length - 1, newEnd + 2);
-
-  const hunkLines: DiffLine[] = [];
-  const patchLines: string[] = [];
-
-  for (let i = contextBeforeStart; i < start; i += 1) {
-    hunkLines.push({
-      type: 'context',
-      oldLineNumber: i + 1,
-      newLineNumber: i + 1,
-      content: oldLines[i],
-    });
-    patchLines.push(` ${oldLines[i]}`);
+  if (start > oldEnd && start > newEnd) {
+    return null;
   }
 
-  let additions = 0;
-  let deletions = 0;
-
-  for (let i = start; i <= oldEnd; i += 1) {
-    deletions += 1;
-    hunkLines.push({
-      type: 'del',
+  const allOps: LineDiffOp[] = [];
+  for (let i = 0; i < start; i += 1) {
+    allOps.push({
+      type: 'equal',
       oldLineNumber: i + 1,
-      newLineNumber: null,
-      content: oldLines[i],
-    });
-    patchLines.push(`-${oldLines[i]}`);
-  }
-
-  for (let i = start; i <= newEnd; i += 1) {
-    additions += 1;
-    hunkLines.push({
-      type: 'add',
-      oldLineNumber: null,
       newLineNumber: i + 1,
       content: newLines[i],
     });
-    patchLines.push(`+${newLines[i]}`);
   }
 
-  for (let i = oldEnd + 1, j = newEnd + 1; i <= contextAfterOldEnd && j <= contextAfterNewEnd; i += 1, j += 1) {
-    hunkLines.push({
-      type: 'context',
+  const midOldLen = oldEnd - start + 1;
+  const midNewLen = newEnd - start + 1;
+  let middleOps: LineDiffOp[] | null = null;
+  if (midOldLen * midNewLen <= 500_000) {
+    middleOps = computeMiddleOpsLcs(oldLines, newLines, start, start, midOldLen, midNewLen);
+  } else {
+    middleOps = computeMiddleOpsMyers(oldLines, newLines, start, start, midOldLen, midNewLen);
+  }
+
+  if (middleOps) {
+    allOps.push(...middleOps);
+  } else {
+    for (let i = start; i <= oldEnd; i += 1) {
+      allOps.push({
+        type: 'del',
+        oldLineNumber: i + 1,
+        newLineNumber: null,
+        content: oldLines[i],
+      });
+    }
+    for (let j = start; j <= newEnd; j += 1) {
+      allOps.push({
+        type: 'add',
+        oldLineNumber: null,
+        newLineNumber: j + 1,
+        content: newLines[j],
+      });
+    }
+  }
+
+  for (let i = oldEnd + 1, j = newEnd + 1; i < oldLines.length && j < newLines.length; i += 1, j += 1) {
+    allOps.push({
+      type: 'equal',
       oldLineNumber: i + 1,
       newLineNumber: j + 1,
       content: newLines[j],
     });
-    patchLines.push(` ${newLines[j]}`);
   }
 
-  const oldSpan = contextAfterOldEnd - contextBeforeStart + 1;
-  const newSpan = contextAfterNewEnd - contextBeforeStart + 1;
-  const header = `@@ -${contextBeforeStart + 1},${Math.max(0, oldSpan)} +${
-    contextBeforeStart + 1
-  },${Math.max(0, newSpan)} @@`;
-  const patch = [header, ...patchLines].join('\n');
+  const changeIndices: number[] = [];
+  for (let idx = 0; idx < allOps.length; idx += 1) {
+    if (allOps[idx].type !== 'equal') {
+      changeIndices.push(idx);
+    }
+  }
+  if (changeIndices.length === 0) return null;
 
-  const hunk: DiffHunk = {
-    header,
-    oldStart: contextBeforeStart + 1,
-    oldLines: Math.max(0, oldSpan),
-    newStart: contextBeforeStart + 1,
-    newLines: Math.max(0, newSpan),
-    lines: hunkLines,
-  };
+  const CONTEXT_LINES = 3;
+  const hunkGroups: Array<{ startIdx: number; endIdx: number }> = [];
+  let groupStart = changeIndices[0];
+  let groupEnd = changeIndices[0];
+
+  for (let idx = 1; idx < changeIndices.length; idx += 1) {
+    const nextChange = changeIndices[idx];
+    if (nextChange - groupEnd <= CONTEXT_LINES * 2 + 1) {
+      groupEnd = nextChange;
+    } else {
+      hunkGroups.push({ startIdx: groupStart, endIdx: groupEnd });
+      groupStart = nextChange;
+      groupEnd = nextChange;
+    }
+  }
+  hunkGroups.push({ startIdx: groupStart, endIdx: groupEnd });
+
+  const hunks: DiffHunk[] = [];
+  const patchChunks: string[] = [];
+  let additions = 0;
+  let deletions = 0;
+
+  for (const group of hunkGroups) {
+    const sliceStart = Math.max(0, group.startIdx - CONTEXT_LINES);
+    const sliceEnd = Math.min(allOps.length - 1, group.endIdx + CONTEXT_LINES);
+    const hunkLines: DiffLine[] = [];
+    const patchLines: string[] = [];
+    let oldCount = 0;
+    let newCount = 0;
+    let firstOldLine: number | null = null;
+    let firstNewLine: number | null = null;
+
+    for (let idx = sliceStart; idx <= sliceEnd; idx += 1) {
+      const op = allOps[idx];
+      if (op.type === 'equal') {
+        if (firstOldLine === null) firstOldLine = op.oldLineNumber;
+        if (firstNewLine === null) firstNewLine = op.newLineNumber;
+        oldCount += 1;
+        newCount += 1;
+        hunkLines.push({
+          type: 'context',
+          oldLineNumber: op.oldLineNumber,
+          newLineNumber: op.newLineNumber,
+          content: op.content,
+        });
+        patchLines.push(` ${op.content}`);
+      } else if (op.type === 'del') {
+        if (firstOldLine === null) firstOldLine = op.oldLineNumber;
+        oldCount += 1;
+        deletions += 1;
+        hunkLines.push({
+          type: 'del',
+          oldLineNumber: op.oldLineNumber,
+          newLineNumber: null,
+          content: op.content,
+        });
+        patchLines.push(`-${op.content}`);
+      } else {
+        if (firstNewLine === null) firstNewLine = op.newLineNumber;
+        newCount += 1;
+        additions += 1;
+        hunkLines.push({
+          type: 'add',
+          oldLineNumber: null,
+          newLineNumber: op.newLineNumber,
+          content: op.content,
+        });
+        patchLines.push(`+${op.content}`);
+      }
+    }
+
+    const oldStart = firstOldLine ?? 0;
+    const newStart = firstNewLine ?? 0;
+    const header = `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`;
+    patchChunks.push([header, ...patchLines].join('\n'));
+    hunks.push({
+      header,
+      oldStart,
+      oldLines: oldCount,
+      newStart,
+      newLines: newCount,
+      lines: hunkLines,
+    });
+  }
 
   return {
     filename,
     status: 'modified',
     additions,
     deletions,
-    patch,
-    hunks: [hunk],
+    patch: patchChunks.join('\n'),
+    hunks,
   };
 }
 

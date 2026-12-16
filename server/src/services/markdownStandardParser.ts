@@ -90,25 +90,28 @@ function inferSeverityFromLine(line: string, token: string): SeverityLevel {
   const lower = `${line} ${token}`.toLowerCase();
 
   if (
-    /(syntax|type error|type mismatch|typescript|missing (type|import)|incorrect import|wrong import|compile error|formatting|lint rule|code style|import order|naming convention)/.test(lower)
+    /(syntax|type error|type mismatch|type safety|typescript|@ts-ignore|@ts-nocheck|:\s*any\b|\bas\s+any\b|missing (type|import)|incorrect import|wrong import|compile error|formatting|lint rule|code style|import order|naming convention)/.test(lower)
   ) {
     return 'medium';
   }
+  if (/(console\.log|debugger|pdb\.set_trace|print\s*\(|debug statement|commented[- ]out|\bvar\b)/.test(lower)) {
+    return 'low';
+  }
   if (
-    /(secret|credential|password|sql\s*injection|eval\(|new function|drop\s+table|rce|vulnerability|auth|bypass|rejectunauthorized)/.test(
+    /(secret|credential|password|sql\s*injection|eval\(|new function|drop\s+table|rce|vulnerability|auth(?:entication|orization)?\s+bypass|rejectunauthorized)/.test(
       lower
     )
   ) {
     return 'critical';
   }
   if (
-    /(never|must\s+not|prohibit|forbid|process\.env|settimeout|console\.log|blocking|sync|crash|production)/.test(
+    /(process\.env|settimeout|blocking|sync|crash|outage|deadlock|infinite loop|xss|dangerouslysetinnerhtml)/.test(
       lower
     )
   ) {
     return 'high';
   }
-  if (/(avoid|do\s+not|don't|disallow|\bno\b|debug statement|console\.log)/.test(lower)) {
+  if (/(avoid|do\s+not|don't|disallow|never|must\s+not|prohibit|forbid|\bno\b)/.test(lower)) {
     return 'medium';
   }
   return 'low';
@@ -149,18 +152,121 @@ const SKIPPED_GENERIC_TOKENS = new Set([
   'number',
   'boolean',
   'object',
+  'array',
+  'promise',
+  'error',
+  'void',
+  'never',
+  'const',
+  'let',
+  'async',
+  'await',
+  'type',
+  'interface',
+  'class',
+  'function',
+  'return',
+  'import',
+  'export',
+  'from',
+  'default',
+  'try',
+  'catch',
+  'finally',
+  'throw',
+  'if',
+  'else',
+  'for',
+  'while',
+  'do',
+  'switch',
+  'case',
+  'break',
+  'continue',
+  'new',
+  'this',
+  'super',
+  'extends',
+  'implements',
+  'public',
+  'private',
+  'protected',
+  'static',
+  'readonly',
+  'enum',
+  'module',
+  'namespace',
+  'def',
+  'self',
+  'none',
+  'pass',
+  'with',
+  'yield',
+  'lambda',
   'md',
   'json',
   'ts',
   'js',
   'py',
   'go',
+  'php',
+  'sql',
+  'http',
+  'https',
+  'url',
+  'env',
+  'config',
+  'react',
+  'node',
+  'express',
+  'redis',
+  'postgres',
+  'req',
+  'res',
+  'next',
+  'err',
+  'data',
+  'user',
+  'foo',
+  'bar',
+  'baz',
+  'latest',
+  'snake_case',
+  'camelcase',
+  'pascalcase',
+  'kebab-case',
+]);
+
+const ENV_CONFIG_FILE_PATTERN =
+  /(^|\/)(env|constants|config|app-env\.config)\.[jt]sx?$|(^|\/)config\/[^/]+$|\.env(\.|$)/i;
+
+const KNOWN_MULTIWORD_CODE_PATTERNS = new Set([
+  ': any',
+  'as any',
+  'new function',
+  'select * from',
+  'rejectunauthorized: false',
+  'ignoreexpiration: true',
+  'allow_all_origins = true',
+  'verify = false',
+  'insecureskipverify: true',
 ]);
 
 function buildTokenMatcher(rawToken: string): ((content: string) => boolean) | null {
   const token = rawToken.trim();
   if (!token || token.length < 2 || token.length > 64) return null;
   if (SKIPPED_GENERIC_TOKENS.has(token.toLowerCase())) return null;
+
+  // Reject directory names, file paths, globs, JSON/config key snippets, and dot-prefixed extensions
+  if (
+    token.endsWith('/') ||
+    token.startsWith('"') ||
+    (token.includes('*') && token.toUpperCase() !== 'SELECT * FROM') ||
+    /^\.[a-z0-9_.*-]+$/i.test(token) ||
+    /^[a-z0-9_.<>-]+\/[a-z0-9_.<>/*-\/]+$/i.test(token)
+  ) {
+    return null;
+  }
 
   // Special common coding-standard tokens
   if (token === 'var') {
@@ -190,6 +296,11 @@ function buildTokenMatcher(rawToken: string): ((content: string) => boolean) | n
     return null;
   }
 
+  // Reject multi-word English prose or CLI commands unless it is a recognized code pattern
+  if (/\s/.test(cleaned) && !KNOWN_MULTIWORD_CODE_PATTERNS.has(cleaned.toLowerCase()) && !/[(=:]/.test(cleaned)) {
+    return null;
+  }
+
   const escaped = escapeRegExp(cleaned);
   const needsLeadingBoundary = /^[a-zA-Z0-9_$]/.test(cleaned);
   const needsTrailingBoundary = /[a-zA-Z0-9_$]$/.test(cleaned);
@@ -201,6 +312,44 @@ function buildTokenMatcher(rawToken: string): ((content: string) => boolean) | n
 
 const PROHIBITION_REGEX =
   /\b(never|avoid|do\s+not|don't|must\s+not|prohibit(?:ed)?|forbid(?:den)?|disallow(?:ed)?|no\s+(?:use\s+of\s+)?)\b/i;
+
+const NON_CODE_PROHIBITION_VERB_REGEX =
+  /\b(never|avoid|do\s+not|don't|must\s+not)\s+(rename|bake|point|commit|stage|touch|delete|push|merge|rebase)\b/i;
+
+function stripBacktickedText(text: string): string {
+  return text.replace(/`[^`]*`/g, ' ');
+}
+
+function splitOutsideBackticks(line: string, delimiters: RegExp): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let inBacktick = false;
+  let i = 0;
+
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === '`') {
+      inBacktick = !inBacktick;
+      current += ch;
+      i += 1;
+      continue;
+    }
+    if (!inBacktick) {
+      const rest = line.slice(i);
+      const match = rest.match(delimiters);
+      if (match && match.index === 0) {
+        if (current.trim()) parts.push(current.trim());
+        current = '';
+        i += match[0].length;
+        continue;
+      }
+    }
+    current += ch;
+    i += 1;
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts;
+}
 
 export function extractMarkdownRules(
   content: string,
@@ -280,37 +429,61 @@ export function extractMarkdownRules(
       });
     }
 
-    // 3. Explicit backticked tokens on prohibition lines
-    if (PROHIBITION_REGEX.test(trimmed)) {
-      const backtickMatches = Array.from(trimmed.matchAll(/`([^`]+)`/g));
-      for (const m of backtickMatches) {
-        const token = m[1].trim();
-        const key = `${currentSectionLanguage}:${token.toLowerCase()}`;
-        if (seenTokens.has(key)) continue;
+    // 3. Explicit backticked tokens on prohibition sub-clauses (never bleed across positive clauses)
+    if (PROHIBITION_REGEX.test(stripBacktickedText(trimmed))) {
+      const clauses = splitOutsideBackticks(
+        trimmed,
+        /^(?:[;|]|(?:\.(?:\*\*|\*)?\s+)|(?:\s+[—–-]\s+)|(?:,\s+))/
+      );
+      for (const clause of clauses) {
+        const plainClause = stripBacktickedText(clause);
+        if (!PROHIBITION_REGEX.test(plainClause)) continue;
+        if (NON_CODE_PROHIBITION_VERB_REGEX.test(plainClause)) continue;
 
-        // Avoid treating positive alternatives ("prefer X", "always use Y") as forbidden
-        const beforeIdx = m.index ?? 0;
-        const prefix = trimmed.slice(Math.max(0, beforeIdx - 32), beforeIdx).toLowerCase();
-        if (/(prefer|instead\s+use|always\s+use|must\s+use|replace\s+with)\s*$/i.test(prefix)) {
-          continue;
+        const backtickMatches = Array.from(clause.matchAll(/`([^`]+)`/g));
+        for (const m of backtickMatches) {
+          const token = m[1].trim();
+          const key = `${currentSectionLanguage}:${token.toLowerCase()}`;
+          if (seenTokens.has(key)) continue;
+
+          const beforeIdx = m.index ?? 0;
+          const beforeInClause = clause.slice(0, beforeIdx).toLowerCase();
+          const plainBefore = stripBacktickedText(beforeInClause);
+          const afterInClause = clause.slice(beforeIdx + m[0].length).toLowerCase();
+
+          const hasProhibitionBefore = PROHIBITION_REGEX.test(plainBefore);
+          const hasPassiveProhibitionAfter =
+            /^\s*(?:is|are)\s+(?:prohibited|forbidden|disallowed|banned|never\s+allowed)\b/i.test(
+              afterInClause
+            );
+
+          if (!hasProhibitionBefore && !hasPassiveProhibitionAfter) {
+            continue;
+          }
+
+          // Avoid treating positive alternatives ("prefer X", "always use Y") inside the same clause as forbidden
+          const immediatePrefix = plainBefore.slice(-36);
+          if (/(prefer|always\s+use|must\s+use|replace\s+with|use\s+central|wrapping)\s*$/i.test(immediatePrefix)) {
+            continue;
+          }
+
+          const matcher = buildTokenMatcher(token);
+          if (!matcher) continue;
+
+          seenTokens.add(key);
+          idxCounter += 1;
+          const cleanDesc = trimmed.replace(/^[-*•\d.)\s]+/, '').slice(0, 220);
+          rules.push({
+            id: `MD-${activeLangTag}-${idxCounter}`,
+            title: `[${standardTitle}] Forbidden Pattern "${token}"`,
+            description: `Violates ${standardTitle}: "${cleanDesc}"`,
+            severity: inferSeverityFromLine(trimmed, token),
+            category: inferCategoryFromLine(trimmed, token),
+            token,
+            targetLanguage: currentSectionLanguage,
+            checkLine: matcher,
+          });
         }
-
-        const matcher = buildTokenMatcher(token);
-        if (!matcher) continue;
-
-        seenTokens.add(key);
-        idxCounter += 1;
-        const cleanDesc = trimmed.replace(/^[-*•\d.)\s]+/, '').slice(0, 220);
-        rules.push({
-          id: `MD-${activeLangTag}-${idxCounter}`,
-          title: `[${standardTitle}] Forbidden Pattern "${token}"`,
-          description: `Violates ${standardTitle}: "${cleanDesc}"`,
-          severity: inferSeverityFromLine(trimmed, token),
-          category: inferCategoryFromLine(trimmed, token),
-          token,
-          targetLanguage: currentSectionLanguage,
-          checkLine: matcher,
-        });
       }
     }
   }
@@ -353,6 +526,8 @@ export function evaluateMarkdownStandardsOnComparison(
   const seen = new Set<string>();
 
   for (const std of standards) {
+    // Personal review memory is passed to the AI as context; never duplicate static rules from it
+    if (std.standardKind === 'review_memory') continue;
     const rules = extractMarkdownRules(std.content, std.language, std.title);
     if (rules.length === 0) continue;
 
@@ -363,8 +538,12 @@ export function evaluateMarkdownStandardsOnComparison(
       for (const hunk of file.hunks) {
         for (const line of hunk.lines) {
           if (line.type !== 'add') continue;
+          if (/^\s*(?:\/\/|\/\*|\*|\#(?!include|define))/.test(line.content)) continue;
 
           for (const rule of rules) {
+            if (rule.token === 'process.env' && ENV_CONFIG_FILE_PATTERN.test(file.filename)) {
+              continue;
+            }
             if (!languageMatchesFile(rule.targetLanguage || std.language, file.filename)) {
               continue;
             }
