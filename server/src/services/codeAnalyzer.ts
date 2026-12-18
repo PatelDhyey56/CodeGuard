@@ -72,6 +72,10 @@ interface DiffRule {
 }
 
 const TEST_FILE_PATTERN = /(^|\/)(__tests__|tests?|spec|mocks?|fixtures?)(\/|\.)|\.(test|spec)\.[jt]sx?$/i;
+const NON_CODE_DOC_OR_ASSET_PATTERN =
+  /\.(?:md|markdown|txt|rst|adoc|css|scss|sass|less|svg|png|jpg|jpeg|gif|ico|webp|woff2?|ttf|eot|lock)$/i;
+const DOC_META_FILE_PATTERN =
+  /(?:^|\/)(?:README|CHANGELOG|LICENSE|CODEGUARD_[^/]*|AI_CODE_REVIEW_CONTEXT)[^/]*$/i;
 
 const DIFF_RULES: DiffRule[] = [
   {
@@ -216,6 +220,7 @@ const DIFF_RULES: DiffRule[] = [
     recommendation: 'Parameterize service URLs via environment variables with safe production defaults.',
     matchOn: 'add',
     pattern: /(https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?)/i,
+    fileFilter: /\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rb|php|cs|java|rs|ya?ml|tf|conf)$/i,
     skipTestFiles: true,
   },
   {
@@ -427,6 +432,9 @@ function analyzeDiffStatics(comparison: CommitComparisonData): AnalyzedFinding[]
 
   for (const file of comparison.files) {
     const isTestFile = TEST_FILE_PATTERN.test(file.filename);
+    const isDocOrAssetFile =
+      NON_CODE_DOC_OR_ASSET_PATTERN.test(file.filename) ||
+      DOC_META_FILE_PATTERN.test(file.filename);
 
     // Check critical manifest / dependency / CI deletions or edits
     if (file.filename === 'package.json' && file.status === 'modified') {
@@ -501,6 +509,7 @@ function analyzeDiffStatics(comparison: CommitComparisonData): AnalyzedFinding[]
 
         for (const rule of DIFF_RULES) {
           if (rule.matchOn !== line.type) continue;
+          if (isDocOrAssetFile && rule.id !== 'SEC-SECRET-KEY') continue;
           if (rule.skipTestFiles && isTestFile) continue;
           if (rule.fileFilter && !rule.fileFilter.test(file.filename)) continue;
           if (isCommentLine && rule.id !== 'SEC-SECRET-KEY') continue;
@@ -547,6 +556,12 @@ function analyzeDiffStatics(comparison: CommitComparisonData): AnalyzedFinding[]
               if (sameRuleCount >= limit) continue;
             }
 
+            if (
+              rule.id === 'SEC-XSS-HTML' &&
+              /\.innerHTML\s*=\s*(?:''|""|``)\s*;?/.test(line.content)
+            ) {
+              continue;
+            }
             if (
               rule.id === 'SEC-SENSITIVE-LOG' &&
               /\b(?:redacted|masked|\*\*\*|hasToken|tokenMissing|isTokenValid)\b/i.test(line.content)
@@ -1599,9 +1614,7 @@ function buildPreDetectedFindingsContextBlock(
   const nonNoise = preDetectedFindings.filter(
     (f) =>
       f.ruleId !== 'QUAL-TS-ANY-BYPASS' &&
-      f.ruleId !== 'QUAL-DEBUG-LEFTOVER' &&
-      f.ruleId !== 'LINT-no-empty' &&
-      f.ruleId !== 'LINT-no-extra-boolean-cast'
+      f.ruleId !== 'QUAL-DEBUG-LEFTOVER'
   );
   if (nonNoise.length === 0) return '';
 
@@ -1619,7 +1632,7 @@ function buildPreDetectedFindingsContextBlock(
 }
 
 const SCOPE_PROMPT_DIRECTIVE =
-  'CRITICAL SCOPE RULE: Only report issues directly present in or introduced by the changed (+) or removed (-) lines of the diff below. NEVER report pre-existing issues on unchanged context lines or untouched files from Repository Agent Context. Focus on genuine production bugs, runtime crashes (null/undefined dereference, unguarded property calls), security vulnerabilities (leaked tokens/secrets in logs, auth bypass), premature HTTP 200 responses, missing error status codes, unhandled async rejections, race conditions, and logic bugs. Do NOT pad findings with minor style nitpicks or plain `: any` type annotations when real bugs or runtime risks exist.';
+  'CRITICAL SCOPE RULE: Only report issues directly present in or introduced by the changed (+) or removed (-) lines of the diff below. NEVER report pre-existing issues on unchanged context lines or untouched files from Repository Agent Context. Focus on high-confidence production bugs, runtime crashes (null/undefined dereference, unguarded property calls), security vulnerabilities (leaked tokens/secrets in logs, auth bypass), premature HTTP 200 responses, missing error status codes, unhandled async rejections, race conditions, and logic bugs. Do NOT pad findings with speculative architectural nitpicks, minor style comments, duplicate issues for already-flagged lines, or plain `: any` type annotations when real bugs or runtime risks exist. When a diff is small and clean, return fewer (or zero) findings rather than inventing low-value issues; prefer reporting issues that have a concrete, compilable `suggestedCode` fix in the changed code.';
 
 function stripPromptLinePrefix(code: string): string {
   return code
@@ -2247,6 +2260,33 @@ function inferFindingTopicKey(finding: AnalyzedFinding): string | null {
   if (/empty block|no-empty/i.test(text)) {
     return 'empty-block';
   }
+  if (/no-extra-boolean-cast|double negation|redundant boolean|extra boolean cast/i.test(text)) {
+    return 'extra-boolean-cast';
+  }
+  if (/perf-sync-io|synchronous blocking|\b(?:readfilesync|writefilesync|appendfilesync|execsync|spawnsync)\b/i.test(text)) {
+    return 'sync-io';
+  }
+  if (/sec-xss-html|unsafe raw html|dangerouslysetinnerhtml|\.innerhtml\b|document\.write/i.test(text)) {
+    return 'xss-html';
+  }
+  if (/sec-sensitive-log|sensitive auth token|secret written to logs/i.test(text)) {
+    return 'sensitive-log';
+  }
+  if (/rel-error-swallowed|empty catch block/i.test(text)) {
+    return 'error-swallowed';
+  }
+  if (/prod-process-exit|hard process termination|process\.exit|sys\.exit/i.test(text)) {
+    return 'process-exit';
+  }
+  if (/prod-localhost-hardcoded|hardcoded localhost/i.test(text)) {
+    return 'localhost-hardcoded';
+  }
+  if (/no-useless-escape|useless escape/i.test(text)) {
+    return 'useless-escape';
+  }
+  if (/no-undef|\bis not defined\b/i.test(text)) {
+    return 'no-undef';
+  }
   return null;
 }
 
@@ -2526,87 +2566,98 @@ export async function synthesizeMissingAiSuggestions(params: {
   };
   const prioritized = [...params.findings]
     .sort((a, b) => rank[a.severity] - rank[b.severity])
-    .slice(0, 16);
+    .slice(0, 40);
 
   const systemPrompt =
     'You are a Senior Software & Security Engineer producing exact, production-ready code fixes for verified code review findings. ' +
-    'For each finding below, output a valid replacement (`suggestedCode`) for the exact `originalCode` line or contiguous block from the file diff. ' +
+    'For each finding below, output a valid replacement (`suggestedCode`) for the exact `originalCode` line or contiguous block copied verbatim from the Surrounding Diff Context. ' +
     'Preserve existing indentation, types, variable names, and imports; never add `L123 +` prefixes, markdown fences, or Fix/TODO comments. ' +
+    'Never call undeclared helper methods or functions that are not already imported in the file. ' +
     'Do not add `await` unless the enclosing function is async. Only omit a fix (`suggestedCode: null`) if the file is deleted/binary or impossible to fix safely from context. ' +
     'Return STRICT JSON only: {"fixes":[{"index":0,"originalCode":"exact existing code line or block","suggestedCode":"exact fixed code line or block"}]}.';
 
+  const chunks: FindingRecord[][] = [];
   for (let start = 0; start < prioritized.length; start += 8) {
-    const chunk = prioritized.slice(start, start + 8);
-    const promptItems = chunk.map((f, idx) => {
-      const snippetCtx = buildFocusedFindingContext(
-        params.diffFiles,
-        f.filePath,
-        f.lineNumber,
-        f.codeSnippet
-      );
-      return [
-        `### Finding [${idx}] (${f.severity.toUpperCase()} / ${f.ruleId})`,
-        `File: ${f.filePath}${f.lineNumber !== null ? `:${f.lineNumber}` : ''}`,
-        `Issue: ${f.title}`,
-        `Fix Guidance: ${f.recommendation || f.description}`,
-        f.codeSnippet ? `Offending Snippet:\n${f.codeSnippet}` : '',
-        `Surrounding Diff Context:\n${snippetCtx}`,
-      ]
-        .filter(Boolean)
-        .join('\n');
-    });
+    chunks.push(prioritized.slice(start, start + 8));
+  }
 
-    try {
-      const raw = await invokeLlmPrompt({
-        provider: params.provider,
-        apiKey: params.apiKey,
-        model: params.model,
-        baseUrl: params.baseUrl,
-        systemPrompt,
-        userPrompt: `Generate exact code fixes for these findings:\n\n${promptItems.join('\n\n')}`,
-        temperature: 0.1,
-        jsonMode: true,
-      });
-      if (!raw) continue;
-      const cleaned = raw
-        .replace(/^```json\s*/i, '')
-        .replace(/^```\s*/i, '')
-        .replace(/```\s*$/i, '')
-        .trim();
-      const parsed = JSON.parse(cleaned) as {
-        fixes?: Array<{
-          index?: number;
-          originalCode?: string | null;
-          suggestedCode?: string | null;
-        }>;
-      };
-      for (const fix of parsed.fixes || []) {
-        if (typeof fix.index !== 'number' || !chunk[fix.index]) continue;
-        if (typeof fix.suggestedCode !== 'string' || !fix.suggestedCode.trim()) continue;
-        const suggestedCode = stripPromptLinePrefix(fix.suggestedCode)
-          .replace(/^```[\w+-]*\r?\n/, '')
-          .replace(/\r?\n```$/, '')
-          .trimEnd();
-        if (
-          !suggestedCode.trim() ||
-          /\b(?:Fix|TODO)\s*\([A-Z0-9_-]+\)/i.test(suggestedCode)
-        ) {
-          continue;
+  for (let waveStart = 0; waveStart < chunks.length; waveStart += 2) {
+    const wave = chunks.slice(waveStart, waveStart + 2);
+    await Promise.all(
+      wave.map(async (chunk) => {
+        const promptItems = chunk.map((f, idx) => {
+          const snippetCtx = buildFocusedFindingContext(
+            params.diffFiles,
+            f.filePath,
+            f.lineNumber,
+            f.codeSnippet
+          );
+          return [
+            `### Finding [${idx}] (${f.severity.toUpperCase()} / ${f.ruleId})`,
+            `File: ${f.filePath}${f.lineNumber !== null ? `:${f.lineNumber}` : ''}`,
+            `Issue: ${f.title}`,
+            `Details: ${f.description}`,
+            `Fix Guidance: ${f.recommendation || f.description}`,
+            f.codeSnippet ? `Offending Snippet:\n${f.codeSnippet}` : '',
+            `Surrounding Diff Context:\n${snippetCtx}`,
+          ]
+            .filter(Boolean)
+            .join('\n');
+        });
+
+        try {
+          const raw = await invokeLlmPrompt({
+            provider: params.provider,
+            apiKey: params.apiKey,
+            model: params.model,
+            baseUrl: params.baseUrl,
+            systemPrompt,
+            userPrompt: `Generate exact code fixes for these findings:\n\n${promptItems.join('\n\n')}`,
+            temperature: 0.1,
+            jsonMode: true,
+          });
+          if (!raw) return;
+          const cleaned = raw
+            .replace(/^```json\s*/i, '')
+            .replace(/^```\s*/i, '')
+            .replace(/```\s*$/i, '')
+            .trim();
+          const parsed = JSON.parse(cleaned) as {
+            fixes?: Array<{
+              index?: number;
+              originalCode?: string | null;
+              suggestedCode?: string | null;
+            }>;
+          };
+          for (const fix of parsed.fixes || []) {
+            if (typeof fix.index !== 'number' || !chunk[fix.index]) continue;
+            if (typeof fix.suggestedCode !== 'string' || !fix.suggestedCode.trim()) continue;
+            const suggestedCode = stripPromptLinePrefix(fix.suggestedCode)
+              .replace(/^```[\w+-]*\r?\n/, '')
+              .replace(/\r?\n```$/, '')
+              .trimEnd();
+            if (
+              !suggestedCode.trim() ||
+              /\b(?:Fix|TODO)\s*\([A-Z0-9_-]+\)/i.test(suggestedCode)
+            ) {
+              continue;
+            }
+            const originalCode =
+              typeof fix.originalCode === 'string' && fix.originalCode.trim()
+                ? stripPromptLinePrefix(fix.originalCode)
+                    .replace(/^```[\w+-]*\r?\n/, '')
+                    .replace(/\r?\n```$/, '')
+                    .trimEnd()
+                : undefined;
+            resultMap.set(chunk[fix.index].id, { suggestedCode, originalCode });
+          }
+        } catch (err) {
+          logger.warn('Targeted AI fix synthesis batch failed; continuing with existing suggestions', {
+            error: err instanceof Error ? err.message : String(err),
+          });
         }
-        const originalCode =
-          typeof fix.originalCode === 'string' && fix.originalCode.trim()
-            ? stripPromptLinePrefix(fix.originalCode)
-                .replace(/^```[\w+-]*\r?\n/, '')
-                .replace(/\r?\n```$/, '')
-                .trimEnd()
-            : undefined;
-        resultMap.set(chunk[fix.index].id, { suggestedCode, originalCode });
-      }
-    } catch (err) {
-      logger.warn('Targeted AI fix synthesis batch failed; continuing with existing suggestions', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+      })
+    );
   }
 
   return resultMap;

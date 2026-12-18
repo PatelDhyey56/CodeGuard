@@ -38,7 +38,7 @@ import {
   testLocalFolderConnection,
 } from './localFolderProvider.js';
 import { createGitignoreMatcher } from './gitignoreHelper.js';
-import { filterFindingsToChangedLines } from './localLintService.js';
+import { filterFindingsToChangedLines, runLocalLinters } from './localLintService.js';
 import { generateAiCodingStandard } from './mdGenerator.js';
 import {
   applySuggestionsToFileContent,
@@ -3999,5 +3999,430 @@ test('generateCodeSuggestionsForFindings generates fixes for all 10 critical and
     'SEC-SENSITIVE-LOG',
   ]) {
     assert.ok(coveredRules.has(expectedRule), `Missing suggestion for ${expectedRule}`);
+  }
+});
+
+test('prevents false-positive findings on README/innerHTML-clear/logger/unknown/fetch and deduplicates overlapping lint/AI issues', async () => {
+  const mdContent = [
+    '# Team Architecture',
+    '- **Avoid `any` / `unknown`.** Prohibited unless interacting with untyped modules.',
+    '- A UI component never calls `fetch` directly.',
+    '- Never use `console.log` in application files.',
+  ].join('\n');
+
+  const extracted = extractMarkdownRules(mdContent, 'general', 'Team Architecture');
+  const tokens = extracted.map((r) => r.token);
+  assert.equal(tokens.includes('unknown'), false);
+  assert.equal(tokens.includes('fetch'), false);
+  assert.ok(tokens.includes('any'));
+  assert.ok(tokens.includes('console.log'));
+
+  const std: CodingStandardRecord = {
+    id: 'std-fp-guard',
+    title: 'Team Architecture',
+    fileName: 'team.md',
+    language: 'general',
+    description: 'FP Guard',
+    content: mdContent,
+    isDefault: true,
+    extractedRulesCount: extracted.length,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  const diffFiles = [
+    {
+      filename: 'README.md',
+      status: 'modified' as const,
+      additions: 1,
+      deletions: 0,
+      patch: '',
+      hunks: [
+        {
+          header: '@@ -1,0 +1,1 @@',
+          oldStart: 1,
+          oldLines: 0,
+          newStart: 1,
+          newLines: 1,
+          lines: [
+            {
+              type: 'add' as const,
+              oldLineNumber: null,
+              newLineNumber: 1,
+              content: '- `host_permissions`: `http://localhost:3000/*` and `http://127.0.0.1:3000/*`.',
+            },
+          ],
+        },
+      ],
+    },
+    {
+      filename: 'src/lib/log-helper.ts',
+      status: 'modified' as const,
+      additions: 1,
+      deletions: 0,
+      patch: '',
+      hunks: [
+        {
+          header: '@@ -10,0 +10,1 @@',
+          oldStart: 10,
+          oldLines: 0,
+          newStart: 10,
+          newLines: 1,
+          lines: [
+            {
+              type: 'add' as const,
+              oldLineNumber: null,
+              newLineNumber: 10,
+              content: 'console.log(message);',
+            },
+          ],
+        },
+      ],
+    },
+    {
+      filename: 'src/popup/popup.js',
+      status: 'modified' as const,
+      additions: 1,
+      deletions: 0,
+      patch: '',
+      hunks: [
+        {
+          header: '@@ -20,0 +20,1 @@',
+          oldStart: 20,
+          oldLines: 0,
+          newStart: 20,
+          newLines: 1,
+          lines: [
+            {
+              type: 'add' as const,
+              oldLineNumber: null,
+              newLineNumber: 20,
+              content: "listEl.innerHTML = '';",
+            },
+          ],
+        },
+      ],
+    },
+  ];
+
+  const mockAiApp = express();
+  mockAiApp.use(express.json());
+  mockAiApp.post('/v1/chat/completions', (_req, res) => {
+    res.json({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              summary: 'Checked diff.',
+              riskAdjustment: 0,
+              findings: [
+                {
+                  severity: 'medium',
+                  category: 'bug_logic',
+                  title: 'Redundant Double Negation in Win Reason Evaluation',
+                  description: 'Double negation !!winnerId is redundant.',
+                  productionImpact: 'Minor readability issue.',
+                  recommendation: 'Remove !!',
+                  filePath: 'src/process/helper.ts',
+                  lineNumber: 5,
+                  codeSnippet: 'const label = !!winnerId ? "win" : "draw";',
+                  suggestedCode: 'const label = winnerId ? "win" : "draw";',
+                },
+              ],
+            }),
+          },
+        },
+      ],
+    });
+  });
+  const mockServer = mockAiApp.listen(0);
+  const mockPort = (mockServer.address() as { port: number }).port;
+  const suffix = `fp_${Date.now().toString(36)}`;
+  const devUser = registerUserProfile({
+    username: `fp_user_${suffix}`,
+    password: 'StrongPassword123!',
+    displayName: 'FP Tester',
+  });
+
+  try {
+    updateSettings(
+      {
+        aiProvider: 'custom',
+        aiBaseUrl: `http://127.0.0.1:${mockPort}/v1`,
+        aiApiKey: 'test-token',
+      },
+      devUser.user.id
+    );
+
+    const analysis = await analyzeCommitComparison(
+      {
+        comparisonType: 'commit',
+        branch: 'main',
+        commitSha: 'fpcheck123',
+        parentCommitSha: 'parent123',
+        commitMessage: 'docs and popup clear',
+        commitAuthor: 'Dev',
+        commitAuthorEmail: null,
+        committedAt: new Date().toISOString(),
+        compareUrl: null,
+        files: [
+          ...diffFiles,
+          {
+            filename: 'src/process/helper.ts',
+            status: 'modified',
+            additions: 1,
+            deletions: 0,
+            patch: '',
+            hunks: [
+              {
+                header: '@@ -5,0 +5,1 @@',
+                oldStart: 5,
+                oldLines: 0,
+                newStart: 5,
+                newLines: 1,
+                lines: [
+                  {
+                    type: 'add',
+                    oldLineNumber: null,
+                    newLineNumber: 5,
+                    content: 'const label = !!winnerId ? "win" : "draw";',
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        totalAdditions: 4,
+        totalDeletions: 0,
+      },
+      {
+        standards: [std],
+        standardMode: 'default',
+        settingsUserId: devUser.user.id,
+        localLintFindings: [
+          {
+            severity: 'low',
+            category: 'code_quality',
+            title: 'Local lint: no-extra-boolean-cast',
+            description: 'Redundant double negation.',
+            productionImpact: 'Lint',
+            recommendation: 'Resolve no-extra-boolean-cast in src/process/helper.ts.',
+            filePath: 'src/process/helper.ts',
+            lineNumber: 5,
+            codeSnippet: null,
+            ruleId: 'LINT-no-extra-boolean-cast',
+            source: 'static_engine',
+          },
+        ],
+      }
+    );
+
+    // No README localhost, no log-helper console.log, no innerHTML = '', and only 1 merged finding on helper.ts:5
+    assert.equal(analysis.findings.length, 1);
+    assert.equal(analysis.findings[0].filePath, 'src/process/helper.ts');
+  } finally {
+    mockServer.close();
+    getDb().prepare('DELETE FROM users WHERE id = ?').run(devUser.user.id);
+  }
+});
+
+test('generates verified suggestions for MD path aliases, >160 line wraps, Record<string,string> headers, var, and catch(_)', async () => {
+  const tsWorkspace = await fs.mkdtemp(path.join(os.tmpdir(), 'cc-md-fixes-'));
+  try {
+    await fs.writeFile(
+      path.join(tsWorkspace, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          module: 'commonjs',
+          target: 'es2020',
+          moduleResolution: 'node',
+          esModuleInterop: true,
+          baseUrl: './src',
+          noEmit: true,
+        },
+        include: ['src/**/*.ts'],
+      })
+    );
+    await fs.mkdir(path.join(tsWorkspace, 'src', 'lib'), { recursive: true });
+    await fs.mkdir(path.join(tsWorkspace, 'src', 'process'), { recursive: true });
+
+    await fs.writeFile(
+      path.join(tsWorkspace, 'src', 'lib', 'logger.ts'),
+      'export const log = (env: string, msg: string) => console.log(env, msg);\n'
+    );
+
+    const workerLines = [
+      "import { log } from '../lib/logger';",
+      'export function runTask(battleId: string, userId: string, errMsg: string) {',
+      '  const headers: any = {};',
+      "  headers['Content-Type'] = 'application/json';",
+      '  var count = 1;',
+      '  log("PROD", `Battle: ${battleId} - User: ${userId} -- Extended operational trace diagnostic message exceeded limit for testing wrapping logic cleanly: ${errMsg}`);',
+      '  try {',
+      '    return count;',
+      '  } catch (unusedErr) {',
+      '    return 0;',
+      '  }',
+      '}',
+    ];
+    await fs.writeFile(
+      path.join(tsWorkspace, 'src', 'process', 'worker.ts'),
+      workerLines.join('\n')
+    );
+
+    const diffFiles = [
+      {
+        filename: 'src/process/worker.ts',
+        status: 'added' as const,
+        additions: workerLines.length,
+        deletions: 0,
+        patch: '',
+        hunks: [
+          {
+            header: `@@ -0,0 +1,${workerLines.length} @@`,
+            oldStart: 0,
+            oldLines: 0,
+            newStart: 1,
+            newLines: workerLines.length,
+            lines: workerLines.map((content, idx) => ({
+              type: 'add' as const,
+              oldLineNumber: null,
+              newLineNumber: idx + 1,
+              content,
+            })),
+          },
+        ],
+      },
+    ];
+
+    const mdStandard: CodingStandardRecord = {
+      id: 'std-ts-full-fix',
+      title: 'TS Standards',
+      fileName: 'ts.md',
+      language: 'typescript',
+      description: 'TS standards',
+      content: [
+        '- Path aliases only (no deep relative imports).',
+        '- Line length <= 160 chars.',
+        '- Avoid `any`.',
+        '- Never use `var`.',
+      ].join('\n'),
+      isDefault: true,
+      extractedRulesCount: 4,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const comparison: CommitComparisonData = {
+      comparisonType: 'commit',
+      branch: 'main',
+      commitSha: 'mdfix123',
+      parentCommitSha: 'root',
+      commitMessage: 'worker',
+      commitAuthor: 'Dev',
+      commitAuthorEmail: null,
+      committedAt: new Date().toISOString(),
+      compareUrl: null,
+      files: diffFiles,
+      totalAdditions: workerLines.length,
+      totalDeletions: 0,
+    };
+
+    const analysis = await analyzeCommitComparison(comparison, {
+      standards: [mdStandard],
+      standardMode: 'selected',
+      localLintFindings: [
+        {
+          severity: 'low',
+          category: 'code_quality',
+          title: 'Local lint: no-unused-vars',
+          description: "'unusedErr' is defined but never used.",
+          productionImpact: 'Lint warning',
+          recommendation: 'Resolve no-unused-vars in src/process/worker.ts.',
+          filePath: 'src/process/worker.ts',
+          lineNumber: 9,
+          codeSnippet: null,
+          ruleId: 'LINT-no-unused-vars',
+          source: 'static_engine',
+        },
+      ],
+    });
+
+    const suggestions = generateCodeSuggestionsForFindings({
+      findings: analysis.findings.map((f, idx) => ({
+        ...f,
+        id: `f-mdfix-${idx}`,
+        reviewId: 'r-mdfix',
+        repositoryId: 'repo-mdfix',
+        createdAt: new Date().toISOString(),
+      })),
+      diffFiles,
+      projectRoot: tsWorkspace,
+    });
+
+    assert.equal(suggestions.length, analysis.findings.length);
+    assert.equal(
+      suggestions.find((s) => s.lineNumber === 1)?.suggestedCode,
+      "import { log } from 'lib/logger';"
+    );
+    assert.equal(
+      suggestions.find((s) => s.lineNumber === 3)?.suggestedCode,
+      '  const headers: Record<string, string> = {};'
+    );
+    assert.equal(
+      suggestions.find((s) => s.lineNumber === 5)?.suggestedCode,
+      '  const count = 1;'
+    );
+    const wrapped = suggestions.find((s) => s.lineNumber === 6)?.suggestedCode || '';
+    assert.ok(wrapped.includes('\n'));
+    assert.ok(wrapped.split('\n').every((line) => line.length <= 160));
+    assert.equal(
+      suggestions.find((s) => s.lineNumber === 9)?.suggestedCode,
+      '  } catch {'
+    );
+
+    // Also verify ESLint ignores Chrome webextension globals & catch (_)
+    const jsFile = path.join(tsWorkspace, 'popup.js');
+    const jsContent = [
+      'export function saveTab(tab) {',
+      '  try {',
+      '    return chrome.storage.local.set({ tab });',
+      '  } catch (_) {',
+      '    return null;',
+      '  }',
+      '}',
+    ].join('\n');
+    await fs.writeFile(jsFile, jsContent);
+    const lintRes = await runLocalLinters({
+      workspaceRoot: tsWorkspace,
+      changedFiles: [
+        {
+          filename: 'popup.js',
+          status: 'added',
+          additions: 7,
+          deletions: 0,
+          patch: '',
+          hunks: [
+            {
+              header: '@@ -0,0 +1,7 @@',
+              oldStart: 0,
+              oldLines: 0,
+              newStart: 1,
+              newLines: 7,
+              lines: jsContent.split('\n').map((content, i) => ({
+                type: 'add' as const,
+                oldLineNumber: null,
+                newLineNumber: i + 1,
+                content,
+              })),
+            },
+          ],
+        },
+      ],
+      sourceFiles: { 'popup.js': jsContent },
+    });
+    assert.equal(lintRes.findings.length, 0);
+  } finally {
+    await fs.rm(tsWorkspace, { recursive: true, force: true });
   }
 });

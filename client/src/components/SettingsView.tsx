@@ -149,8 +149,7 @@ export function SettingsView({
     }
   }
 
-  async function handleSave(e: React.FormEvent) {
-    e.preventDefault();
+  async function saveSettingsNow() {
     setMsg('');
     setErrorMsg('');
 
@@ -190,6 +189,11 @@ export function SettingsView({
     } finally {
       setSaving(false);
     }
+  }
+
+  async function handleSave(e: React.FormEvent) {
+    e.preventDefault();
+    await saveSettingsNow();
   }
 
   const navTabs: Array<{

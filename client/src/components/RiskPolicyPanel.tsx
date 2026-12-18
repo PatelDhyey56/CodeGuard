@@ -1,16 +1,11 @@
 import { useState } from 'react';
 import {
   AlertTriangle,
-  Ban,
   CheckCircle2,
-  FileWarning,
-  Gauge,
-  Info,
-  Minus,
-  Plus,
+  ChevronDown,
+  ChevronRight,
   RotateCcw,
   ShieldAlert,
-  SlidersHorizontal,
 } from 'lucide-react';
 import { ProductionVerdict, RiskScoringPolicy } from '../types';
 
@@ -37,7 +32,7 @@ export const DEFAULT_RISK_POLICY: RiskScoringPolicy = {
 interface PolicyPreset {
   id: string;
   label: string;
-  tag: string;
+  optionText: string;
   description: string;
   values: Pick<
     RiskScoringPolicy,
@@ -57,29 +52,11 @@ interface PolicyPreset {
 
 const POLICY_PRESETS: PolicyPreset[] = [
   {
-    id: 'strict',
-    label: 'Strict Production',
-    tag: 'High Safety',
-    description: 'Blocks on 1 Critical, 2 High, or critical DB/Infra edits.',
-    values: {
-      blockCriticalCount: 1,
-      blockHighCount: 2,
-      blockMediumCount: 6,
-      blockLowCount: 0,
-      reviewCriticalCount: 1,
-      reviewHighCount: 1,
-      reviewMediumCount: 2,
-      reviewLowCount: 5,
-      blockOnCriticalAreaChanges: true,
-      reviewOnMajorChanges: true,
-      maxDeletedFilesBeforeBlock: 5,
-    },
-  },
-  {
     id: 'balanced',
-    label: 'Balanced',
-    tag: 'Recommended',
-    description: 'Blocks on 1 Critical or 4 High; reviews on 1 High or 3 Medium.',
+    label: 'Balanced (Recommended)',
+    optionText: 'Balanced (Recommended) — Block 1+ critical or 4+ high',
+    description:
+      'Blocks 1+ critical or 4+ high issues; asks for review on 1+ high, 3+ medium, or major changes.',
     values: {
       blockCriticalCount: 1,
       blockHighCount: 4,
@@ -95,10 +72,31 @@ const POLICY_PRESETS: PolicyPreset[] = [
     },
   },
   {
+    id: 'strict',
+    label: 'Strict',
+    optionText: 'Strict — Block 1+ critical, 2+ high, or critical area edits',
+    description:
+      'High-safety mode: blocks 1+ critical, 2+ high, 6+ medium, 5+ deleted files, or critical infra/auth edits.',
+    values: {
+      blockCriticalCount: 1,
+      blockHighCount: 2,
+      blockMediumCount: 6,
+      blockLowCount: 0,
+      reviewCriticalCount: 1,
+      reviewHighCount: 1,
+      reviewMediumCount: 2,
+      reviewLowCount: 5,
+      blockOnCriticalAreaChanges: true,
+      reviewOnMajorChanges: true,
+      maxDeletedFilesBeforeBlock: 5,
+    },
+  },
+  {
     id: 'relaxed',
-    label: 'Relaxed / Advisory',
-    tag: 'Low Friction',
-    description: 'Blocks only on 2+ Critical or 6+ High; fewer interruptions.',
+    label: 'Relaxed',
+    optionText: 'Relaxed — Block 2+ critical or 6+ high',
+    description:
+      'Low-friction mode for fast iteration: blocks only on 2+ critical or 6+ high issues.',
     values: {
       blockCriticalCount: 2,
       blockHighCount: 6,
@@ -110,6 +108,26 @@ const POLICY_PRESETS: PolicyPreset[] = [
       reviewLowCount: 0,
       blockOnCriticalAreaChanges: false,
       reviewOnMajorChanges: false,
+      maxDeletedFilesBeforeBlock: 0,
+    },
+  },
+  {
+    id: 'advisory',
+    label: 'Review Only',
+    optionText: 'Review Only — Never auto-block, only flag for review',
+    description:
+      'Advisory mode: turns off automatic release blocking while flagging critical, high, and medium issues for review.',
+    values: {
+      blockCriticalCount: 0,
+      blockHighCount: 0,
+      blockMediumCount: 0,
+      blockLowCount: 0,
+      reviewCriticalCount: 1,
+      reviewHighCount: 1,
+      reviewMediumCount: 3,
+      reviewLowCount: 0,
+      blockOnCriticalAreaChanges: false,
+      reviewOnMajorChanges: true,
       maxDeletedFilesBeforeBlock: 0,
     },
   },
@@ -132,119 +150,97 @@ function isPresetActive(policy: RiskScoringPolicy, preset: PolicyPreset): boolea
   );
 }
 
-interface CountStepperProps {
+const STANDARD_LIMIT_OPTIONS = [0, 1, 2, 3, 4, 5, 6, 10, 15, 20];
+
+interface LimitSelectProps {
   value: number;
   max: number;
-  accent: 'rose' | 'amber' | 'slate';
+  unitLabel?: string;
   onChange: (next: number) => void;
 }
 
-function CountStepper({ value, max, accent, onChange }: CountStepperProps) {
-  const isDisabled = value <= 0;
-  const activeBorder =
-    accent === 'rose'
-      ? 'border-rose-500/40 bg-rose-950/25'
-      : accent === 'amber'
-        ? 'border-amber-500/40 bg-amber-950/25'
-        : 'border-slate-700 bg-slate-900';
-  const activeText =
-    accent === 'rose'
-      ? 'text-rose-200'
-      : accent === 'amber'
-        ? 'text-amber-200'
-        : 'text-slate-100';
+function LimitSelect({
+  value,
+  max,
+  unitLabel = 'issue',
+  onChange,
+}: LimitSelectProps) {
+  const [customMode, setCustomMode] = useState(
+    () => value > 0 && !STANDARD_LIMIT_OPTIONS.includes(value)
+  );
+  const showCustomInput =
+    customMode || (value > 0 && !STANDARD_LIMIT_OPTIONS.includes(value));
 
   return (
-    <div className="flex items-center gap-1.5">
-      <div
-        className={`inline-flex items-center rounded-lg border overflow-hidden transition-colors ${
-          isDisabled
-            ? 'border-slate-800 bg-slate-950/70'
-            : activeBorder
+    <div className="flex items-center gap-2">
+      <select
+        value={showCustomInput ? 'custom' : String(value)}
+        onChange={(e) => {
+          const raw = e.target.value;
+          if (raw === 'custom') {
+            setCustomMode(true);
+            if (value <= 0) onChange(1);
+          } else {
+            setCustomMode(false);
+            onChange(Number(raw));
+          }
+        }}
+        className={`w-full sm:w-44 px-3 py-1.5 rounded-lg border text-xs transition-colors focus:outline-none ${
+          value === 0
+            ? 'bg-slate-950/60 border-slate-800 text-slate-400'
+            : 'bg-slate-950 border-slate-700 text-slate-100'
         }`}
       >
-        <button
-          type="button"
-          onClick={() => onChange(Math.max(0, value - 1))}
-          disabled={value <= 0}
-          title="Decrease count"
-          className="px-2 py-1.5 text-slate-400 hover:text-slate-100 hover:bg-slate-800/70 disabled:opacity-30 transition-colors"
-        >
-          <Minus className="w-3.5 h-3.5" />
-        </button>
+        <option value="0">Off</option>
+        {STANDARD_LIMIT_OPTIONS.filter((n) => n > 0 && n <= max).map((n) => (
+          <option key={n} value={String(n)}>
+            {n}+ {unitLabel}
+            {n === 1 ? '' : 's'}
+          </option>
+        ))}
+        <option value="custom">Custom...</option>
+      </select>
 
-        {isDisabled ? (
-          <button
-            type="button"
-            onClick={() => onChange(1)}
-            className="px-2.5 py-1 text-[11px] font-medium text-slate-500 hover:text-slate-200 min-w-[54px] text-center"
-            title="Click to enable with 1 issue"
-          >
-            Off
-          </button>
-        ) : (
-          <input
-            type="number"
-            min={0}
-            max={max}
-            value={value}
-            onChange={(e) => {
-              const parsed = Math.round(Number(e.target.value));
-              onChange(
-                Number.isFinite(parsed)
-                  ? Math.max(0, Math.min(max, parsed))
-                  : 0
-              );
-            }}
-            className={`w-12 bg-transparent text-center text-xs font-bold focus:outline-none ${activeText}`}
-          />
-        )}
-
-        <button
-          type="button"
-          onClick={() => onChange(Math.min(max, value + 1))}
-          disabled={value >= max}
-          title="Increase count"
-          className="px-2 py-1.5 text-slate-400 hover:text-slate-100 hover:bg-slate-800/70 disabled:opacity-30 transition-colors"
-        >
-          <Plus className="w-3.5 h-3.5" />
-        </button>
-      </div>
-
-      {!isDisabled && (
-        <button
-          type="button"
-          onClick={() => onChange(0)}
-          className="text-[10px] px-1.5 py-1 rounded text-slate-500 hover:text-slate-200 hover:bg-slate-800 transition-colors"
-          title="Turn rule off"
-        >
-          Turn off
-        </button>
+      {showCustomInput && (
+        <input
+          type="number"
+          min={1}
+          max={max}
+          value={value || 1}
+          onChange={(e) => {
+            const parsed = Math.round(Number(e.target.value));
+            if (!Number.isFinite(parsed)) return;
+            onChange(Math.max(1, Math.min(max, parsed)));
+          }}
+          className="w-20 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100 focus:outline-none"
+        />
       )}
     </div>
   );
 }
 
-interface ToggleSwitchProps {
+function PolicySwitch({
+  checked,
+  onChange,
+  ariaLabel,
+}: {
   checked: boolean;
   onChange: (next: boolean) => void;
-  color: 'rose' | 'amber';
-}
-
-function ToggleSwitch({ checked, onChange, color }: ToggleSwitchProps) {
-  const onBg = color === 'rose' ? 'bg-rose-600' : 'bg-amber-500';
+  ariaLabel: string;
+}) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
+      aria-label={ariaLabel}
       onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ${
-        checked ? onBg : 'bg-slate-700'
+      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-150 ${
+        checked ? 'bg-indigo-600' : 'bg-slate-700'
       }`}
     >
       <span
-        className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow transition duration-200 ${
+        className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow transition duration-150 ${
           checked ? 'translate-x-4' : 'translate-x-0'
         }`}
       />
@@ -252,7 +248,7 @@ function ToggleSwitch({ checked, onChange, color }: ToggleSwitchProps) {
   );
 }
 
-function evaluatePreviewVerdict(
+function evaluateSampleVerdict(
   policy: RiskScoringPolicy,
   sample: {
     critical: number;
@@ -272,37 +268,37 @@ function evaluatePreviewVerdict(
   if (bc > 0 && sample.critical >= bc) {
     return {
       verdict: 'BLOCK_PRODUCTION',
-      reason: `${sample.critical} Critical issue(s) reached your block rule (≥ ${bc}).`,
+      reason: `${sample.critical} critical issue(s) reached the block limit (${bc}+).`,
     };
   }
   if (bh > 0 && sample.high >= bh) {
     return {
       verdict: 'BLOCK_PRODUCTION',
-      reason: `${sample.high} High issue(s) reached your block rule (≥ ${bh}).`,
+      reason: `${sample.high} high issue(s) reached the block limit (${bh}+).`,
     };
   }
   if (bm > 0 && sample.medium >= bm) {
     return {
       verdict: 'BLOCK_PRODUCTION',
-      reason: `${sample.medium} Medium issue(s) reached your block rule (≥ ${bm}).`,
+      reason: `${sample.medium} medium issue(s) reached the block limit (${bm}+).`,
     };
   }
   if (bl > 0 && sample.low >= bl) {
     return {
       verdict: 'BLOCK_PRODUCTION',
-      reason: `${sample.low} Low issue(s) reached your block rule (≥ ${bl}).`,
+      reason: `${sample.low} low issue(s) reached the block limit (${bl}+).`,
     };
   }
   if (policy.blockOnCriticalAreaChanges && sample.criticalArea) {
     return {
       verdict: 'BLOCK_PRODUCTION',
-      reason: 'Critical production area change blocked by your area rule.',
+      reason: 'Critical infrastructure/auth changes are set to block release.',
     };
   }
   if (md > 0 && sample.deleted >= md) {
     return {
       verdict: 'BLOCK_PRODUCTION',
-      reason: `${sample.deleted} deleted source file(s) reached your limit (≥ ${md}).`,
+      reason: `${sample.deleted} deleted file(s) reached the block limit (${md}+).`,
     };
   }
 
@@ -314,37 +310,37 @@ function evaluatePreviewVerdict(
   if (rc > 0 && sample.critical >= rc) {
     return {
       verdict: 'NEEDS_REVIEW',
-      reason: `${sample.critical} Critical issue(s) flagged for review (≥ ${rc}).`,
+      reason: `${sample.critical} critical issue(s) require review (${rc}+).`,
     };
   }
   if (rh > 0 && sample.high >= rh) {
     return {
       verdict: 'NEEDS_REVIEW',
-      reason: `${sample.high} High issue(s) flagged for review (≥ ${rh}).`,
+      reason: `${sample.high} high issue(s) require review (${rh}+).`,
     };
   }
   if (rm > 0 && sample.medium >= rm) {
     return {
       verdict: 'NEEDS_REVIEW',
-      reason: `${sample.medium} Medium issue(s) flagged for review (≥ ${rm}).`,
+      reason: `${sample.medium} medium issue(s) require review (${rm}+).`,
     };
   }
   if (rl > 0 && sample.low >= rl) {
     return {
       verdict: 'NEEDS_REVIEW',
-      reason: `${sample.low} Low issue(s) flagged for review (≥ ${rl}).`,
+      reason: `${sample.low} low issue(s) require review (${rl}+).`,
     };
   }
   if ((policy.reviewOnMajorChanges ?? true) && sample.criticalArea) {
     return {
       verdict: 'NEEDS_REVIEW',
-      reason: 'Major production area change flagged for review.',
+      reason: 'Major area edits are set to require review.',
     };
   }
 
   return {
     verdict: 'SAFE_TO_DEPLOY',
-    reason: 'Below all Review and Block limits — safe to deploy.',
+    reason: 'Within all limits — ready to deploy.',
   };
 }
 
@@ -357,11 +353,13 @@ export function RiskPolicyPanel({
   onChange: (next: RiskScoringPolicy) => void;
   onReset: () => void;
 }) {
-  const [simCounts, setSimCounts] = useState({
+  const [showTester, setShowTester] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [sample, setSample] = useState({
     critical: 0,
     high: 1,
     medium: 2,
-    low: 1,
+    low: 0,
     deleted: 0,
     criticalArea: false,
   });
@@ -370,457 +368,486 @@ export function RiskPolicyPanel({
     isPresetActive(policy, preset)
   );
 
-  const severityRows: Array<{
-    key: 'critical' | 'high' | 'medium' | 'low';
-    label: string;
-    badgeClass: string;
-    description: string;
-    blockField:
-      | 'blockCriticalCount'
-      | 'blockHighCount'
-      | 'blockMediumCount'
-      | 'blockLowCount';
-    reviewField:
-      | 'reviewCriticalCount'
-      | 'reviewHighCount'
-      | 'reviewMediumCount'
-      | 'reviewLowCount';
-    defaultBlock: number;
-    defaultReview: number;
-    max: number;
-  }> = [
+  const severityRows = [
     {
       key: 'critical',
-      label: 'Critical Issues',
-      badgeClass: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
-      description: 'Security leaks, production crashes, data corruption, broken auth.',
-      blockField: 'blockCriticalCount',
-      reviewField: 'reviewCriticalCount',
-      defaultBlock: 1,
+      label: 'Critical',
+      dotClass: 'bg-rose-400',
+      hint: 'Secrets, auth bypass, crashes, data loss',
+      reviewField: 'reviewCriticalCount' as const,
+      blockField: 'blockCriticalCount' as const,
       defaultReview: 1,
+      defaultBlock: 1,
       max: 50,
     },
     {
       key: 'high',
-      label: 'High Issues',
-      badgeClass: 'bg-orange-500/15 text-orange-300 border-orange-500/35',
-      description: 'Runtime exceptions, null dereferences, unsafe queries, race bugs.',
-      blockField: 'blockHighCount',
-      reviewField: 'reviewHighCount',
-      defaultBlock: 4,
+      label: 'High',
+      dotClass: 'bg-orange-400',
+      hint: 'Runtime errors, unsafe queries, XSS',
+      reviewField: 'reviewHighCount' as const,
+      blockField: 'blockHighCount' as const,
       defaultReview: 1,
+      defaultBlock: 4,
       max: 100,
     },
     {
       key: 'medium',
-      label: 'Medium Issues',
-      badgeClass: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
-      description: 'Missing guards, reliability edge cases, validation gaps.',
-      blockField: 'blockMediumCount',
-      reviewField: 'reviewMediumCount',
-      defaultBlock: 0,
+      label: 'Medium',
+      dotClass: 'bg-amber-400',
+      hint: 'Validation gaps, edge-case bugs, type bypasses',
+      reviewField: 'reviewMediumCount' as const,
+      blockField: 'blockMediumCount' as const,
       defaultReview: 3,
+      defaultBlock: 0,
       max: 200,
     },
     {
       key: 'low',
-      label: 'Low Issues',
-      badgeClass: 'bg-sky-500/15 text-sky-300 border-sky-500/35',
-      description: 'Code quality suggestions, maintainability, minor cleanup.',
-      blockField: 'blockLowCount',
-      reviewField: 'reviewLowCount',
-      defaultBlock: 0,
+      label: 'Low',
+      dotClass: 'bg-sky-400',
+      hint: 'Code style, lint cleanup, minor refactors',
+      reviewField: 'reviewLowCount' as const,
+      blockField: 'blockLowCount' as const,
       defaultReview: 0,
+      defaultBlock: 0,
       max: 500,
     },
   ];
 
-  const activeBlockChips = severityRows
-    .map((row) => ({
-      label: row.label.replace(' Issues', ''),
-      val: policy[row.blockField] ?? row.defaultBlock,
-    }))
-    .filter((x) => x.val > 0);
+  const conflicts = severityRows.filter((row) => {
+    const rev = policy[row.reviewField] ?? row.defaultReview;
+    const blk = policy[row.blockField] ?? row.defaultBlock;
+    return rev > 0 && blk > 0 && blk < rev;
+  });
 
-  const activeReviewChips = severityRows
-    .map((row) => ({
-      label: row.label.replace(' Issues', ''),
-      val: policy[row.reviewField] ?? row.defaultReview,
-    }))
-    .filter((x) => x.val > 0);
+  const alignConflicts = () => {
+    const next = { ...policy };
+    for (const row of conflicts) {
+      const blk = next[row.blockField] ?? row.defaultBlock;
+      if (blk > 0) next[row.reviewField] = blk;
+    }
+    onChange(next);
+  };
 
-  const simEval = evaluatePreviewVerdict(policy, simCounts);
+  const simEval = evaluateSampleVerdict(policy, sample);
 
   return (
-    <div className="space-y-5">
-      {/* Header + Presets Card */}
-      <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <Gauge className="w-4 h-4 text-rose-400" />
-              <h2 className="text-base font-semibold text-slate-100">
-                Release &amp; Risk Policy
-              </h2>
-              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
-                {activePreset ? `${activePreset.label} Preset` : 'Custom Rules'}
-              </span>
-            </div>
-            <p className="text-xs text-slate-300 leading-relaxed">
-              Set simple issue counts for when CodeGuard should pass a commit, ask for review, or block deployment.
+    <div className="space-y-4">
+      <div className="bg-slate-900/70 border border-slate-800 rounded-xl divide-y divide-slate-800/80 cg-card">
+        {/* Card Header */}
+        <div className="p-5 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-100">
+              Release &amp; Risk Policy
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Define when reviews pass, require manual approval, or block deployment across your owned repositories.
             </p>
           </div>
           <button
             type="button"
             onClick={onReset}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 hover:border-slate-700 text-xs font-medium text-slate-300 hover:text-slate-100 transition-colors"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700/80 bg-slate-950/60 hover:bg-slate-800 text-xs font-medium text-slate-300 hover:text-slate-100 transition-colors"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             Reset Defaults
           </button>
         </div>
 
-        <div className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl bg-indigo-950/30 border border-indigo-500/30 text-xs text-indigo-100">
-          <Info className="w-4 h-4 text-indigo-300 shrink-0 mt-0.5" />
-          <span>
-            This policy applies to <strong>all projects you own</strong>. Whenever you save changes here, CodeGuard automatically updates your owned project statuses and syncs their project <code className="font-mono text-indigo-200">.md</code> context files.
-          </span>
+        {/* Issue Thresholds Section (includes Policy Preset Dropdown) */}
+        <div className="p-5 space-y-4">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-100">
+                Issue Thresholds
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Pick a preset or fine-tune each severity limit below. Changing a preset updates all thresholds and guardrails below.
+              </p>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 shrink-0">
+              <label
+                htmlFor="risk-policy-preset"
+                className="text-xs font-medium text-slate-300 whitespace-nowrap"
+              >
+                Policy Preset:
+              </label>
+              <select
+                id="risk-policy-preset"
+                value={activePreset ? activePreset.id : 'custom'}
+                onChange={(e) => {
+                  const chosen = POLICY_PRESETS.find((p) => p.id === e.target.value);
+                  if (chosen) {
+                    onChange({ ...policy, ...chosen.values });
+                  }
+                }}
+                className="w-full sm:w-80 px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-medium text-slate-100 focus:outline-none"
+              >
+                {POLICY_PRESETS.map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.optionText}
+                  </option>
+                ))}
+                {!activePreset && (
+                  <option value="custom">
+                    Custom — Manually edited rules
+                  </option>
+                )}
+              </select>
+            </div>
+          </div>
+
+          <div className="px-3.5 py-2.5 rounded-lg bg-slate-950/60 border border-slate-800/90 text-[11px] text-slate-300">
+            <span className="font-semibold text-indigo-300">
+              {activePreset ? activePreset.label : 'Custom Policy'}:
+            </span>{' '}
+            {activePreset
+              ? activePreset.description
+              : 'You are using custom issue counts or guardrails. Select any preset above to revert to a standard template.'}
+          </div>
+
+          {conflicts.length > 0 && (
+            <div className="p-3 rounded-lg bg-amber-950/30 border border-amber-500/40 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>
+                  For {conflicts.map((c) => c.label).join(', ')}, Block is lower than Review, so commits will jump straight to Blocked.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={alignConflicts}
+                className="px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-[11px] font-medium text-amber-100"
+              >
+                Align limits
+              </button>
+            </div>
+          )}
+
+          <div className="rounded-lg border border-slate-800 overflow-hidden">
+            <div className="hidden sm:grid sm:grid-cols-12 gap-4 px-4 py-2.5 bg-slate-950/60 border-b border-slate-800 text-[11px] font-medium text-slate-400">
+              <div className="col-span-5">Issue Severity</div>
+              <div className="col-span-3">Ask for Review</div>
+              <div className="col-span-4">Block Release</div>
+            </div>
+
+            <div className="divide-y divide-slate-800/80">
+              {severityRows.map((row) => {
+                const reviewVal = policy[row.reviewField] ?? row.defaultReview;
+                const blockVal = policy[row.blockField] ?? row.defaultBlock;
+                return (
+                  <div
+                    key={row.key}
+                    className="px-4 py-3 grid grid-cols-1 sm:grid-cols-12 gap-3 sm:gap-4 items-center"
+                  >
+                    <div className="sm:col-span-5">
+                      <div className="flex items-center gap-2">
+                        <span className={`w-2 h-2 rounded-full ${row.dotClass}`} />
+                        <span className="text-xs font-semibold text-slate-100">
+                          {row.label}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-0.5 pl-4">
+                        {row.hint}
+                      </p>
+                    </div>
+
+                    <div className="sm:col-span-3 flex sm:block items-center justify-between gap-2">
+                      <span className="sm:hidden text-[11px] text-slate-400">
+                        Ask for Review:
+                      </span>
+                      <LimitSelect
+                        value={reviewVal}
+                        max={row.max}
+                        onChange={(next) =>
+                          onChange({ ...policy, [row.reviewField]: next })
+                        }
+                      />
+                    </div>
+
+                    <div className="sm:col-span-4 flex sm:block items-center justify-between gap-2">
+                      <span className="sm:hidden text-[11px] text-slate-400">
+                        Block Release:
+                      </span>
+                      <LimitSelect
+                        value={blockVal}
+                        max={row.max}
+                        onChange={(next) =>
+                          onChange({ ...policy, [row.blockField]: next })
+                        }
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         </div>
 
-        {/* Preset Picker */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          {POLICY_PRESETS.map((preset) => {
-            const active = activePreset?.id === preset.id;
-            return (
-              <button
-                key={preset.id}
-                type="button"
-                onClick={() => onChange({ ...policy, ...preset.values })}
-                className={`text-left p-3.5 rounded-xl border transition-all ${
-                  active
-                    ? 'bg-indigo-600/15 border-indigo-500/60 shadow-sm'
-                    : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
+        {/* Bottom Section: Guardrails & File Rules (clean switches) */}
+        <div className="p-5 space-y-3">
+          <div>
+            <h3 className="text-xs font-semibold text-slate-100">
+              Release Guardrails
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Toggle extra protections for sensitive production areas and bulk file deletions.
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-slate-800 divide-y divide-slate-800/80">
+            <div className="px-4 py-3 flex items-center justify-between gap-4">
+              <div>
+                <div className="text-xs font-medium text-slate-100">
+                  Block critical area changes
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  Automatically block releases that modify critical database, auth, or container files.
+                </div>
+              </div>
+              <PolicySwitch
+                checked={Boolean(policy.blockOnCriticalAreaChanges)}
+                ariaLabel="Block critical area changes"
+                onChange={(next) =>
+                  onChange({
+                    ...policy,
+                    blockOnCriticalAreaChanges: next,
+                  })
+                }
+              />
+            </div>
+
+            <div className="px-4 py-3 flex items-center justify-between gap-4">
+              <div>
+                <div className="text-xs font-medium text-slate-100">
+                  Flag major changes for review
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  Ask for manual review when dependencies, environment configs, or API contracts change.
+                </div>
+              </div>
+              <PolicySwitch
+                checked={policy.reviewOnMajorChanges ?? true}
+                ariaLabel="Flag major changes for review"
+                onChange={(next) =>
+                  onChange({
+                    ...policy,
+                    reviewOnMajorChanges: next,
+                  })
+                }
+              />
+            </div>
+
+            <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <div className="text-xs font-medium text-slate-100">
+                  Block bulk source file deletions
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  Stop release when too many non-test source files are deleted in one commit.
+                </div>
+              </div>
+              <div className="flex items-center gap-3 shrink-0">
+                {(policy.maxDeletedFilesBeforeBlock ?? 0) > 0 && (
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300">
+                    <span>Limit:</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={500}
+                      value={policy.maxDeletedFilesBeforeBlock ?? 5}
+                      onChange={(e) => {
+                        const parsed = Math.round(Number(e.target.value));
+                        if (!Number.isFinite(parsed)) return;
+                        onChange({
+                          ...policy,
+                          maxDeletedFilesBeforeBlock: Math.max(
+                            1,
+                            Math.min(500, parsed)
+                          ),
+                        });
+                      }}
+                      className="w-16 px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-xs text-center text-slate-100 focus:outline-none"
+                    />
+                    <span className="text-slate-400">files</span>
+                  </label>
+                )}
+                <PolicySwitch
+                  checked={(policy.maxDeletedFilesBeforeBlock ?? 0) > 0}
+                  ariaLabel="Block bulk source file deletions"
+                  onChange={(next) =>
+                    onChange({
+                      ...policy,
+                      maxDeletedFilesBeforeBlock: next ? 5 : 0,
+                    })
+                  }
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Bottom Section: Quick Policy Test & Advanced Score Weights */}
+        <div className="divide-y divide-slate-800/80">
+          <div>
+            <button
+              type="button"
+              onClick={() => setShowTester((v) => !v)}
+              className="w-full px-5 py-3.5 flex items-center justify-between text-left hover:bg-slate-950/35 transition-colors"
+            >
+              <div className="flex items-center gap-2 text-xs font-medium text-slate-200">
+                {showTester ? (
+                  <ChevronDown className="w-4 h-4 text-slate-400" />
+                ) : (
+                  <ChevronRight className="w-4 h-4 text-slate-400" />
+                )}
+                <span>Test Policy Behavior</span>
+              </div>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                  simEval.verdict === 'BLOCK_PRODUCTION'
+                    ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                    : simEval.verdict === 'NEEDS_REVIEW'
+                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                      : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-slate-100">
-                    {preset.label}
-                  </span>
+                Sample: {simEval.verdict.replace(/_/g, ' ')}
+              </span>
+            </button>
+
+            {showTester && (
+              <div className="px-5 pb-5 pt-3 space-y-3 bg-slate-950/30 border-t border-slate-800/60">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs items-end">
+                  {(
+                    [
+                      ['critical', 'Critical Issues'],
+                      ['high', 'High Issues'],
+                      ['medium', 'Medium Issues'],
+                      ['low', 'Low Issues'],
+                      ['deleted', 'Deleted Files'],
+                    ] as const
+                  ).map(([field, label]) => (
+                    <label key={field} className="block space-y-1">
+                      <span className="text-[11px] text-slate-400">{label}</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={500}
+                        value={sample[field]}
+                        onChange={(e) => {
+                          const val = Math.max(
+                            0,
+                            Math.round(Number(e.target.value) || 0)
+                          );
+                          setSample((s) => ({ ...s, [field]: val }));
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100"
+                      />
+                    </label>
+                  ))}
+
+                  <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 h-[34px]">
+                    <span className="text-[11px] text-slate-300">
+                      Critical Area
+                    </span>
+                    <PolicySwitch
+                      checked={sample.criticalArea}
+                      ariaLabel="Simulate critical area edit"
+                      onChange={(next) =>
+                        setSample((s) => ({ ...s, criticalArea: next }))
+                      }
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg bg-slate-950/70 border border-slate-800 text-xs">
+                  <div className="flex items-center gap-2 text-slate-300">
+                    {simEval.verdict === 'SAFE_TO_DEPLOY' ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    ) : simEval.verdict === 'NEEDS_REVIEW' ? (
+                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                    ) : (
+                      <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0" />
+                    )}
+                    <span>{simEval.reason}</span>
+                  </div>
                   <span
-                    className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                      active
-                        ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-400/40'
-                        : 'bg-slate-800 text-slate-400'
+                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+                      simEval.verdict === 'BLOCK_PRODUCTION'
+                        ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                        : simEval.verdict === 'NEEDS_REVIEW'
+                          ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                          : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
                     }`}
                   >
-                    {active ? 'Active' : preset.tag}
+                    {simEval.verdict.replace(/_/g, ' ')}
                   </span>
                 </div>
-                <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
-                  {preset.description}
-                </p>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* 3 Clear Verdict Outcomes */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          <div className="p-3.5 rounded-xl bg-emerald-950/20 border border-emerald-500/30 space-y-2">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
-              Safe to Deploy
-            </div>
-            <p className="text-[11px] text-slate-300 leading-relaxed">
-              Approved automatically when issues stay under every Review and Block limit below.
-            </p>
-          </div>
-
-          <div className="p-3.5 rounded-xl bg-amber-950/20 border border-amber-500/30 space-y-2">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-300">
-              <AlertTriangle className="w-4 h-4 shrink-0" />
-              Needs Review When
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {activeReviewChips.map((chip) => (
-                <span
-                  key={chip.label}
-                  className="px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-[11px] text-amber-200 font-medium"
-                >
-                  {chip.val}+ {chip.label}
-                </span>
-              ))}
-              {(policy.reviewOnMajorChanges ?? true) && (
-                <span className="px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-[11px] text-amber-200 font-medium">
-                  Major Area Edit
-                </span>
-              )}
-              {activeReviewChips.length === 0 &&
-                !(policy.reviewOnMajorChanges ?? true) && (
-                  <span className="text-[11px] text-slate-400">
-                    All review triggers turned off
-                  </span>
-                )}
-            </div>
-          </div>
-
-          <div className="p-3.5 rounded-xl bg-rose-950/20 border border-rose-500/30 space-y-2">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-rose-300">
-              <Ban className="w-4 h-4 shrink-0" />
-              Block Production When
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {activeBlockChips.map((chip) => (
-                <span
-                  key={chip.label}
-                  className="px-2 py-0.5 rounded-md bg-rose-500/15 border border-rose-500/30 text-[11px] text-rose-200 font-medium"
-                >
-                  {chip.val}+ {chip.label}
-                </span>
-              ))}
-              {policy.blockOnCriticalAreaChanges && (
-                <span className="px-2 py-0.5 rounded-md bg-rose-500/15 border border-rose-500/30 text-[11px] text-rose-200 font-medium">
-                  Critical Area Edit
-                </span>
-              )}
-              {(policy.maxDeletedFilesBeforeBlock ?? 0) > 0 && (
-                <span className="px-2 py-0.5 rounded-md bg-rose-500/15 border border-rose-500/30 text-[11px] text-rose-200 font-medium">
-                  {policy.maxDeletedFilesBeforeBlock}+ Deleted Files
-                </span>
-              )}
-              {activeBlockChips.length === 0 &&
-                !policy.blockOnCriticalAreaChanges &&
-                (policy.maxDeletedFilesBeforeBlock ?? 0) === 0 && (
-                  <span className="text-[11px] text-slate-400">
-                    No automatic release blocks enabled
-                  </span>
-                )}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Unified Severity Count Matrix */}
-      <div className="bg-slate-900/70 border border-slate-800 rounded-xl overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-950/50">
-          <div className="flex items-center gap-2">
-            <SlidersHorizontal className="w-4 h-4 text-indigo-400" />
-            <h3 className="text-xs font-semibold text-slate-100">
-              Issue Count Limits by Severity
-            </h3>
-          </div>
-          <span className="text-[11px] text-slate-400">
-            Use + / − buttons to set exact issue counts or turn any rule Off
-          </span>
-        </div>
-
-        <div className="divide-y divide-slate-800/80">
-          {severityRows.map((row) => {
-            const blockVal = policy[row.blockField] ?? row.defaultBlock;
-            const reviewVal = policy[row.reviewField] ?? row.defaultReview;
-            return (
-              <div
-                key={row.key}
-                className="px-5 py-4 grid grid-cols-1 lg:grid-cols-12 gap-4 items-center hover:bg-slate-950/35 transition-colors"
-              >
-                <div className="lg:col-span-5 space-y-1">
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold ${row.badgeClass}`}
-                    >
-                      {row.label}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-400">{row.description}</p>
-                </div>
-
-                <div className="lg:col-span-3 space-y-1">
-                  <div className="text-xs font-medium text-amber-200">
-                    Ask for Review when ≥
-                  </div>
-                  <CountStepper
-                    value={reviewVal}
-                    max={row.max}
-                    accent="amber"
-                    onChange={(next) =>
-                      onChange({ ...policy, [row.reviewField]: next })
-                    }
-                  />
-                </div>
-
-                <div className="lg:col-span-4 space-y-1">
-                  <div className="text-xs font-medium text-rose-200">
-                    Block Production when ≥
-                  </div>
-                  <CountStepper
-                    value={blockVal}
-                    max={row.max}
-                    accent="rose"
-                    onChange={(next) =>
-                      onChange({ ...policy, [row.blockField]: next })
-                    }
-                  />
-                </div>
               </div>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Extra Guardrails (Area & Deleted Files) */}
-      <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-3.5">
-        <div className="flex items-center gap-2">
-          <ShieldAlert className="w-4 h-4 text-amber-400" />
-          <h3 className="text-xs font-semibold text-slate-100">
-            Additional Production Blockages &amp; Guardrails
-          </h3>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 flex items-start justify-between gap-3">
-            <div className="space-y-1">
-              <div className="text-xs font-semibold text-rose-200">
-                Block Critical Area Changes
-              </div>
-              <p className="text-[11px] text-slate-400 leading-relaxed">
-                Automatically block release when critical database migrations, auth, or infra configs change.
-              </p>
-            </div>
-            <ToggleSwitch
-              checked={Boolean(policy.blockOnCriticalAreaChanges)}
-              color="rose"
-              onChange={(next) =>
-                onChange({ ...policy, blockOnCriticalAreaChanges: next })
-              }
-            />
+            )}
           </div>
 
-          <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 flex items-start justify-between gap-3">
-            <div className="space-y-1">
-              <div className="text-xs font-semibold text-amber-200">
-                Review Major Area Changes
-              </div>
-              <p className="text-[11px] text-slate-400 leading-relaxed">
-                Flag for manual review whenever dependencies, env configs, database, or Docker files change.
-              </p>
-            </div>
-            <ToggleSwitch
-              checked={policy.reviewOnMajorChanges ?? true}
-              color="amber"
-              onChange={(next) =>
-                onChange({ ...policy, reviewOnMajorChanges: next })
-              }
-            />
-          </div>
-
-          <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
-              <FileWarning className="w-3.5 h-3.5 text-rose-300" />
-              Deleted Source Files Limit
-            </div>
-            <p className="text-[11px] text-slate-400">
-              Block release if this many non-test files are removed at once:
-            </p>
-            <CountStepper
-              value={policy.maxDeletedFilesBeforeBlock ?? 0}
-              max={500}
-              accent="rose"
-              onChange={(next) =>
-                onChange({ ...policy, maxDeletedFilesBeforeBlock: next })
-              }
-            />
-          </div>
-        </div>
-      </div>
-
-      {/* Interactive Live Policy Tester */}
-      <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <div className="text-xs font-semibold text-slate-100">
-              Try Your Policy (Live Test)
-            </div>
-            <div className="text-[11px] text-slate-400">
-              Adjust sample issue counts below to verify what verdict CodeGuard will produce:
-            </div>
-          </div>
-          <span
-            className={`px-3 py-1 rounded-full text-xs font-bold border ${
-              simEval.verdict === 'BLOCK_PRODUCTION'
-                ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
-                : simEval.verdict === 'NEEDS_REVIEW'
-                  ? 'bg-amber-500/20 border-amber-500/50 text-amber-200'
-                  : 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
-            }`}
-          >
-            {simEval.verdict.replace(/_/g, ' ')}
-          </span>
-        </div>
-
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-[11px]">
-          {(
-            [
-              ['critical', 'Critical'],
-              ['high', 'High'],
-              ['medium', 'Medium'],
-              ['low', 'Low'],
-              ['deleted', 'Deleted Files'],
-            ] as const
-          ).map(([field, label]) => (
-            <div
-              key={field}
-              className="p-2 rounded-lg bg-slate-900 border border-slate-800 flex flex-col gap-1"
+            <button
+              type="button"
+              onClick={() => setShowAdvanced((v) => !v)}
+              className="w-full px-5 py-3.5 flex items-center justify-between text-left hover:bg-slate-950/35 transition-colors"
             >
-              <span className="text-slate-400 font-medium">{label}</span>
-              <div className="flex items-center justify-between gap-1">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setSimCounts((s) => ({
-                      ...s,
-                      [field]: Math.max(0, s[field] - 1),
-                    }))
-                  }
-                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
-                >
-                  −
-                </button>
-                <span className="font-mono font-bold text-slate-100">
-                  {simCounts[field]}
-                </span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setSimCounts((s) => ({ ...s, [field]: s[field] + 1 }))
-                  }
-                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
-                >
-                  +
-                </button>
+              <div className="flex items-center gap-2 text-xs font-medium text-slate-200">
+                {showAdvanced ? (
+                  <ChevronDown className="w-4 h-4 text-slate-400" />
+                ) : (
+                  <ChevronRight className="w-4 h-4 text-slate-400" />
+                )}
+                <span>Score Weights &amp; Thresholds (Advanced)</span>
               </div>
-            </div>
-          ))}
+              <span className="text-[11px] text-slate-400">
+                Weights {policy.criticalWeight}/{policy.highWeight}/{policy.mediumWeight}/{policy.lowWeight} • Floors {policy.reviewThreshold}/{policy.blockThreshold}
+              </span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() =>
-              setSimCounts((s) => ({ ...s, criticalArea: !s.criticalArea }))
-            }
-            className={`p-2 rounded-lg border text-left transition-colors ${
-              simCounts.criticalArea
-                ? 'bg-rose-950/40 border-rose-500/40 text-rose-200'
-                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <div className="font-medium">Area Change</div>
-            <div className="font-semibold mt-0.5">
-              {simCounts.criticalArea ? 'Critical Edit' : 'Normal'}
-            </div>
-          </button>
-        </div>
-
-        <div className="text-[11px] text-slate-300">
-          Result: <span className="text-slate-100 font-medium">{simEval.reason}</span>
+            {showAdvanced && (
+              <div className="px-5 pb-5 pt-3 space-y-3 bg-slate-950/30 border-t border-slate-800/60">
+                <p className="text-[11px] text-slate-400">
+                  Points added per issue to calculate the 0–100 Risk Score and minimum score floors.
+                </p>
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                  {(
+                    [
+                      ['criticalWeight', 'Critical Weight', 0, 100],
+                      ['highWeight', 'High Weight', 0, 100],
+                      ['mediumWeight', 'Medium Weight', 0, 50],
+                      ['lowWeight', 'Low Weight', 0, 25],
+                      ['reviewThreshold', 'Review Floor', 1, 99],
+                      ['blockThreshold', 'Block Floor', 1, 100],
+                    ] as const
+                  ).map(([field, label, min, max]) => (
+                    <label key={field} className="block space-y-1">
+                      <span className="text-[11px] text-slate-400">{label}</span>
+                      <input
+                        type="number"
+                        min={min}
+                        max={max}
+                        value={policy[field]}
+                        onChange={(e) => {
+                          const parsed = Math.round(Number(e.target.value));
+                          if (!Number.isFinite(parsed)) return;
+                          onChange({
+                            ...policy,
+                            [field]: Math.max(min, Math.min(max, parsed)),
+                          });
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100"
+                      />
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>

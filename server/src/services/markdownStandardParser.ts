@@ -32,7 +32,7 @@ const LANGUAGE_FILE_PATTERNS: Record<string, RegExp> = {
   js: /\.(js|jsx|mjs|cjs)$/i,
   nodejs: /\.(ts|tsx|js|jsx|mjs|cjs)$/i,
   node: /\.(ts|tsx|js|jsx|mjs|cjs)$/i,
-  react: /\.(tsx|jsx|ts|js)$/i,
+  react: /\.(tsx|jsx)$/i,
   python: /\.py$/i,
   py: /\.py$/i,
   go: /\.go$/i,
@@ -157,6 +157,8 @@ const SKIPPED_GENERIC_TOKENS = new Set([
   'error',
   'void',
   'never',
+  'unknown',
+  'fetch',
   'const',
   'let',
   'async',
@@ -273,8 +275,8 @@ function buildTokenMatcher(rawToken: string): ((content: string) => boolean) | n
     const rx = /\bvar\s+[a-zA-Z_$]/;
     return (c) => rx.test(c);
   }
-  if (token === 'any' || token === ': any' || token === 'unknown') {
-    const rx = token === 'unknown' ? /:\s*unknown\b|\bas\s+unknown\b/ : /:\s*any\b|\bas\s+any\b/;
+  if (token === 'any' || token === ': any') {
+    const rx = /:\s*any\b|\bas\s+any\b/;
     return (c) => rx.test(c);
   }
   if (token === 'console.log' || token === 'console.log()') {
@@ -544,6 +546,12 @@ export function evaluateMarkdownStandardsOnComparison(
             if (rule.token === 'process.env' && ENV_CONFIG_FILE_PATTERN.test(file.filename)) {
               continue;
             }
+            if (
+              (rule.token === 'console.log' || rule.token === 'console.log()') &&
+              /(?:^|\/)(?:log-helper|logger)\.[jt]sx?$/i.test(file.filename)
+            ) {
+              continue;
+            }
             if (!languageMatchesFile(rule.targetLanguage || std.language, file.filename)) {
               continue;
             }
@@ -553,11 +561,22 @@ export function evaluateMarkdownStandardsOnComparison(
             if (seen.has(dedupeKey)) continue;
             seen.add(dedupeKey);
 
-            // Cap per rule per file to keep output concise
+            // Cap noisy style/type rules per file and per review to keep signal-to-noise high
+            const isAnyRule = rule.token === 'any' || rule.token === ': any';
+            const isLineLenRule = rule.token.startsWith('line>');
+            const isRelImportRule = rule.token === '../';
+            const fileLimit = isAnyRule ? 1 : isLineLenRule ? 2 : 3;
+            const reviewLimit = isAnyRule ? 5 : isLineLenRule || isRelImportRule ? 6 : 20;
+
             const countForRuleInFile = findings.filter(
               (f) => f.ruleId === rule.id && f.filePath === file.filename
             ).length;
-            if (countForRuleInFile >= 3) continue;
+            if (countForRuleInFile >= fileLimit) continue;
+
+            const countForTokenInReview = findings.filter(
+              (f) => f.title === rule.title
+            ).length;
+            if (countForTokenInReview >= reviewLimit) continue;
 
             findings.push({
               severity: rule.severity,

@@ -1,7 +1,8 @@
 # CodeGuard AI — Project Description & Feature Specification
 
-> [!NOTE]
-> **Living Documentation Rule:** Whenever a new feature is added or existing functionality is updated in this repository, update the corresponding sections and the **Feature & Change Log** at the bottom of this file so `PROJECT_DESCRIPTION.md` always reflects the current state of the application.
+> [!IMPORTANT]
+> **Mandatory Living Documentation Rule (Developers & AI Agents):**
+> Whenever you **implement a new feature**, **change an API/DB schema**, or **update existing UI/backend behavior** in this repository, you **MUST update this `PROJECT_DESCRIPTION.md` file** (Folder Structure, Modules & Capabilities, Schema/API lists, and the **Feature & Change Log** below) as part of the same task. This file is the single project-wide reference so any developer or AI agent can immediately understand the entire architecture and current behavior.
 
 ---
 
@@ -21,33 +22,37 @@
 code-checker/
 ├── .env.example                 # Environment variable template
 ├── .gitignore                   # Ignores node_modules, dist, data/*.db*, .env*, logs, IDE files
-├── package.json                 # Root workspace scripts (dev, build, start, test, install:all)
+├── package.json                 # Root workspace scripts (dev, build, start, test, install:all, checkers:install)
 ├── README.md                    # Quick start & overview
 ├── PROJECT_DESCRIPTION.md       # Complete living project description & feature tracker (this file)
-├── data/                        # Runtime SQLite database directory (gitignored)
+├── data/                        # Runtime SQLite DB, uploaded workspaces & local checker binaries (gitignored)
 │
 ├── server/
 │   ├── package.json
 │   ├── tsconfig.json
+│   ├── checkers/                # Local checker profiles & ESLint config (eslint.config.mjs, python.md, php-laravel.md, csharp-unity.md, javascript-typescript.md)
 │   └── src/
 │       ├── index.ts             # Express HTTP server, Helmet/CORS, API routes, scheduler lifecycle
 │       ├── config/env.ts        # Centralized environment config loader
+│       ├── scripts/
+│       │   └── installLocalCheckers.ts # Installs local ESLint, Ruff, PHPCS & Laravel Pint under data/checkers/
 │       ├── types/index.ts       # Shared backend TypeScript domain interfaces
 │       ├── utils/
 │       │   ├── crypto.ts        # AES-256-GCM encryption/decryption for tokens & webhooks
-│       │   └── logger.ts        # Structured server logger
+│       │   ├── logger.ts        # Structured server logger
+│       │   └── zipBuilder.ts    # Pure-Node ZIP archive builder for Web VS Code approved fix downloads
 │       ├── db/
 │       │   └── database.ts      # SQLite schema, migrations, analytics queries, and CRUD layer
 │       ├── services/
 │       │   ├── analyzer.test.ts          # Unit & integration tests (node:test via tsx)
 │       │   ├── authService.ts            # Registration, login, session tokens & 10-char User ID generation
-│       │   ├── codeAnalyzer.ts           # Static diff rules, Major Production Changes, Risk Score engine, LLM runner
-│       │   ├── codeSuggestionEngine.ts   # Automated per-finding code fix generation & 1-commit/zip bundling
+│       │   ├── codeAnalyzer.ts           # Static diff rules, Major Production Changes, Risk Score engine, LLM runner & AI fix synthesis
+│       │   ├── codeSuggestionEngine.ts   # Deterministic + TS-verified code fix generation & 1-commit/zip bundling
 │       │   ├── gitignoreHelper.ts        # `.gitignore` parser & matcher (globs, dir-only, negations, nested rules)
 │       │   ├── gitProvider.ts            # GitHub & GitLab connection tests, OAuth, commit & branch-diff fetching
 │       │   ├── issueLifecycle.ts         # Deduplication, commit-by-commit topic lifecycle, & log metric syncing
 │       │   ├── localFolderProvider.ts    # Local Git/non-Git folder browse/scan, upload persistence & .gitignore filtering
-│       │   ├── localLintService.ts       # Local repository linter runner scoped to changed diff lines
+│       │   ├── localLintService.ts       # Local ESLint/Ruff/PHPCS/Pint/dotnet-format runner scoped to changed diff lines
 │       │   ├── markdownStandardParser.ts # Extracts & enforces coding rules from uploaded .md files/folders
 │       │   ├── mdGenerator.ts            # Dynamic AI/template coding standard .md generator
 │       │   ├── repositoryContextService.ts # Builds & syncs per-project `.md` context (`repositoryContextMarkdown`)
@@ -71,18 +76,24 @@ code-checker/
     ├── package.json
     ├── tsconfig.json
     ├── vite.config.ts
+    ├── public/                  # SVG app icons & site.webmanifest
     └── src/
-        ├── App.tsx                       # App shell, navigation, auth/fullscreen VS Code routing, cross-tab sync
+        ├── App.tsx                       # App shell, navigation, auth/fullscreen VS Code routing, theme toggle, cross-tab sync
         ├── types.ts                      # Frontend TypeScript interfaces
         ├── api/client.ts                 # Typed fetch API client
         ├── context/
-        │   └── PopupContext.tsx          # Confirmation modal (`confirmPopup`) & Toast queue (`showToast` / `notifyPopup`)
+        │   ├── PopupContext.tsx          # Confirmation modal (`confirmPopup`) & Toast queue (`showToast` / `notifyPopup`)
+        │   └── ThemeContext.tsx          # Global Light/Dark & primary accent theme state provider
+        ├── theme/
+        │   └── themeManager.ts           # Runtime CSS variable theme & accent palette manager
         ├── utils/
+        │   ├── clipboard.ts              # Safe clipboard copy helper with fallback
         │   ├── gitignore.ts              # Client-side `.gitignore` parser for folder uploads
         │   ├── mdUpload.ts               # Project & `.md` file/folder picker + drag-and-drop readers
         │   ├── reviewLifecycleWarning.ts # Unfixed-issue warnings, clean-review fix guards & Slack toast helper
         │   └── vscodeLauncher.ts         # New-tab VS Code launcher + BroadcastChannel/storage cross-tab sync
         └── components/
+            ├── AppIcons.tsx              # Brand & UI SVG icon components
             ├── AuthView.tsx              # Login / signup UI
             ├── Badges.tsx                # Severity, verdict, provider, status, and Slack badges
             ├── BranchCompareView.tsx     # Two-branch diff workspace, .md selector, Slack auto-alert mode
@@ -106,7 +117,7 @@ code-checker/
             ├── ReviewDetailModal.tsx     # Full review inspector modal
             ├── ReviewsAndSlackView.tsx   # Unified Code Reviews & Slack Alerts module
             ├── ReviewsView.tsx           # Review history table, filters, bulk/single Slack send, recalculate scores
-            ├── RiskPolicyPanel.tsx       # Count-based Release & Risk Policy presets, steppers, guardrails & live tester
+            ├── RiskPolicyPanel.tsx       # Dropdown Policy Preset & Issue Thresholds, switch-based Release Guardrails & tester
             ├── RiskScoreBreakdownCard.tsx# Transparent 0–100 risk score factor breakdown & progress bar
             ├── SettingsView.tsx          # 4-tab Settings hub (AI, Release & Risk Policy, `.md` Coding Standards, Git Accounts & Polling)
             ├── ShareRepoModal.tsx        # Share repositories & view users with access / private verification
@@ -168,12 +179,18 @@ code-checker/
 - Pinned at the bottom of the sidebar (`Settings & .md Standards`), organized into four focused tabs:
   1. **AI Engine**: Configure external AI agent API keys (`OpenAI`, `Google Gemini`, `Anthropic Claude`, `Custom OpenAI-Compatible`), test key connectivity, and manage encrypted per-user provider keys.
   2. **Release & Risk Policy (`RiskPolicyPanel`)**:
-     - Choose 1-click presets (**Strict Production**, **Balanced**, **Relaxed / Advisory**) or customize exact issue counts via `− / +` steppers and `Off` toggles for **Ask for Review when ≥** and **Block Production when ≥** across `Critical`, `High`, `Medium`, and `Low` severities.
-     - Configure extra guardrails (**Block Critical Area Changes**, **Review Major Area Changes**, **Deleted Source Files Limit**) and verify verdicts immediately in the interactive **Try Your Policy (Live Test)** bar.
-     - Displays an explicit owner-scope notice and reports updated owned projects, review statuses, and project `.md` context files on save.
+     - **Policy Preset** dropdown inside the **Issue Thresholds** section (`Balanced (Recommended)`, `Strict`, `Relaxed`, `Review Only`, or `Custom`) that auto-updates all thresholds and guardrails below, with inline conflict detection (`Align limits`) when Block < Review.
+     - **Issue Thresholds** table using clean dropdowns (`Off`, `1+ issues`, …, `Custom...` with inline numeric input) for **Ask for Review** and **Block Release** across `Critical`, `High`, `Medium`, and `Low` severities.
+     - **Release Guardrails** bottom section using toggle switches for **Block critical area changes**, **Flag major changes for review**, and **Block bulk source file deletions** (with an inline file-count input when enabled), plus collapsible **Test Policy Behavior** (inputs + switch) and **Score Weights & Thresholds (Advanced)** sections.
+     - Saving automatically updates owned project statuses and syncs each owned project's `.md` context file.
   3. **Coding Standards (`.md`) (`StandardsView` + `MdSuggestionsSection`)**:
-     - **Suggested Language `.md` Templates** & AI generator (`mdGenerator.ts`), **Add New Custom Recommendation**, and **Language `.md` Standards Manager** with **Default Mode** (`isDefault`) and folder bundling.
+     - **Suggested Language `.md` Templates** & AI generator (`mdGenerator.ts`), **Add New Custom Recommendation**, and **Language `.md` Standards Manager** with **Default Mode** (`isDefault`), folder bundling, and 10-char User ID sharing (`ShareStandardModal`).
   4. **Git Accounts & Polling**: Saved encrypted GitHub/GitLab credentials (`GitCredentialsPanel`) and automatic commit polling interval (`pollIntervalSeconds`).
+
+### 3.7 Local Checkers, Noise Filtering & Verified Code Suggestions (`localLintService`, `codeAnalyzer`, `codeSuggestionEngine`)
+- **Local Repository Checkers (`localLintService.ts` + `server/checkers/`):** Runs ESLint (JavaScript/TypeScript with browser, Node, and `webextensions` globals plus `_`-prefixed unused var ignores), Ruff (Python), PHP_CodeSniffer + Laravel Pint (PHP), and `dotnet format` (C# / Unity) strictly scoped to added diff lines (`filterFindingsToChangedLines`).
+- **Low-Noise Diff & Standard Filtering:** Skips code-pattern rules on documentation/asset files (`README.md`, `*.md`, `*.css`, `*.svg`, lockfiles), ignores safe `innerHTML = ''` clears, skips `console.log` rules inside dedicated logger files (`log-helper`/`logger`), ignores conflicting `unknown`/`fetch` prose tokens in `markdownStandardParser.ts`, scopes `react` rules to `.tsx`/`.jsx`, caps repetitive style findings, and deduplicates overlapping `LINT-*`, `DIFF_RULES`, `MD-*`, and `AI-*` findings via `inferFindingTopicKey`.
+- **Verified Code Suggestions (`codeSuggestionEngine.ts`):** Generates syntax- and TypeScript-compiler-verified (`createTsCandidateVerifier`) suggestions across static rules, `MD-*` path aliases (`tsconfig.json` `paths`/`baseUrl`), `MD-*` `> N` char line wrapping, `var` -> `const`/`let`, `Record<string, string>`/`unknown` type-safety fixes, and `LINT-no-unused-vars`/`no-useless-escape`/`no-extra-boolean-cast`, backed by parallel `synthesizeMissingAiSuggestions` second-pass AI synthesis.
 
 ---
 
@@ -218,11 +235,12 @@ code-checker/
 ## 6. Scripts & Verification
 
 ```bash
-npm run install:all   # Install root, server, and client dependencies
-npm run dev           # Start API (port 4000) and React UI (port 5173)
-npm test              # Run backend unit tests (node:test via tsx)
-npm run build         # Type-check & build server (tsc) and client (tsc -b && vite build)
-npm start             # Run compiled production backend
+npm run install:all      # Install root, server, and client dependencies
+npm run checkers:install # Install local ESLint, Ruff, PHPCS & Laravel Pint checkers under data/checkers/
+npm run dev              # Start API (port 4000) and React UI (port 5173)
+npm test                 # Run backend unit tests (node:test via tsx)
+npm run build            # Type-check & build server (tsc) and client (tsc -b && vite build)
+npm start                # Run compiled production backend
 ```
 
 ---
@@ -298,6 +316,17 @@ npm start             # Run compiled production backend
 - **2026-12-16 — Website-Native Folder Upload, Strict `.gitignore` Preservation & Count-Based Owner Policy Sync:**
   - Replaced native browser folder confirmation popups (`webkitdirectory` / `showDirectoryPicker` on project uploads) in `FolderDropzone.tsx` with CodeGuard's in-app **Choose Project Folder** modal (`GET /api/repositories/local-browse`, `POST /api/repositories/local-scan`) and **Confirm Selected Files Upload** preview popup showing file count, total size, skipped counts, and full file list.
   - Updated `mdUpload.ts` and `localFolderProvider.ts` (`scanFolderWithGitignoreStats`, `saveUploadedLocalWorkspace`) so `.gitignore` rules are evaluated first while keeping all non-`.gitignore` folders and files (including `dist/`, `build/`, `vendor/`, and empty files) up to `1500` files / `1 MB` per file / `10 MB` total payload.
-  - Upgraded `RiskScoringPolicy` (`server/src/types/index.ts`, `client/src/types.ts`, `database.ts`, `codeAnalyzer.ts`) with user-friendly configurable count rules (`blockCriticalCount`, `blockHighCount`, `blockMediumCount`, `blockLowCount`, `reviewCriticalCount`, `reviewHighCount`, `reviewMediumCount`, `reviewLowCount`, `blockOnCriticalAreaChanges`, `reviewOnMajorChanges`, `maxDeletedFilesBeforeBlock`) and redesigned Settings via `RiskPolicyPanel.tsx` (presets, severity `− / +` steppers, area/deletion switches, live verdict tester, and owner-scope banner).
+  - Upgraded `RiskScoringPolicy` (`server/src/types/index.ts`, `client/src/types.ts`, `database.ts`, `codeAnalyzer.ts`) with user-friendly configurable count rules (`blockCriticalCount`, `blockHighCount`, `blockMediumCount`, `blockLowCount`, `reviewCriticalCount`, `reviewHighCount`, `reviewMediumCount`, `reviewLowCount`, `blockOnCriticalAreaChanges`, `reviewOnMajorChanges`, `maxDeletedFilesBeforeBlock`) and redesigned Settings via `RiskPolicyPanel.tsx`.
   - Enforced project-owner policy scoping across `analyzeCommitComparison` (`policyUserId`), `reviewOrchestrator.ts`, and `issueLifecycle.ts` (`syncReviewAfterTopicResolution`), and wired `PUT /api/settings` (`settings.ts`) to automatically call `recalculateAllReviewScores(userId)` and `syncProjectPolicyAndStatusMarkdown` (`repositoryContextService.ts`) so owned project statuses and project `.md` context files update immediately on save.
   - Closed suggestion-coverage gaps between raised findings and generated code changes (`codeSuggestionEngine.ts`, `codeAnalyzer.ts`, `reviewOrchestrator.ts`): added verified candidate rules across `SEC-SECRET-KEY`, `SEC-SQL-INJECTION`, `SEC-RCE-EVAL`, `SEC-CORS-WILDCARD`, `SEC-XSS-HTML`, `SEC-SENSITIVE-LOG`, `PROD-PROCESS-EXIT`, `PROD-LOCALHOST-HARDCODED`, `PERF-SYNC-IO`, `REL-ERROR-SWALLOWED`, `DB-UNBOUNDED-QUERY`, and `PROD-DOCKER-LATEST`; added deleted-guard restoration (`PROD-AUTH-REMOVED`, `REL-ERROR-HANDLER-REMOVED`); broadened diff/AI lookup matching; preserved open `alreadyRaisedTopics` suggestion coverage; and added focused `synthesizeMissingAiSuggestions` pass for remaining unfixed findings.
+- **2026-12-18 — Theme Switcher, Local Multi-Language Checkers, Signal-to-Noise Fixes & Dropdown/Switch Risk Policy UI:**
+  - Added `ThemeContext.tsx` and `themeManager.ts` supporting Light/Dark mode and accent theming, SVG brand assets in `client/public/`, and `zipBuilder.ts` for Web VS Code ZIP downloads.
+  - Added `localLintService.ts`, `installLocalCheckers.ts`, and `server/checkers/*` profiles, updated `eslint.config.mjs` with `globals.webextensions` (`chrome`, `browser`) and `_`-prefixed `no-unused-vars` ignore patterns, and classified `no-useless-escape` as `low` severity.
+  - Eliminated false-positive & duplicate review findings (`codeAnalyzer.ts`, `markdownStandardParser.ts`): skipped code rules on documentation/asset files (`README.md`), ignored empty `innerHTML = ''` clears, skipped `console.log` rules inside logger files, prevented `"unknown"` and `"fetch"` prose extraction, scoped `react` rules to `.tsx`/`.jsx`, capped repetitive style findings, and expanded `inferFindingTopicKey` deduplication across `LINT-*`, `DIFF_RULES`, `MD-*`, and `AI-*`.
+  - Expanded verified suggestion coverage (`codeSuggestionEngine.ts`, `codeAnalyzer.ts`): added deterministic TS-verified fixers for `MD-*` relative parent imports (`tsconfig.json` `paths`/`baseUrl`), `MD-*` line-length wrapping (`> 160` chars), `MD-*` `var` -> `const`/`let`, `Record<string, string>`/`Record<string, unknown>`/`unknown[]` for initialized `any` variables, `LINT-no-unused-vars` (`catch {`), and `LINT-no-useless-escape`; normalized `projectRoot` in `createTsCandidateVerifier`; added `getExactDiffLine` fallback; and raised `synthesizeMissingAiSuggestions` capacity to 40 findings in parallel waves.
+  - Redesigned `RiskPolicyPanel.tsx` into a clean Settings layout featuring a **Policy Preset** dropdown inside the **Issue Thresholds** dropdown table (`Balanced`, `Strict`, `Relaxed`, `Review Only`, `Custom`), inline conflict alignment, switch-based **Release Guardrails** (with inline deleted-file limit input), collapsible **Test Policy Behavior** (inputs + switch), and collapsible **Score Weights & Thresholds (Advanced)**.
+
+---
+
+> [!NOTE]
+> **Reminder for Future Updates:** Every time you add a feature, endpoint, table, UI component, or behavioral change, update the relevant sections and append a dated entry to the **Feature & Change Log** above so any developer or AI agent reading `PROJECT_DESCRIPTION.md` always has an accurate map of the entire project.

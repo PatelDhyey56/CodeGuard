@@ -682,6 +682,22 @@ function buildTypeSafetyCandidates(
     pushUnique(directNamed);
   }
 
+  const objInitMatch = originalLine.match(
+    /^(\s*(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*)any(\s*=\s*\{\s*\}\s*;?\s*)$/
+  );
+  if (objInitMatch) {
+    pushUnique(`${objInitMatch[1]}Record<string, string>${objInitMatch[2]}`);
+    pushUnique(`${objInitMatch[1]}Record<string, unknown>${objInitMatch[2]}`);
+  }
+
+  const arrInitMatch = originalLine.match(
+    /^(\s*(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*)any(\s*=\s*\[\s*\]\s*;?\s*)$/
+  );
+  if (arrInitMatch) {
+    pushUnique(`${arrInitMatch[1]}unknown[]${arrInitMatch[2]}`);
+    pushUnique(`${arrInitMatch[1]}Record<string, unknown>[]${arrInitMatch[2]}`);
+  }
+
   if (/:\s*any\b|\bas\s+any\b/.test(originalLine)) {
     pushUnique(
       originalLine
@@ -707,8 +723,12 @@ interface TsCandidateVerifier {
   }) => string[];
 }
 
-function createTsCandidateVerifier(projectRoot?: string): TsCandidateVerifier | null {
-  if (!projectRoot || !ts.sys.directoryExists(projectRoot)) {
+function createTsCandidateVerifier(rawProjectRoot?: string): TsCandidateVerifier | null {
+  if (!rawProjectRoot) {
+    return null;
+  }
+  const projectRoot = path.resolve(rawProjectRoot);
+  if (!ts.sys.directoryExists(projectRoot)) {
     return null;
   }
 
@@ -933,7 +953,345 @@ function createTsCandidateVerifier(projectRoot?: string): TsCandidateVerifier | 
   };
 }
 
-function inferEffectiveRuleId(ruleId: string, originalLine: string): string {
+function readTsAliasConfig(projectRoot?: string): {
+  baseUrlRel: string | null;
+  paths: Array<{ prefix: string; suffix: string; targetPrefix: string; targetSuffix: string }>;
+} {
+  if (!projectRoot) return { baseUrlRel: null, paths: [] };
+  const tsconfigPath = path.join(projectRoot, 'tsconfig.json');
+  if (!ts.sys.fileExists(tsconfigPath)) return { baseUrlRel: null, paths: [] };
+  const cfg = ts.readConfigFile(tsconfigPath, ts.sys.readFile);
+  if (cfg.error || !cfg.config) return { baseUrlRel: null, paths: [] };
+  const parsed = ts.parseJsonConfigFileContent(cfg.config, ts.sys, path.dirname(tsconfigPath));
+  const rawBaseUrl = parsed.options.baseUrl
+    ? path.relative(projectRoot, parsed.options.baseUrl).split(path.sep).join('/').replace(/\/+$/, '')
+    : null;
+  const pathRules: Array<{
+    prefix: string;
+    suffix: string;
+    targetPrefix: string;
+    targetSuffix: string;
+  }> = [];
+  for (const [aliasPattern, targets] of Object.entries(parsed.options.paths || {})) {
+    if (!Array.isArray(targets) || targets.length === 0) continue;
+    const starIdx = aliasPattern.indexOf('*');
+    const prefix = starIdx >= 0 ? aliasPattern.slice(0, starIdx) : aliasPattern;
+    const suffix = starIdx >= 0 ? aliasPattern.slice(starIdx + 1) : '';
+    for (const target of targets) {
+      const resolvedTarget = rawBaseUrl
+        ? path.posix.normalize(path.posix.join(rawBaseUrl, target))
+        : target.replace(/^\.\//, '');
+      const tStar = resolvedTarget.indexOf('*');
+      pathRules.push({
+        prefix,
+        suffix,
+        targetPrefix: tStar >= 0 ? resolvedTarget.slice(0, tStar) : resolvedTarget,
+        targetSuffix: tStar >= 0 ? resolvedTarget.slice(tStar + 1) : '',
+      });
+    }
+  }
+  return { baseUrlRel: rawBaseUrl, paths: pathRules };
+}
+
+function buildRelativeImportAliasCandidates(
+  filePath: string,
+  originalLine: string,
+  projectRoot?: string
+): string[] {
+  const match = originalLine.match(
+    /^(\s*(?:import\b[\s\S]*?\bfrom\s+|import\s+|export\b[\s\S]*?\bfrom\s+|require\s*\(\s*))(['"])(\.\.\/[^'"]+)\2(.*)$/
+  );
+  if (!match) return [];
+  const [, before, quote, relSpec, after] = match;
+  const normFile = normalizeRepoPath(filePath);
+  const resolvedTarget = path.posix.normalize(
+    path.posix.join(path.posix.dirname(normFile), relSpec)
+  );
+  if (resolvedTarget.startsWith('..')) return [];
+
+  const candidates: string[] = [];
+  const pushSpec = (spec: string) => {
+    const clean = spec.replace(/^\/+/, '');
+    if (!clean || clean.startsWith('.')) return;
+    const line = `${before}${quote}${clean}${quote}${after}`;
+    if (line !== originalLine && !candidates.includes(line)) {
+      candidates.push(line);
+    }
+  };
+
+  const tsAlias = readTsAliasConfig(projectRoot);
+  for (const rule of tsAlias.paths) {
+    if (
+      resolvedTarget.startsWith(rule.targetPrefix) &&
+      resolvedTarget.endsWith(rule.targetSuffix)
+    ) {
+      const middle = resolvedTarget.slice(
+        rule.targetPrefix.length,
+        rule.targetSuffix.length ? resolvedTarget.length - rule.targetSuffix.length : undefined
+      );
+      pushSpec(`${rule.prefix}${middle}${rule.suffix}`);
+    }
+  }
+
+  if (tsAlias.baseUrlRel !== null) {
+    const prefix = tsAlias.baseUrlRel ? `${tsAlias.baseUrlRel}/` : '';
+    if (!prefix || resolvedTarget.startsWith(prefix)) {
+      pushSpec(prefix ? resolvedTarget.slice(prefix.length) : resolvedTarget);
+    }
+  }
+
+  if (normFile.startsWith('src/') && resolvedTarget.startsWith('src/')) {
+    pushSpec(resolvedTarget.slice('src/'.length));
+    pushSpec(`@/${resolvedTarget.slice('src/'.length)}`);
+  } else {
+    pushSpec(resolvedTarget);
+  }
+
+  return candidates;
+}
+
+function splitTopLevelByComma(inner: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let paren = 0;
+  let brace = 0;
+  let bracket = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (inSingle || inDouble || inTemplate) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (inSingle && ch === "'") inSingle = false;
+      else if (inDouble && ch === '"') inDouble = false;
+      else if (inTemplate && ch === '`') inTemplate = false;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === '`') inTemplate = true;
+    else if (ch === '(') paren += 1;
+    else if (ch === ')' && paren > 0) paren -= 1;
+    else if (ch === '{') brace += 1;
+    else if (ch === '}' && brace > 0) brace -= 1;
+    else if (ch === '[') bracket += 1;
+    else if (ch === ']' && bracket > 0) bracket -= 1;
+    else if (ch === ',' && paren === 0 && brace === 0 && bracket === 0) {
+      parts.push(inner.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = inner.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function findMatchingDelimiter(
+  text: string,
+  openIdx: number,
+  openCh: '(' | '{' | '[',
+  closeCh: ')' | '}' | ']'
+): number {
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  for (let i = openIdx; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inSingle || inDouble || inTemplate) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (inSingle && ch === "'") inSingle = false;
+      else if (inDouble && ch === '"') inDouble = false;
+      else if (inTemplate && ch === '`') inTemplate = false;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === '`') inTemplate = true;
+    else if (ch === openCh) depth += 1;
+    else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function splitLongStringOrTemplate(
+  expr: string,
+  indent: string,
+  maxLen: number,
+  isContinuation = false
+): string {
+  if (`${indent}${expr}`.length <= maxLen) return `${indent}${expr}`;
+
+  // Handle "prop: '...'" or "const x = '...';"
+  const prefixAssign = expr.match(
+    /^((?:[A-Za-z0-9_$"']+\s*:|(?:const|let|var)\s+[A-Za-z0-9_$]+\s*=)\s*)(`[\s\S]*`|'[^']*'|"[^"]*")(\s*[,;]?)$/
+  );
+  if (prefixAssign) {
+    const splitLiteral = splitLongStringOrTemplate(
+      prefixAssign[2],
+      `${indent}  `,
+      maxLen,
+      true
+    );
+    const trimmedSplit = splitLiteral.replace(/^[\t ]+/, '');
+    if (`${indent}${prefixAssign[1]}`.length + trimmedSplit.split('\n')[0].length <= maxLen) {
+      return `${indent}${prefixAssign[1]}${trimmedSplit}${prefixAssign[3]}`;
+    }
+    return `${indent}${prefixAssign[1].trimEnd()}\n${splitLiteral}${prefixAssign[3]}`;
+  }
+
+  const trailingMatch = expr.match(/^(`[\s\S]*`|'[^']*'|"[^"]*")(\s*[,;]?)$/);
+  const literal = trailingMatch ? trailingMatch[1] : expr;
+  const trailing = trailingMatch ? trailingMatch[2] : '';
+
+  const isTemplate = literal.startsWith('`') && literal.endsWith('`');
+  const isSingle = literal.startsWith("'") && literal.endsWith("'");
+  const isDouble = literal.startsWith('"') && literal.endsWith('"');
+  if (!isTemplate && !isSingle && !isDouble) return `${indent}${expr}`;
+  const quote = literal[0];
+  const body = literal.slice(1, -1);
+  const avail = Math.max(40, maxLen - indent.length - 6);
+  if (body.length <= avail) return `${indent}${expr}`;
+
+  // Choose a safe split point outside ${...} interpolations
+  const candidateOffsets: number[] = [];
+  let braceDepth = 0;
+  for (let i = 0; i < body.length; i += 1) {
+    if (isTemplate && body[i] === '$' && body[i + 1] === '{') {
+      braceDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (braceDepth > 0) {
+      if (body[i] === '}') braceDepth -= 1;
+      continue;
+    }
+    if (body[i] === '\\') {
+      i += 1;
+      continue;
+    }
+    if (body[i] === ' ' && i >= 20 && i <= avail) {
+      candidateOffsets.push(i + 1);
+    }
+  }
+  const splitAt = candidateOffsets.length > 0 ? candidateOffsets[candidateOffsets.length - 1] : -1;
+  if (splitAt === -1) return `${indent}${expr}`;
+
+  const left = body.slice(0, splitAt);
+  const right = body.slice(splitAt);
+  const nextIndent = isContinuation ? indent : `${indent}  `;
+  return `${indent}${quote}${left}${quote} +\n${splitLongStringOrTemplate(`${quote}${right}${quote}${trailing}`, nextIndent, maxLen, true)}`;
+}
+
+function wrapLongSegment(
+  segment: string,
+  indent: string,
+  maxLen: number,
+  depth = 0
+): string {
+  if (`${indent}${segment}`.length <= maxLen || depth > 3) {
+    if (`${indent}${segment}`.length > maxLen) {
+      return splitLongStringOrTemplate(segment, indent, maxLen);
+    }
+    return `${indent}${segment}`;
+  }
+
+  let openIdx = -1;
+  let openCh: '(' | '{' | '[' = '(';
+  let closeCh: ')' | '}' | ']' = ')';
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    if (inSingle || inDouble || inTemplate) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (inSingle && ch === "'") inSingle = false;
+      else if (inDouble && ch === '"') inDouble = false;
+      else if (inTemplate && ch === '`') inTemplate = false;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === '`') inTemplate = true;
+    else if (ch === '(' || ch === '{' || ch === '[') {
+      const candidateClose = ch === '(' ? ')' : ch === '{' ? '}' : ']';
+      const matchClose = findMatchingDelimiter(segment, i, ch, candidateClose);
+      if (matchClose > i + 1) {
+        const innerParts = splitTopLevelByComma(segment.slice(i + 1, matchClose));
+        if (innerParts.length >= 2 || `${indent}${segment.slice(i + 1, matchClose)}`.length > maxLen - 10) {
+          openIdx = i;
+          openCh = ch;
+          closeCh = candidateClose;
+          break;
+        }
+      }
+    }
+  }
+
+  if (openIdx === -1) {
+    return splitLongStringOrTemplate(segment, indent, maxLen);
+  }
+
+  const closeIdx = findMatchingDelimiter(segment, openIdx, openCh, closeCh);
+  if (closeIdx === -1) return `${indent}${segment}`;
+  const prefix = segment.slice(0, openIdx + 1);
+  const inner = segment.slice(openIdx + 1, closeIdx);
+  const suffix = segment.slice(closeIdx);
+  const parts = splitTopLevelByComma(inner);
+  if (parts.length === 0) return `${indent}${segment}`;
+
+  const childIndent = `${indent}  `;
+  const wrappedChildren = parts.map((part, idx) => {
+    const comma = idx < parts.length - 1 ? ',' : '';
+    const wrapped = wrapLongSegment(`${part}${comma}`, childIndent, maxLen, depth + 1);
+    return wrapped;
+  });
+  const tail = suffix.length > 1 ? wrapLongSegment(suffix, indent, maxLen, depth + 1) : `${indent}${suffix}`;
+  return [`${indent}${prefix}`, ...wrappedChildren, tail].join('\n');
+}
+
+function buildLineLengthWrapCandidates(originalLine: string, maxLen = 160): string[] {
+  if (originalLine.length <= maxLen) return [];
+  const indent = originalLine.match(/^([\t ]*)/)?.[1] || '';
+  const body = originalLine.slice(indent.length);
+  const wrapped = wrapLongSegment(body, indent, maxLen, 0);
+  if (wrapped === originalLine) return [];
+  const maxResultLen = Math.max(...wrapped.split('\n').map((l) => l.length));
+  if (maxResultLen >= originalLine.length) return [];
+  return [wrapped];
+}
+
+function inferEffectiveRuleId(
+  ruleId: string,
+  originalLine: string,
+  title = '',
+  description = ''
+): string {
+  const meta = `${ruleId} ${title} ${description}`;
+  if (ruleId === 'LINT-no-var' || (ruleId.startsWith('MD-') && /\bvar\b/i.test(meta) && /\bvar\s+[A-Za-z_$]/.test(originalLine))) {
+    return 'MD-NO-VAR';
+  }
+  if (ruleId.startsWith('MD-') && /(?:relative\s+parent\s+import|path\s+alias|"..\/")/i.test(meta) && /\.\.\//.test(originalLine)) {
+    return 'MD-RELATIVE-IMPORT';
+  }
+  if (ruleId.startsWith('MD-') && /line\s+length\s+exceeds|line>\d+/i.test(meta)) {
+    return 'MD-LINE-LENGTH';
+  }
   if (!ruleId.startsWith('AI-') && !ruleId.startsWith('MD-')) {
     return ruleId;
   }
@@ -976,9 +1334,15 @@ function inferEffectiveRuleId(ruleId: string, originalLine: string): string {
 function buildRuleCandidateList(
   rawRuleId: string,
   originalLine: string,
-  filePath: string
+  filePath: string,
+  options?: { title?: string; description?: string; projectRoot?: string }
 ): string[] {
-  const ruleId = inferEffectiveRuleId(rawRuleId, originalLine);
+  const ruleId = inferEffectiveRuleId(
+    rawRuleId,
+    originalLine,
+    options?.title,
+    options?.description
+  );
   const candidates: string[] = [];
   const pushUnique = (val: string | null | undefined) => {
     if (typeof val === 'string' && val !== originalLine && !candidates.includes(val)) {
@@ -1209,6 +1573,60 @@ function buildRuleCandidateList(
       break;
     }
 
+    case 'MD-NO-VAR': {
+      if (/\bvar\s+[A-Za-z_$]/.test(originalLine)) {
+        pushUnique(originalLine.replace(/\bvar\s+/, 'const '));
+        pushUnique(originalLine.replace(/\bvar\s+/, 'let '));
+      }
+      break;
+    }
+
+    case 'MD-RELATIVE-IMPORT': {
+      for (const aliasCand of buildRelativeImportAliasCandidates(
+        filePath,
+        originalLine,
+        options?.projectRoot
+      )) {
+        pushUnique(aliasCand);
+      }
+      break;
+    }
+
+    case 'MD-LINE-LENGTH': {
+      const lenMatch = `${options?.title || ''} ${options?.description || ''}`.match(
+        /(\d{2,3})/
+      );
+      const maxLen = lenMatch ? Math.max(60, Math.min(300, Number(lenMatch[1]))) : 160;
+      for (const wrappedCand of buildLineLengthWrapCandidates(originalLine, maxLen)) {
+        pushUnique(wrappedCand);
+      }
+      break;
+    }
+
+    case 'LINT-no-unused-vars': {
+      if (/\bcatch\s*\(\s*[A-Za-z_$][A-Za-z0-9_$]*\s*(?::\s*[^)]+)?\)\s*\{/.test(originalLine)) {
+        pushUnique(
+          originalLine.replace(
+            /\bcatch\s*\(\s*[A-Za-z_$][A-Za-z0-9_$]*\s*(?::\s*[^)]+)?\)\s*\{/,
+            'catch {'
+          )
+        );
+      }
+      break;
+    }
+
+    case 'LINT-no-useless-escape': {
+      const escMatch = (options?.description || '').match(
+        /Unnecessary escape character:\s*\\(.)/
+      );
+      if (escMatch && escMatch[1]) {
+        const ch = escMatch[1];
+        const escapedChar = ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        pushUnique(originalLine.replace(new RegExp(`\\\\${escapedChar}`), ch));
+      }
+      break;
+    }
+
     default:
       break;
   }
@@ -1304,12 +1722,21 @@ export function generateCodeSuggestionsForFindings(params: {
     }
 
     const aiOverrideOrig = f.id ? params.aiOriginalCodeByFindingKey?.get(f.id) : undefined;
-    const matchedLine = getExactDiffLine(
-      params.diffFiles,
-      targetFilePath,
-      f.lineNumber,
-      aiOverrideOrig || f.codeSnippet
-    );
+    let matchedLine = aiOverrideOrig
+      ? getExactDiffLine(params.diffFiles, targetFilePath, f.lineNumber, aiOverrideOrig)
+      : null;
+    const aiOrigMatched = Boolean(matchedLine);
+    if (!matchedLine && f.codeSnippet) {
+      matchedLine = getExactDiffLine(
+        params.diffFiles,
+        targetFilePath,
+        f.lineNumber,
+        f.codeSnippet
+      );
+    }
+    if (!matchedLine && f.lineNumber !== null) {
+      matchedLine = getExactDiffLine(params.diffFiles, targetFilePath, f.lineNumber, null);
+    }
     if (!matchedLine || !matchedLine.content.trim()) continue;
     const rawSnippet = matchedLine.content;
 
@@ -1321,12 +1748,14 @@ export function generateCodeSuggestionsForFindings(params: {
 
     const snipKey = (f.codeSnippet || rawSnippet).trim();
     const rawAiCode =
-      (f.id && params.aiSuggestedCodeByFindingKey?.get(`id:${f.id}`)) ||
-      params.aiSuggestedCodeByFindingKey?.get(`${normOrigFile}:${f.lineNumber ?? 0}:${f.category}`) ||
-      params.aiSuggestedCodeByFindingKey?.get(`${normTarget}:${matchedLine.lineNumber ?? 0}:${f.category}`) ||
-      params.aiSuggestedCodeByFindingKey?.get(`${normTarget}:${matchedLine.lineNumber ?? 0}`) ||
-      params.aiSuggestedCodeByFindingKey?.get(`${normOrigFile}:0:${f.category}`) ||
-      params.aiSuggestedCodeByFindingKey?.get(`${normTarget}:snip:${snipKey}`);
+      (!aiOverrideOrig || aiOrigMatched || !aiOverrideOrig.includes('\n'))
+        ? (f.id && params.aiSuggestedCodeByFindingKey?.get(`id:${f.id}`)) ||
+          params.aiSuggestedCodeByFindingKey?.get(`${normOrigFile}:${f.lineNumber ?? 0}:${f.category}`) ||
+          params.aiSuggestedCodeByFindingKey?.get(`${normTarget}:${matchedLine.lineNumber ?? 0}:${f.category}`) ||
+          params.aiSuggestedCodeByFindingKey?.get(`${normTarget}:${matchedLine.lineNumber ?? 0}`) ||
+          params.aiSuggestedCodeByFindingKey?.get(`${normOrigFile}:0:${f.category}`) ||
+          params.aiSuggestedCodeByFindingKey?.get(`${normTarget}:snip:${snipKey}`)
+        : undefined;
 
     const safeBuiltIn = getSafeBuiltInReplacement(f.ruleId, rawSnippet);
     const cleanedAiCode =
@@ -1447,7 +1876,10 @@ export function generateCodeSuggestionsForFindings(params: {
             aiCode = candidate;
             break;
           }
-        } else if (isAnyIdentifierSafeInDiff(params.diffFiles, targetFilePath, matchedLine.lineNumber, rawSnippet)) {
+        } else if (
+          /Record<|unknown\[\]/.test(candidate) ||
+          isAnyIdentifierSafeInDiff(params.diffFiles, targetFilePath, matchedLine.lineNumber, rawSnippet)
+        ) {
           try {
             validateGeneratedFileSyntax(targetFilePath, candidate);
             aiCode = candidate;
@@ -1460,7 +1892,11 @@ export function generateCodeSuggestionsForFindings(params: {
     }
 
     if (aiCode === null) {
-      const ruleCandidates = buildRuleCandidateList(f.ruleId, rawSnippet, targetFilePath);
+      const ruleCandidates = buildRuleCandidateList(f.ruleId, rawSnippet, targetFilePath, {
+        title: f.title,
+        description: f.description,
+        projectRoot: params.projectRoot,
+      });
       for (const candidate of ruleCandidates) {
         if (acceptCandidate(targetFilePath, matchedLine.lineNumber, rawSnippet, candidate)) {
           aiCode = candidate;

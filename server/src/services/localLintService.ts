@@ -157,6 +157,7 @@ function parseEslintOutput(output: string, root: string): AnalyzedFinding[] {
   const LOW_SEVERITY_LINT_RULES = new Set([
     'no-empty',
     'no-extra-boolean-cast',
+    'no-useless-escape',
     'prefer-const',
     'no-unused-vars',
   ]);
