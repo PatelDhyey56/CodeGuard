@@ -30,6 +30,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { useTheme } from '../context/ThemeContext';
 import { DashboardAnalytics, DateRangePreset } from '../types';
 import {
   ProviderBadge,
@@ -68,14 +69,6 @@ const CATEGORY_COLORS = [
   '#64748b',
 ];
 
-const tooltipStyle = {
-  backgroundColor: '#131d33',
-  border: '1px solid #334666',
-  borderRadius: '8px',
-  color: '#f4f7fc',
-  fontSize: '12px',
-};
-
 export function DashboardView({
   analytics,
   loading,
@@ -91,6 +84,17 @@ export function DashboardView({
   onSeedSampleData,
   seeding,
 }: DashboardViewProps) {
+  const { theme } = useTheme();
+  const chartTheme = theme.charts;
+  const tooltipStyle = {
+    backgroundColor: chartTheme.tooltipBg,
+    border: `1px solid ${chartTheme.tooltipBorder}`,
+    borderRadius: '10px',
+    color: chartTheme.tooltipText,
+    fontSize: '12px',
+    boxShadow: '0 8px 24px -8px rgba(0,0,0,0.28)',
+  };
+
   const presets: Array<{ id: DateRangePreset; label: string }> = [
     { id: 'today', label: 'Today' },
     { id: '7d', label: '7 Days' },
@@ -104,9 +108,9 @@ export function DashboardView({
   return (
     <div className="space-y-6">
       {/* Header & Date Filter Bar */}
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 bg-slate-900/70 border border-slate-800 rounded-xl p-4">
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 bg-slate-900/75 border border-slate-800 rounded-2xl p-4 cg-card">
         <div>
-          <h1 className="text-xl font-bold text-white tracking-tight">Overview</h1>
+          <h1 className="text-xl font-bold text-slate-100 tracking-tight">Overview</h1>
           <p className="text-sm text-slate-400 mt-0.5">
             See what CodeGuard has checked, what needs attention, and where to go next.
           </p>
@@ -163,7 +167,7 @@ export function DashboardView({
               <Sparkles className="w-3.5 h-3.5" />
               Ready for Production Code Guardrails
             </div>
-            <h2 className="text-lg font-semibold text-white">
+            <h2 className="text-lg font-semibold text-slate-100">
               Connect a GitHub or GitLab repository to start analyzing commits
             </h2>
             <p className="text-sm text-slate-300">
@@ -247,11 +251,11 @@ export function DashboardView({
       {/* Operational Status Row: Jobs, Slack Status, Attention Repos, Latest Commit Analysis */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {/* Latest Commit Analysis Spotlight */}
-        <div className="lg:col-span-2 bg-slate-900/70 border border-slate-800 rounded-xl p-5 flex flex-col justify-between">
+        <div className="lg:col-span-2 bg-slate-900/75 border border-slate-800 rounded-2xl p-5 flex flex-col justify-between cg-card">
           <div className="flex items-center justify-between gap-2 mb-3">
             <div className="flex items-center gap-2">
               <GitCommitHorizontal className="w-4 h-4 text-indigo-400" />
-              <h3 className="text-sm font-semibold text-white">Latest Commit Analysis</h3>
+              <h3 className="text-sm font-semibold text-slate-100">Latest Commit Analysis</h3>
             </div>
             {analytics?.latestCommitAnalysis && (
               <VerdictBadge verdict={analytics.latestCommitAnalysis.productionVerdict} />
@@ -293,7 +297,7 @@ export function DashboardView({
                 <div className="flex flex-wrap items-center gap-3 text-xs">
                   <span className="text-slate-400">
                     Risk Score:{' '}
-                    <strong className="text-white">
+                    <strong className="text-slate-100">
                       {analytics.latestCommitAnalysis.riskScore}/100
                     </strong>
                   </span>
@@ -324,8 +328,8 @@ export function DashboardView({
 
         {/* Job Health & Slack Notification Delivery Status */}
         <div className="space-y-4">
-          <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4">
-            <h3 className="text-sm font-semibold text-white mb-3 flex items-center gap-2">
+          <div className="bg-slate-900/75 border border-slate-800 rounded-2xl p-4 cg-card">
+            <h3 className="text-sm font-semibold text-slate-100 mb-3 flex items-center gap-2">
               <Activity className="w-4 h-4 text-cyan-400" />
               Analysis Job Execution
             </h3>
@@ -335,7 +339,7 @@ export function DashboardView({
                   <CheckCircle2 className="w-3.5 h-3.5" />
                   Successful Jobs
                 </div>
-                <div className="text-2xl font-bold text-white mt-1">
+                <div className="text-2xl font-bold text-slate-100 mt-1">
                   {kpis?.successfulJobs ?? 0}
                 </div>
               </div>
@@ -344,34 +348,34 @@ export function DashboardView({
                   <XCircle className="w-3.5 h-3.5" />
                   Failed Jobs
                 </div>
-                <div className="text-2xl font-bold text-white mt-1">
+                <div className="text-2xl font-bold text-slate-100 mt-1">
                   {kpis?.failedJobs ?? 0}
                 </div>
               </div>
             </div>
           </div>
 
-          <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4">
-            <h3 className="text-sm font-semibold text-white mb-3 flex items-center gap-2">
+          <div className="bg-slate-900/75 border border-slate-800 rounded-2xl p-4 cg-card">
+            <h3 className="text-sm font-semibold text-slate-100 mb-3 flex items-center gap-2">
               <Bell className="w-4 h-4 text-indigo-400" />
               Slack Notification Delivery Status
             </h3>
             <div className="grid grid-cols-3 gap-2 text-center">
               <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
                 <div className="text-[11px] text-emerald-400 font-medium">Delivered</div>
-                <div className="text-lg font-bold text-white mt-0.5">
+                <div className="text-lg font-bold text-slate-100 mt-0.5">
                   {kpis?.slackDelivered ?? 0}
                 </div>
               </div>
               <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
                 <div className="text-[11px] text-rose-400 font-medium">Failed</div>
-                <div className="text-lg font-bold text-white mt-0.5">
+                <div className="text-lg font-bold text-slate-100 mt-0.5">
                   {kpis?.slackFailed ?? 0}
                 </div>
               </div>
               <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
                 <div className="text-[11px] text-slate-400 font-medium">Skipped</div>
-                <div className="text-lg font-bold text-white mt-0.5">
+                <div className="text-lg font-bold text-slate-100 mt-0.5">
                   {kpis?.slackSkipped ?? 0}
                 </div>
               </div>
@@ -386,12 +390,13 @@ export function DashboardView({
         <ChartCard
           title="Issues Detected Over Time"
           subtitle="Daily critical, high, medium, and low risk findings"
+          empty={!analytics?.charts.issuesOverTime?.length}
         >
           <ResponsiveContainer width="100%" height={260}>
             <AreaChart data={analytics?.charts.issuesOverTime || []}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-              <XAxis dataKey="date" stroke="#9baac2" fontSize={11} minTickGap={20} />
-              <YAxis stroke="#9baac2" fontSize={11} allowDecimals={false} />
+              <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.grid} />
+              <XAxis dataKey="date" stroke={chartTheme.axis} fontSize={11} minTickGap={20} />
+              <YAxis stroke={chartTheme.axis} fontSize={11} allowDecimals={false} />
               <Tooltip contentStyle={tooltipStyle} />
               <Legend wrapperStyle={{ fontSize: '12px' }} />
               <Area
@@ -438,20 +443,21 @@ export function DashboardView({
         <ChartCard
           title="Repository-wise Issue Distribution"
           subtitle="Severity breakdown per connected repository"
+          empty={!analytics?.charts.repositoryIssueDistribution?.length}
         >
           <ResponsiveContainer width="100%" height={260}>
             <BarChart data={analytics?.charts.repositoryIssueDistribution || []}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+              <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.grid} />
               <XAxis
                 dataKey="repository"
-                stroke="#9baac2"
+                stroke={chartTheme.axis}
                 fontSize={11}
                 interval={0}
                 tickFormatter={(v: string) =>
                   v.length > 14 ? `${v.slice(0, 12)}..` : v
                 }
               />
-              <YAxis stroke="#9baac2" fontSize={11} allowDecimals={false} />
+              <YAxis stroke={chartTheme.axis} fontSize={11} allowDecimals={false} />
               <Tooltip contentStyle={tooltipStyle} />
               <Legend wrapperStyle={{ fontSize: '12px' }} />
               <Bar dataKey="critical" stackId="a" fill="#f43f5e" name="Critical" />
@@ -466,6 +472,7 @@ export function DashboardView({
         <ChartCard
           title="Severity Distribution"
           subtitle="Proportion of detected findings by risk level"
+          empty={!analytics?.charts.severityDistribution?.length}
         >
           <ResponsiveContainer width="100%" height={260}>
             <PieChart>
@@ -496,12 +503,13 @@ export function DashboardView({
         <ChartCard
           title="Code Review Activity Over Time"
           subtitle="Completed vs failed commit analysis jobs"
+          empty={!analytics?.charts.reviewActivityOverTime?.length}
         >
           <ResponsiveContainer width="100%" height={260}>
             <BarChart data={analytics?.charts.reviewActivityOverTime || []}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-              <XAxis dataKey="date" stroke="#9baac2" fontSize={11} minTickGap={20} />
-              <YAxis stroke="#9baac2" fontSize={11} allowDecimals={false} />
+              <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.grid} />
+              <XAxis dataKey="date" stroke={chartTheme.axis} fontSize={11} minTickGap={20} />
+              <YAxis stroke={chartTheme.axis} fontSize={11} allowDecimals={false} />
               <Tooltip contentStyle={tooltipStyle} />
               <Legend wrapperStyle={{ fontSize: '12px' }} />
               <Bar
@@ -524,6 +532,7 @@ export function DashboardView({
         <ChartCard
           title="Most Frequently Affected Repositories"
           subtitle="Ranked by total production risk findings"
+          empty={!analytics?.charts.mostAffectedRepositories?.length}
         >
           <ResponsiveContainer width="100%" height={260}>
             <BarChart
@@ -531,12 +540,12 @@ export function DashboardView({
               data={analytics?.charts.mostAffectedRepositories || []}
               margin={{ left: 20 }}
             >
-              <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-              <XAxis type="number" stroke="#9baac2" fontSize={11} allowDecimals={false} />
+              <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.grid} />
+              <XAxis type="number" stroke={chartTheme.axis} fontSize={11} allowDecimals={false} />
               <YAxis
                 type="category"
                 dataKey="repository"
-                stroke="#bcc8dc"
+                stroke={chartTheme.axis}
                 fontSize={11}
                 width={130}
                 tickFormatter={(v: string) =>
@@ -544,7 +553,7 @@ export function DashboardView({
                 }
               />
               <Tooltip contentStyle={tooltipStyle} />
-              <Bar dataKey="issues" fill="#818cf8" name="Total Issues" radius={[0, 4, 4, 0]} />
+              <Bar dataKey="issues" fill={theme.accent.primary} name="Total Issues" radius={[0, 4, 4, 0]} />
             </BarChart>
           </ResponsiveContainer>
         </ChartCard>
@@ -553,6 +562,7 @@ export function DashboardView({
         <ChartCard
           title="Common Problem Categories"
           subtitle="Security, production-breaking, database, performance, and quality issues"
+          empty={!analytics?.charts.commonProblemCategories?.length}
         >
           <ResponsiveContainer width="100%" height={260}>
             <BarChart
@@ -561,17 +571,17 @@ export function DashboardView({
                 label: formatCategoryLabel(c.category),
               }))}
             >
-              <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+              <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.grid} />
               <XAxis
                 dataKey="label"
-                stroke="#9baac2"
+                stroke={chartTheme.axis}
                 fontSize={10}
                 interval={0}
                 angle={-18}
                 textAnchor="end"
                 height={52}
               />
-              <YAxis stroke="#9baac2" fontSize={11} allowDecimals={false} />
+              <YAxis stroke={chartTheme.axis} fontSize={11} allowDecimals={false} />
               <Tooltip contentStyle={tooltipStyle} />
               <Bar dataKey="count" name="Findings" radius={[4, 4, 0, 0]}>
                 {(analytics?.charts.commonProblemCategories || []).map((_, idx) => (
@@ -588,9 +598,9 @@ export function DashboardView({
 
       {/* Bottom Operational Tables: Recent Production Risk Findings & Repositories Requiring Attention */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
-        <div className="xl:col-span-2 bg-slate-900/70 border border-slate-800 rounded-xl p-5">
+        <div className="xl:col-span-2 bg-slate-900/75 border border-slate-800 rounded-2xl p-5 cg-card">
           <div className="flex items-center justify-between mb-4">
-            <h3 className="text-sm font-semibold text-white">
+            <h3 className="text-sm font-semibold text-slate-100">
               Recent Production Risk Findings
             </h3>
             <span className="text-xs text-slate-400">
@@ -609,7 +619,7 @@ export function DashboardView({
                   <div className="space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <SeverityBadge severity={finding.severity} />
-                      <span className="text-xs font-medium text-white">
+                      <span className="text-xs font-medium text-slate-100">
                         {finding.title}
                       </span>
                       <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
@@ -644,8 +654,8 @@ export function DashboardView({
           )}
         </div>
 
-        <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-5">
-          <h3 className="text-sm font-semibold text-white mb-4">
+        <div className="bg-slate-900/75 border border-slate-800 rounded-2xl p-5 cg-card">
+          <h3 className="text-sm font-semibold text-slate-100 mb-4">
             Repositories Requiring Attention
           </h3>
           {analytics?.attentionRepositories &&
@@ -662,7 +672,7 @@ export function DashboardView({
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-medium text-white truncate">
+                    <span className="text-sm font-medium text-slate-100 truncate">
                       {repo.name}
                     </span>
                     <ProviderBadge provider={repo.provider} />
@@ -700,7 +710,7 @@ function KpiCard({
   value,
   icon,
   accent,
-  valueClass = 'text-white',
+  valueClass = 'text-slate-100',
   onClick,
 }: {
   label: string;
@@ -710,7 +720,7 @@ function KpiCard({
   valueClass?: string;
   onClick?: () => void;
 }) {
-  const className = `bg-slate-900/70 border rounded-xl p-4 ${accent} ${
+  const className = `bg-slate-900/75 border rounded-2xl p-4 cg-card ${accent} ${
     onClick ? 'text-left hover:border-indigo-500/50 hover:bg-slate-900 transition-colors' : ''
   }`;
   const content = (
@@ -740,19 +750,27 @@ function KpiCard({
 function ChartCard({
   title,
   subtitle,
+  empty = false,
   children,
 }: {
   title: string;
   subtitle: string;
+  empty?: boolean;
   children: React.ReactNode;
 }) {
   return (
-    <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-5">
+    <div className="bg-slate-900/75 border border-slate-800 rounded-2xl p-5 cg-card">
       <div className="mb-4">
-        <h3 className="text-sm font-semibold text-white">{title}</h3>
+        <h3 className="text-sm font-semibold text-slate-100">{title}</h3>
         <p className="text-xs text-slate-400">{subtitle}</p>
       </div>
-      {children}
+      {empty ? (
+        <div className="h-[260px] flex items-center justify-center rounded-xl border border-dashed border-slate-800 bg-slate-950/40 text-xs text-slate-500">
+          No analytics data available for this date range yet.
+        </div>
+      ) : (
+        children
+      )}
     </div>
   );
 }

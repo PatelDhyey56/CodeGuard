@@ -62,7 +62,7 @@ export function FindingsList({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <SeverityBadge severity={f.severity} />
-              <h4 className="text-sm font-semibold text-white">{f.title}</h4>
+              <h4 className="text-sm font-semibold text-slate-100">{f.title}</h4>
               <span className="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-slate-300">
                 {formatCategoryLabel(f.category)}
               </span>

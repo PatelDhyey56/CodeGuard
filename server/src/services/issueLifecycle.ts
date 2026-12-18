@@ -1,6 +1,7 @@
 import {
   findCompletedReviewForCommit,
   getCodeReviewDetail,
+  getRepositoryById,
   getRuntimeSettings,
   listCodeReviews,
   listCodeSuggestionsByReview,
@@ -429,7 +430,7 @@ function mergeResolvedTopics(
 function syncReviewAfterTopicResolution(params: {
   review: Pick<
     CodeReviewDetailDto,
-    'id' | 'diffFiles' | 'additions' | 'deletions'
+    'id' | 'repositoryId' | 'diffFiles' | 'additions' | 'deletions'
   >;
   remainingScopeOpen: RepoIssueTopicRecord[];
   lifecycle: IssueLifecycleSummary;
@@ -449,7 +450,8 @@ function syncReviewAfterTopicResolution(params: {
     'SAFE_TO_DEPLOY';
 
   if (params.remainingScopeOpen.length > 0) {
-    const settings = getRuntimeSettings();
+    const repo = getRepositoryById(params.review.repositoryId);
+    const settings = getRuntimeSettings(repo?.ownerUserId);
     const scoreEval = calculateProductionRiskScore({
       criticalCount,
       highCount,

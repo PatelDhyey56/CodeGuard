@@ -119,7 +119,7 @@ export function ShareStandardModal({
                 setTargetUserCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))
               }
               placeholder="Enter exact 10-char ID (e.g. A7K9M2Q4R8)"
-              className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm font-mono tracking-wider text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+              className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm font-mono tracking-wider text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
             />
             <button
               type="submit"
@@ -159,7 +159,7 @@ export function ShareStandardModal({
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-xs font-semibold text-white truncate">
+                      <span className="text-xs font-semibold text-slate-100 truncate">
                         {share.sharedWithDisplayName}
                       </span>
                       <span className="text-[11px] text-slate-400">

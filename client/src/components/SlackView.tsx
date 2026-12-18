@@ -114,7 +114,7 @@ export function SlackView({
   return (
     <div className="space-y-6">
       <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4">
-        <h1 className="text-xl font-bold text-white">Slack Integration & Delivery Logs</h1>
+        <h1 className="text-xl font-bold text-slate-100">Slack Integration & Delivery Logs</h1>
         <p className="text-sm text-slate-400">
           Configure automatic Slack reporting after every commit review and monitor delivery status or retry failed alerts.
         </p>
@@ -145,7 +145,7 @@ export function SlackView({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Bell className="w-4 h-4 text-indigo-400" />
-            <h2 className="text-sm font-semibold text-white">Slack Channel Configuration</h2>
+            <h2 className="text-sm font-semibold text-slate-100">Slack Channel Configuration</h2>
           </div>
           <div className="flex items-center gap-2 text-xs">
             <span
@@ -178,7 +178,7 @@ export function SlackView({
                   ? 'Leave blank to keep existing webhook'
                   : 'https://hooks.slack.com/services/T.../B.../...'
               }
-              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
             />
           </div>
 
@@ -195,7 +195,7 @@ export function SlackView({
                   ? 'Leave blank to keep existing bot token'
                   : 'xoxb-... (optional if webhook URL is set)'
               }
-              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
             />
           </div>
 
@@ -208,7 +208,7 @@ export function SlackView({
               value={channelName}
               onChange={(e) => setChannelName(e.target.value)}
               placeholder="#prod-code-alerts"
-              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-indigo-500"
+              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
             />
           </div>
 
@@ -219,7 +219,7 @@ export function SlackView({
             <select
               value={minSeverity}
               onChange={(e) => setMinSeverity(e.target.value as SeverityLevel)}
-              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-indigo-500"
+              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
             >
               <option value="low">All Reviews (Low & Above / Clean Summaries)</option>
               <option value="medium">Medium, High & Critical</option>
@@ -264,7 +264,7 @@ export function SlackView({
       {/* Delivery Logs Table */}
       <div className="bg-slate-900/70 border border-slate-800 rounded-xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-white">
+          <h3 className="text-sm font-semibold text-slate-100">
             Notification Delivery History ({logs.length})
           </h3>
         </div>

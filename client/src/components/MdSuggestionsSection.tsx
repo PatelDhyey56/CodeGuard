@@ -154,7 +154,7 @@ export function MdSuggestionsSection({
       >
         <div className="flex items-center gap-2">
           <Lightbulb className="w-4 h-4 text-indigo-400" />
-          <h2 className="text-sm font-semibold text-white">
+          <h2 className="text-sm font-semibold text-slate-100">
             Team Custom Recommendations (Saved in Settings &amp; Applied to .md)
           </h2>
         </div>
@@ -173,7 +173,7 @@ export function MdSuggestionsSection({
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="e.g. Disallow direct fetch without timeout"
-              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
+              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100"
             />
           </div>
 
@@ -184,7 +184,7 @@ export function MdSuggestionsSection({
             <select
               value={language}
               onChange={(e) => setLanguage(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
+              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100"
             >
               {languages.map((l) => (
                 <option key={l.value} value={l.value}>
@@ -201,7 +201,7 @@ export function MdSuggestionsSection({
             <select
               value={severity}
               onChange={(e) => setSeverity(e.target.value as SeverityLevel)}
-              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
+              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100"
             >
               <option value="critical">Critical</option>
               <option value="high">High</option>
@@ -220,7 +220,7 @@ export function MdSuggestionsSection({
               value={forbiddenPattern}
               onChange={(e) => setForbiddenPattern(e.target.value)}
               placeholder="e.g. console.log or axios.get"
-              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white"
+              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-slate-100"
             />
           </div>
 
@@ -231,7 +231,7 @@ export function MdSuggestionsSection({
             <select
               value={targetStandardId}
               onChange={(e) => setTargetStandardId(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
+              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100"
             >
               <option value="__auto_rec_file__">
                 Create / Append to {language}-recommendations.md (Default Mode)
@@ -257,7 +257,7 @@ export function MdSuggestionsSection({
             value={recommendation}
             onChange={(e) => setRecommendation(e.target.value)}
             placeholder="e.g. Use fetchWithTimeout helper with AbortController (15s max)."
-            className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
+            className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100"
           />
         </div>
 
@@ -286,7 +286,7 @@ export function MdSuggestionsSection({
                   <div className="space-y-0.5 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <SeverityBadge severity={rec.severity} />
-                      <span className="font-semibold text-white">{rec.title}</span>
+                      <span className="font-semibold text-slate-100">{rec.title}</span>
                       <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-[10px] uppercase text-indigo-300">
                         {rec.language}
                       </span>

@@ -35,7 +35,7 @@ export function ModalFrame({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-3 sm:p-6 overflow-y-auto"
+      className="fixed inset-0 z-50 flex items-center justify-center cg-modal-backdrop backdrop-blur-sm p-3 sm:p-6 overflow-y-auto"
       onClick={onClose}
     >
       <div
@@ -46,7 +46,7 @@ export function ModalFrame({
           <div className="flex items-start gap-2.5 min-w-0 flex-1">
             {icon && <div className="shrink-0 mt-0.5">{icon}</div>}
             <div className="min-w-0 flex-1">
-              <div className="text-base font-bold text-white flex flex-wrap items-center gap-2 min-w-0">
+              <div className="text-base font-bold text-slate-100 flex flex-wrap items-center gap-2 min-w-0">
                 {title}
               </div>
               {subtitle && (
@@ -62,7 +62,7 @@ export function ModalFrame({
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors"
               aria-label="Close modal"
             >
               <X className="w-5 h-5" />

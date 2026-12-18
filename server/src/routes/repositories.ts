@@ -30,7 +30,9 @@ import {
 } from '../services/gitProvider.js';
 import crypto from 'node:crypto';
 import {
+  browseLocalDirectory,
   saveUploadedLocalWorkspace,
+  scanLocalFolderForUpload,
   testLocalFolderConnection,
 } from '../services/localFolderProvider.js';
 import { resolveTopicManuallyAndSyncReview } from '../services/issueLifecycle.js';
@@ -58,6 +60,36 @@ router.get('/', (req: Request, res: Response) => {
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Failed to list repositories.',
+    });
+  }
+});
+
+router.get('/local-browse', async (req: Request, res: Response) => {
+  try {
+    const dirPath = typeof req.query.path === 'string' ? req.query.path : undefined;
+    const result = await browseLocalDirectory(dirPath);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to browse local directory.',
+    });
+  }
+});
+
+router.post('/local-scan', async (req: Request, res: Response) => {
+  try {
+    const rawPath = typeof (req.body as { path?: unknown })?.path === 'string'
+      ? (req.body as { path: string }).path
+      : '';
+    if (!rawPath.trim()) {
+      res.status(400).json({ error: 'Folder path is required.' });
+      return;
+    }
+    const result = await scanLocalFolderForUpload(rawPath);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to scan selected local folder.',
     });
   }
 });

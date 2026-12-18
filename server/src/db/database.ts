@@ -542,6 +542,17 @@ function ensureCodeReviewColumns(db: DatabaseSync): void {
 }
 
 export const DEFAULT_RISK_SCORING_POLICY: RiskScoringPolicy = {
+  blockCriticalCount: 1,
+  blockHighCount: 4,
+  blockMediumCount: 0,
+  blockLowCount: 0,
+  reviewCriticalCount: 1,
+  reviewHighCount: 1,
+  reviewMediumCount: 3,
+  reviewLowCount: 0,
+  blockOnCriticalAreaChanges: false,
+  reviewOnMajorChanges: true,
+  maxDeletedFilesBeforeBlock: 0,
   criticalWeight: 45,
   highWeight: 20,
   mediumWeight: 8,
@@ -567,6 +578,68 @@ function sanitizeRiskPolicy(raw: Partial<RiskScoringPolicy>): RiskScoringPolicy 
     clamp(raw.blockThreshold, 15, 100, DEFAULT_RISK_SCORING_POLICY.blockThreshold)
   );
   return {
+    blockCriticalCount: clamp(
+      raw.blockCriticalCount,
+      0,
+      50,
+      DEFAULT_RISK_SCORING_POLICY.blockCriticalCount ?? 1
+    ),
+    blockHighCount: clamp(
+      raw.blockHighCount,
+      0,
+      100,
+      DEFAULT_RISK_SCORING_POLICY.blockHighCount ?? 4
+    ),
+    blockMediumCount: clamp(
+      raw.blockMediumCount,
+      0,
+      200,
+      DEFAULT_RISK_SCORING_POLICY.blockMediumCount ?? 0
+    ),
+    blockLowCount: clamp(
+      raw.blockLowCount,
+      0,
+      500,
+      DEFAULT_RISK_SCORING_POLICY.blockLowCount ?? 0
+    ),
+    reviewCriticalCount: clamp(
+      raw.reviewCriticalCount,
+      0,
+      50,
+      DEFAULT_RISK_SCORING_POLICY.reviewCriticalCount ?? 1
+    ),
+    reviewHighCount: clamp(
+      raw.reviewHighCount,
+      0,
+      100,
+      DEFAULT_RISK_SCORING_POLICY.reviewHighCount ?? 1
+    ),
+    reviewMediumCount: clamp(
+      raw.reviewMediumCount,
+      0,
+      200,
+      DEFAULT_RISK_SCORING_POLICY.reviewMediumCount ?? 3
+    ),
+    reviewLowCount: clamp(
+      raw.reviewLowCount,
+      0,
+      500,
+      DEFAULT_RISK_SCORING_POLICY.reviewLowCount ?? 0
+    ),
+    blockOnCriticalAreaChanges:
+      typeof raw.blockOnCriticalAreaChanges === 'boolean'
+        ? raw.blockOnCriticalAreaChanges
+        : DEFAULT_RISK_SCORING_POLICY.blockOnCriticalAreaChanges,
+    reviewOnMajorChanges:
+      typeof raw.reviewOnMajorChanges === 'boolean'
+        ? raw.reviewOnMajorChanges
+        : DEFAULT_RISK_SCORING_POLICY.reviewOnMajorChanges,
+    maxDeletedFilesBeforeBlock: clamp(
+      raw.maxDeletedFilesBeforeBlock,
+      0,
+      500,
+      DEFAULT_RISK_SCORING_POLICY.maxDeletedFilesBeforeBlock ?? 0
+    ),
     criticalWeight: clamp(raw.criticalWeight, 10, 100, DEFAULT_RISK_SCORING_POLICY.criticalWeight),
     highWeight: clamp(raw.highWeight, 5, 60, DEFAULT_RISK_SCORING_POLICY.highWeight),
     mediumWeight: clamp(raw.mediumWeight, 1, 30, DEFAULT_RISK_SCORING_POLICY.mediumWeight),
@@ -1466,9 +1539,29 @@ export function updateReviewScoreAndVerdict(
     productionVerdict: ProductionVerdict;
     riskBreakdown: RiskScoreBreakdown;
     majorChanges?: MajorProductionChange[];
+    summary?: string;
   }
 ): void {
   const db = getDb();
+  if (data.majorChanges !== undefined && data.summary !== undefined) {
+    db.prepare(
+      `UPDATE code_reviews SET
+        risk_score = ?,
+        production_verdict = ?,
+        risk_breakdown_json = ?,
+        major_changes_json = ?,
+        summary = ?
+      WHERE id = ?`
+    ).run(
+      data.riskScore,
+      data.productionVerdict,
+      JSON.stringify(data.riskBreakdown),
+      JSON.stringify(data.majorChanges),
+      data.summary,
+      reviewId
+    );
+    return;
+  }
   if (data.majorChanges !== undefined) {
     db.prepare(
       `UPDATE code_reviews SET

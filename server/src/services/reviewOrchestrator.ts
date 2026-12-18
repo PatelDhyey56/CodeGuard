@@ -26,6 +26,8 @@ import {
   CodeReviewDetailDto,
   CodingStandardRecord,
   DiffFile,
+  FindingRecord,
+  RepoIssueTopicRecord,
   StandardSelectionMode,
   TriggerType,
 } from '../types/index.js';
@@ -36,6 +38,8 @@ import {
   AnalyzedFinding,
   calculateProductionRiskScore,
   detectMajorProductionChanges,
+  resolveModelCandidates,
+  synthesizeMissingAiSuggestions,
 } from './codeAnalyzer.js';
 import {
   buildScopeKey,
@@ -58,44 +62,152 @@ import {
   updateUserReviewMemoryOnReview,
 } from './reviewMemoryService.js';
 import { sendReviewToSlack } from './slackService.js';
-import { refreshRepositoryContext } from './repositoryContextService.js';
+import {
+  refreshRepositoryContext,
+  syncProjectPolicyAndStatusMarkdown,
+} from './repositoryContextService.js';
 import { runLocalLinters } from './localLintService.js';
 
 const activeRepoJobs = new Set<string>();
 const activeBranchCompareJobs = new Set<string>();
 
+function normalizeFindingFilePath(fp: string): string {
+  return fp.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
 /**
  * Persists findings and AI/static code suggestions for a review run cleanly.
  */
-function persistReviewFindingsAndSuggestions(
+async function persistReviewFindingsAndSuggestions(
   reviewId: string,
   repositoryId: string,
   findingsToStore: AnalyzedFindingInput[],
   analyzedFindings: AnalyzedFinding[],
   diffFiles: DiffFile[],
-  projectRoot?: string
-): void {
+  projectRoot?: string,
+  alreadyRaisedTopics: RepoIssueTopicRecord[] = [],
+  aiFixConfig?: {
+    provider: AiProviderType;
+    apiKey: string;
+    model: string;
+    baseUrl: string;
+  }
+): Promise<void> {
   resetCodeReviewResults(reviewId);
   const insertedFindings = insertFindings(reviewId, repositoryId, findingsToStore);
 
   const aiSuggestedCodeByFindingKey = new Map<string, string>();
+  const aiOriginalCodeByFindingKey = new Map<string, string>();
   for (const f of analyzedFindings) {
     if (f.suggestedCode && f.suggestedCode.trim()) {
+      const normPath = normalizeFindingFilePath(f.filePath);
       aiSuggestedCodeByFindingKey.set(
-        `${f.filePath}:${f.lineNumber ?? 0}:${f.category}`,
+        `${normPath}:${f.lineNumber ?? 0}:${f.category}`,
         f.suggestedCode
       );
+      aiSuggestedCodeByFindingKey.set(`${normPath}:${f.lineNumber ?? 0}`, f.suggestedCode);
+      if (f.codeSnippet && f.codeSnippet.trim()) {
+        aiSuggestedCodeByFindingKey.set(
+          `${normPath}:snip:${f.codeSnippet.trim()}`,
+          f.suggestedCode
+        );
+      }
     }
   }
 
-  const generatedSuggestions = generateCodeSuggestionsForFindings({
-    findings: insertedFindings,
+  // Also include open alreadyRaisedTopics present in diffFiles that were not re-inserted as newFindings
+  const insertedKeys = new Set(
+    insertedFindings.map(
+      (f) => `${normalizeFindingFilePath(f.filePath)}:${f.lineNumber ?? 0}:${f.ruleId}`
+    )
+  );
+  const openTopicCandidates: FindingRecord[] = alreadyRaisedTopics
+    .filter(
+      (t) =>
+        !insertedKeys.has(
+          `${normalizeFindingFilePath(t.filePath)}:${t.lineNumber ?? 0}:${t.ruleId}`
+        )
+    )
+    .map((t) => ({
+      id: `topic:${t.id}`,
+      reviewId,
+      repositoryId,
+      severity: t.severity,
+      category: t.category,
+      title: t.title,
+      description: t.recommendation || t.title,
+      productionImpact: 'Unfixed issue from earlier review.',
+      recommendation: t.recommendation,
+      filePath: t.filePath,
+      lineNumber: t.lineNumber,
+      codeSnippet: null,
+      ruleId: t.ruleId,
+      source: 'static_engine',
+      createdAt: t.createdAt,
+    }));
+
+  const candidateFindings: FindingRecord[] = [...insertedFindings, ...openTopicCandidates];
+
+  let generatedSuggestions = generateCodeSuggestionsForFindings({
+    findings: candidateFindings,
     diffFiles,
     aiSuggestedCodeByFindingKey,
+    aiOriginalCodeByFindingKey,
     projectRoot,
   });
-  if (generatedSuggestions.length > 0) {
-    insertCodeSuggestions(reviewId, repositoryId, generatedSuggestions);
+
+  // Focused second-pass AI fix synthesis for findings that still lack a verified code suggestion
+  if (aiFixConfig && aiFixConfig.provider !== 'builtin' && aiFixConfig.apiKey.trim()) {
+    const coveredIds = new Set(
+      generatedSuggestions.map((s) => s.findingId).filter((id): id is string => Boolean(id))
+    );
+    const coveredCoords = new Set(
+      generatedSuggestions.map(
+        (s) => `${normalizeFindingFilePath(s.filePath)}:${s.lineNumber ?? 0}`
+      )
+    );
+    const uncoveredFindings = candidateFindings.filter((f) => {
+      if (coveredIds.has(f.id)) return false;
+      const coord = `${normalizeFindingFilePath(f.filePath)}:${f.lineNumber ?? 0}`;
+      if (f.lineNumber !== null && coveredCoords.has(coord)) return false;
+      return Boolean(f.filePath && f.filePath !== 'repository' && f.filePath !== 'general');
+    });
+
+    if (uncoveredFindings.length > 0) {
+      const synthesized = await synthesizeMissingAiSuggestions({
+        findings: uncoveredFindings,
+        diffFiles,
+        ...aiFixConfig,
+      });
+      if (synthesized.size > 0) {
+        for (const [findingId, fix] of synthesized.entries()) {
+          aiSuggestedCodeByFindingKey.set(`id:${findingId}`, fix.suggestedCode);
+          if (fix.originalCode) {
+            aiOriginalCodeByFindingKey.set(findingId, fix.originalCode);
+          }
+        }
+        const extraSuggestions = generateCodeSuggestionsForFindings({
+          findings: uncoveredFindings,
+          diffFiles,
+          aiSuggestedCodeByFindingKey,
+          aiOriginalCodeByFindingKey,
+          projectRoot,
+        }).filter(
+          (g) =>
+            !coveredCoords.has(`${normalizeFindingFilePath(g.filePath)}:${g.lineNumber ?? 0}`)
+        );
+        generatedSuggestions = [...generatedSuggestions, ...extraSuggestions];
+      }
+    }
+  }
+
+  const sanitizedSuggestions = generatedSuggestions.map((s) => ({
+    ...s,
+    findingId: s.findingId && s.findingId.startsWith('topic:') ? null : s.findingId,
+  }));
+
+  if (sanitizedSuggestions.length > 0) {
+    insertCodeSuggestions(reviewId, repositoryId, sanitizedSuggestions);
   }
 }
 
@@ -385,6 +497,7 @@ export async function runRepositoryReview(
       localLintFindings,
       personalReviewMemory,
       settingsUserId: aiKeyUserId,
+      policyUserId: settingsOwnerUserId,
       requireUserAiKey: true,
     });
 
@@ -450,13 +563,25 @@ export async function runRepositoryReview(
       reviewId = reviewRecord.id;
     }
 
-    persistReviewFindingsAndSuggestions(
+    await persistReviewFindingsAndSuggestions(
       reviewId,
       repo.id,
       finalized.findingsToStore,
       analysis.findings,
       comparison.files,
-      repo.provider === 'local' ? repo.url : undefined
+      repo.provider === 'local' ? repo.url : undefined,
+      finalized.lifecycle.alreadyRaisedTopics,
+      resolvedAi.apiKey
+        ? {
+            provider: resolvedAi.provider,
+            apiKey: resolvedAi.apiKey,
+            model:
+              options?.aiModel?.trim() ||
+              resolvedAi.model ||
+              resolveModelCandidates(resolvedAi.provider)[0],
+            baseUrl: resolvedAi.baseUrl,
+          }
+        : undefined
     );
 
     const durationMs = Date.now() - startedAt;
@@ -682,6 +807,7 @@ export async function runBranchComparisonReview(
       localLintFindings,
       personalReviewMemory,
       settingsUserId: aiKeyUserId,
+      policyUserId: settingsOwnerUserId,
       requireUserAiKey: true,
     });
 
@@ -753,13 +879,25 @@ export async function runBranchComparisonReview(
       reviewId = reviewRecord.id;
     }
 
-    persistReviewFindingsAndSuggestions(
+    await persistReviewFindingsAndSuggestions(
       reviewId,
       repo.id,
       finalized.findingsToStore,
       analysis.findings,
       comparison.files,
-      repo.provider === 'local' ? repo.url : undefined
+      repo.provider === 'local' ? repo.url : undefined,
+      finalized.lifecycle.alreadyRaisedTopics,
+      resolvedAi.apiKey
+        ? {
+            provider: resolvedAi.provider,
+            apiKey: resolvedAi.apiKey,
+            model:
+              options?.aiModel?.trim() ||
+              resolvedAi.model ||
+              resolveModelCandidates(resolvedAi.provider)[0],
+            baseUrl: resolvedAi.baseUrl,
+          }
+        : undefined
     );
 
     const durationMs = Date.now() - startedAt;
@@ -857,83 +995,160 @@ export async function runBranchComparisonReview(
   }
 }
 
+function rewriteSummaryVerdict(
+  summary: string,
+  riskScore: number,
+  productionVerdict: string
+): string {
+  const verdictLabel = productionVerdict.replace(/_/g, ' ');
+  const pattern = /Risk Score:\s*\d+\/100\.\s*Verdict:\s*[^.]+\.?/i;
+  const replacement = `Risk Score: ${riskScore}/100. Verdict: ${verdictLabel}.`;
+  return pattern.test(summary) ? summary.replace(pattern, replacement) : summary;
+}
+
 export function recalculateAllReviewScores(viewerUserId?: string): {
   updatedCount: number;
+  updatedProjectsCount: number;
+  updatedMarkdownCount: number;
 } {
-  const settings = getRuntimeSettings(viewerUserId);
-  const reviews = listCodeReviews({ status: 'completed', limit: 500, viewerUserId });
+  const visibleRepos = listRepositories(viewerUserId);
+  const ownedRepos = visibleRepos.filter((repo) =>
+    viewerUserId ? repo.ownerUserId === viewerUserId : true
+  );
   let updatedCount = 0;
+  let updatedMarkdownCount = 0;
 
-  for (const item of reviews) {
-    const repo = getRepositoryById(item.repositoryId);
-    if (viewerUserId && repo && repo.ownerUserId !== viewerUserId) {
-      continue;
-    }
-    const detail = getCodeReviewDetail(item.id);
-    if (!detail) continue;
-
-    const mappedFindings: AnalyzedFinding[] = detail.findings.map((f) => ({
-      severity: f.severity,
-      category: f.category,
-      title: f.title,
-      description: f.description,
-      productionImpact: f.productionImpact,
-      recommendation: f.recommendation,
-      filePath: f.filePath,
-      lineNumber: f.lineNumber,
-      codeSnippet: f.codeSnippet,
-      ruleId: f.ruleId,
-      source: f.source,
-    }));
-
-    const majorChanges =
-      detail.majorChanges.length > 0
-        ? detail.majorChanges
-        : detectMajorProductionChanges(
-            {
-              comparisonType: detail.reviewType,
-              branch: detail.branch,
-              baseBranch: detail.baseBranch,
-              targetBranch: detail.targetBranch,
-              commitsCount: detail.commitsCount,
-              commits: detail.commits,
-              commitSha: detail.commitSha,
-              parentCommitSha: detail.parentCommitSha,
-              commitMessage: detail.commitMessage,
-              commitAuthor: detail.commitAuthor,
-              commitAuthorEmail: detail.commitAuthorEmail,
-              committedAt: detail.committedAt,
-              compareUrl: detail.compareUrl,
-              files: detail.diffFiles,
-              totalAdditions: detail.additions,
-              totalDeletions: detail.deletions,
-            },
-            mappedFindings
-          );
-
-    const { riskScore, productionVerdict, riskBreakdown } =
-      calculateProductionRiskScore({
-        criticalCount: detail.criticalCount,
-        highCount: detail.highCount,
-        mediumCount: detail.mediumCount,
-        lowCount: detail.lowCount,
-        majorChanges,
-        files: detail.diffFiles,
-        totalAdditions: detail.additions,
-        totalDeletions: detail.deletions,
-        policy: settings.riskScoringPolicy,
-      });
-
-    updateReviewScoreAndVerdict(detail.id, {
-      riskScore,
-      productionVerdict,
-      riskBreakdown,
-      majorChanges,
+  for (const repo of ownedRepos) {
+    const ownerSettings = getRuntimeSettings(repo.ownerUserId || viewerUserId);
+    const repoReviews = listCodeReviews({
+      repositoryId: repo.id,
+      status: 'completed',
+      limit: 500,
     });
-    updatedCount += 1;
+
+    let latestUpdatedReview: {
+      productionVerdict: 'SAFE_TO_DEPLOY' | 'NEEDS_REVIEW' | 'BLOCK_PRODUCTION';
+      riskScore: number;
+      commitSha: string;
+      criticalCount: number;
+      highCount: number;
+      mediumCount: number;
+      lowCount: number;
+    } | null = null;
+
+    for (let idx = 0; idx < repoReviews.length; idx += 1) {
+      const item = repoReviews[idx];
+      const detail = getCodeReviewDetail(item.id);
+      if (!detail) continue;
+
+      const mappedFindings: AnalyzedFinding[] = detail.findings.map((f) => ({
+        severity: f.severity,
+        category: f.category,
+        title: f.title,
+        description: f.description,
+        productionImpact: f.productionImpact,
+        recommendation: f.recommendation,
+        filePath: f.filePath,
+        lineNumber: f.lineNumber,
+        codeSnippet: f.codeSnippet,
+        ruleId: f.ruleId,
+        source: f.source,
+      }));
+
+      const majorChanges =
+        detail.majorChanges.length > 0
+          ? detail.majorChanges
+          : detectMajorProductionChanges(
+              {
+                comparisonType: detail.reviewType,
+                branch: detail.branch,
+                baseBranch: detail.baseBranch,
+                targetBranch: detail.targetBranch,
+                commitsCount: detail.commitsCount,
+                commits: detail.commits,
+                commitSha: detail.commitSha,
+                parentCommitSha: detail.parentCommitSha,
+                commitMessage: detail.commitMessage,
+                commitAuthor: detail.commitAuthor,
+                commitAuthorEmail: detail.commitAuthorEmail,
+                committedAt: detail.committedAt,
+                compareUrl: detail.compareUrl,
+                files: detail.diffFiles,
+                totalAdditions: detail.additions,
+                totalDeletions: detail.deletions,
+              },
+              mappedFindings
+            );
+
+      const hasCounts =
+        detail.criticalCount + detail.highCount + detail.mediumCount + detail.lowCount > 0;
+      const isResolved = detail.issueLifecycle?.status === 'resolved' && !hasCounts;
+
+      const { riskScore, productionVerdict, riskBreakdown } = isResolved
+        ? calculateProductionRiskScore({
+            criticalCount: 0,
+            highCount: 0,
+            mediumCount: 0,
+            lowCount: 0,
+            majorChanges: [],
+            files: detail.diffFiles,
+            totalAdditions: detail.additions,
+            totalDeletions: detail.deletions,
+            policy: ownerSettings.riskScoringPolicy,
+          })
+        : calculateProductionRiskScore({
+            criticalCount: detail.criticalCount,
+            highCount: detail.highCount,
+            mediumCount: detail.mediumCount,
+            lowCount: detail.lowCount,
+            majorChanges,
+            files: detail.diffFiles,
+            totalAdditions: detail.additions,
+            totalDeletions: detail.deletions,
+            policy: ownerSettings.riskScoringPolicy,
+          });
+
+      const updatedSummary = rewriteSummaryVerdict(
+        detail.summary,
+        riskScore,
+        productionVerdict
+      );
+
+      updateReviewScoreAndVerdict(detail.id, {
+        riskScore,
+        productionVerdict,
+        riskBreakdown,
+        majorChanges,
+        summary: updatedSummary,
+      });
+      updatedCount += 1;
+
+      if (idx === 0) {
+        latestUpdatedReview = {
+          productionVerdict,
+          riskScore,
+          commitSha: detail.commitSha,
+          criticalCount: detail.criticalCount,
+          highCount: detail.highCount,
+          mediumCount: detail.mediumCount,
+          lowCount: detail.lowCount,
+        };
+      }
+    }
+
+    syncProjectPolicyAndStatusMarkdown({
+      repository: repo,
+      policy: ownerSettings.riskScoringPolicy,
+      latestReview: latestUpdatedReview,
+    });
+    updatedMarkdownCount += 1;
   }
 
-  return { updatedCount };
+  return {
+    updatedCount,
+    updatedProjectsCount: ownedRepos.length,
+    updatedMarkdownCount,
+  };
 }
 
 export async function reviewAllRepositoriesWithStandards(options: {

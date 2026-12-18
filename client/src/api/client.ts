@@ -156,6 +156,34 @@ export const api = {
     );
   },
 
+  browseLocalDirectories(dirPath?: string) {
+    const query = dirPath ? `?path=${encodeURIComponent(dirPath)}` : '';
+    return request<{
+      currentPath: string;
+      parentPath: string | null;
+      homePath: string;
+      hasGitignore: boolean;
+      hasGit: boolean;
+      directories: Array<{ name: string; path: string }>;
+    }>(`/api/repositories/local-browse${query}`);
+  },
+
+  scanLocalFolderPreview(dirPath: string) {
+    return request<{
+      folderLabel: string;
+      resolvedPath: string;
+      files: Array<{ fileName: string; relativePath: string; content: string }>;
+      skippedCount: number;
+      gitignoreSkippedCount: number;
+      ignoredDirsSkippedCount: number;
+      binarySkippedCount: number;
+      totalBytes: number;
+    }>('/api/repositories/local-scan', {
+      method: 'POST',
+      body: JSON.stringify({ path: dirPath }),
+    });
+  },
+
   uploadLocalRepository(payload: {
     name?: string;
     folderLabel?: string;
@@ -565,7 +593,14 @@ export const api = {
       defaultMdFolderPath: string;
     }>
   ) {
-    return request<{ settings: PublicSettings }>('/api/settings', {
+    return request<{
+      settings: PublicSettings;
+      policySync?: {
+        updatedCount: number;
+        updatedProjectsCount: number;
+        updatedMarkdownCount: number;
+      };
+    }>('/api/settings', {
       method: 'PUT',
       body: JSON.stringify(payload),
     });

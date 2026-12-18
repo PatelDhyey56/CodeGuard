@@ -154,16 +154,24 @@ function parseEslintOutput(output: string, root: string): AnalyzedFinding[] {
     filePath: string;
     messages?: Array<{ line?: number; ruleId?: string | null; message: string; severity: number }>;
   }>;
+  const LOW_SEVERITY_LINT_RULES = new Set([
+    'no-empty',
+    'no-extra-boolean-cast',
+    'prefer-const',
+    'no-unused-vars',
+  ]);
   return results.flatMap((result) =>
-    (result.messages || []).map((message) =>
-      lintFinding({
+    (result.messages || []).map((message) => {
+      const ruleName = message.ruleId || 'eslint';
+      const isMinorStyle = LOW_SEVERITY_LINT_RULES.has(ruleName);
+      return lintFinding({
         filePath: relativePosix(root, result.filePath),
         lineNumber: message.line ?? null,
-        ruleId: message.ruleId || 'eslint',
+        ruleId: ruleName,
         message: message.message,
-        severity: message.severity === 2 ? 'medium' : 'low',
-      })
-    )
+        severity: !isMinorStyle && message.severity === 2 ? 'medium' : 'low',
+      });
+    })
   );
 }
 

@@ -97,7 +97,7 @@ export function CommonPopupModal({
 
   return (
     <div
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4"
+      className="fixed inset-0 z-[70] flex items-center justify-center cg-modal-backdrop backdrop-blur-sm p-4"
       onClick={() => {
         if (busyIndex === null) onClose();
       }}
@@ -113,13 +113,13 @@ export function CommonPopupModal({
             >
               <ToneIcon className="w-4 h-4" />
             </div>
-            <h3 className="text-sm font-bold text-white truncate">{title}</h3>
+            <h3 className="text-sm font-bold text-slate-100 truncate">{title}</h3>
           </div>
           <button
             type="button"
             disabled={busyIndex !== null}
             onClick={onClose}
-            className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 disabled:opacity-40"
+            className="p-1 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 disabled:opacity-40"
             aria-label="Close popup"
           >
             <X className="w-4 h-4" />

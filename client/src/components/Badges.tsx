@@ -2,8 +2,6 @@ import {
   AlertOctagon,
   AlertTriangle,
   CheckCircle2,
-  FolderOpen,
-  GitBranch,
   Info,
   ShieldAlert,
   XCircle,
@@ -15,6 +13,7 @@ import {
   SeverityLevel,
   SlackDeliveryStatus,
 } from '../types';
+import { GitProviderAppIcon } from './AppIcons';
 
 export function SeverityBadge({ severity }: { severity: SeverityLevel }) {
   const styles: Record<SeverityLevel, string> = {
@@ -64,8 +63,8 @@ export function VerdictBadge({ verdict }: { verdict: ProductionVerdict }) {
 export function ProviderBadge({ provider }: { provider: GitProvider }) {
   if (provider === 'local') {
     return (
-      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium border bg-emerald-950/50 text-emerald-300 border-emerald-800/60">
-        <FolderOpen className="w-3 h-3" />
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium border bg-emerald-950/50 text-emerald-300 border-emerald-500/35">
+        <GitProviderAppIcon provider="local" className="w-3 h-3" />
         Local Folder
       </span>
     );
@@ -75,10 +74,10 @@ export function ProviderBadge({ provider }: { provider: GitProvider }) {
       className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium border ${
         provider === 'github'
           ? 'bg-slate-800 text-slate-200 border-slate-700'
-          : 'bg-orange-950/50 text-orange-300 border-orange-800/60'
+          : 'bg-orange-950/50 text-orange-300 border-orange-500/35'
       }`}
     >
-      <GitBranch className="w-3 h-3" />
+      <GitProviderAppIcon provider={provider} className="w-3 h-3" />
       {provider === 'github' ? 'GitHub' : 'GitLab'}
     </span>
   );

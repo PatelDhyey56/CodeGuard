@@ -143,7 +143,7 @@ export function ReviewsView({
     <div className="space-y-5">
       <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold text-white">Code Reviews & Findings History</h1>
+          <h1 className="text-xl font-bold text-slate-100">Code Reviews & Findings History</h1>
           <p className="text-sm text-slate-400">
             Browse all automated and manual commit analyses, parent commit diffs, and Slack report delivery statuses.
           </p>
@@ -157,7 +157,7 @@ export function ReviewsView({
               placeholder="Search commit, repo, author..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+              className="pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
             />
           </div>
 
@@ -280,7 +280,7 @@ export function ReviewsView({
                   >
                     <td className="py-3.5 px-4">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-semibold text-white">
+                        <span className="font-semibold text-slate-100">
                           {rev.repositoryName}
                         </span>
                         <ProviderBadge provider={rev.provider} />
@@ -307,7 +307,7 @@ export function ReviewsView({
                     <td className="py-3.5 px-4 space-y-1">
                       <VerdictBadge verdict={rev.productionVerdict} />
                       <div className="text-[11px] text-slate-200">
-                        Risk Score: <strong className="text-white">{rev.riskScore}/100</strong>
+                        Risk Score: <strong className="text-slate-100">{rev.riskScore}/100</strong>
                       </div>
                     </td>
                     <td className="py-3.5 px-4 font-mono">

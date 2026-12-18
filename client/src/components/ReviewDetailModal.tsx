@@ -333,7 +333,7 @@ export function ReviewDetailModal({
                       </a>
                     )}
                   </div>
-                  <p className="text-sm font-semibold text-white">
+                  <p className="text-sm font-semibold text-slate-100">
                     {review.commitMessage}
                   </p>
                   <p className="text-xs text-slate-300 leading-relaxed">
@@ -462,7 +462,7 @@ export function ReviewDetailModal({
                         onClick={() => setSeverityFilter(sev)}
                         className={`px-2.5 py-1 rounded text-[11px] font-medium capitalize ${
                           severityFilter === sev
-                            ? 'bg-slate-700 text-white'
+                            ? 'bg-indigo-600 text-white'
                             : 'text-slate-400 hover:text-slate-200'
                         }`}
                       >
@@ -540,7 +540,7 @@ export function ReviewDetailModal({
                           <span className="font-mono text-indigo-300 shrink-0">
                             {c.sha.slice(0, 7)}
                           </span>
-                          <span className="text-white font-medium truncate">
+                          <span className="text-slate-100 font-medium truncate">
                             {c.message.split('\n')[0]}
                           </span>
                         </div>

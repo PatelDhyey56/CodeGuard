@@ -11,9 +11,9 @@ import {
   Plus,
   RefreshCw,
   Settings,
-  Shield,
   User,
 } from 'lucide-react';
+import { CodeGuardLogo } from './components/AppIcons';
 import { api, getAuthToken, setAuthToken, setUnauthorizedHandler } from './api/client';
 import { AuthView } from './components/AuthView';
 import { hasConfiguredUserAiKey } from './components/CheckOptionsBar';
@@ -322,7 +322,8 @@ export function App() {
 
   if (authChecking) {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-300 flex items-center justify-center text-sm">
+      <div className="min-h-screen bg-slate-950 text-slate-300 flex flex-col items-center justify-center gap-4 text-sm">
+        <CodeGuardLogo size="md" variant="badge" />
         <div className="flex items-center gap-2.5">
           <RefreshCw className="w-4 h-4 animate-spin text-indigo-400" />
           Restoring workspace session...
@@ -358,17 +359,11 @@ export function App() {
   }
 
   return (
-    <div className="min-h-screen lg:h-screen lg:overflow-hidden bg-slate-950 text-slate-100 flex flex-col lg:flex-row">
+    <div className="min-h-screen lg:h-screen lg:overflow-hidden bg-slate-950 text-slate-200 flex flex-col lg:flex-row">
       {/* Static Sidebar (unaffected by page height or page data) */}
       <aside className="w-full lg:w-64 lg:h-screen lg:sticky lg:top-0 bg-slate-900/95 border-b lg:border-b-0 lg:border-r border-slate-800 flex flex-col shrink-0 z-40">
-        <div className="px-5 py-4 border-b border-slate-800 flex items-center gap-3 shrink-0">
-          <div className="w-9 h-9 rounded-xl bg-indigo-600/20 border border-indigo-500/40 flex items-center justify-center shrink-0">
-            <Shield className="w-5 h-5 text-indigo-400" />
-          </div>
-          <div className="min-w-0">
-            <div className="font-bold text-sm text-white tracking-tight truncate">CodeGuard AI</div>
-            <div className="text-[11px] text-slate-400 truncate">Production Risk Guard</div>
-          </div>
+        <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
+          <CodeGuardLogo size="sm" variant="full" subtitle="Production Risk Guard" />
         </div>
 
         <nav
@@ -546,7 +541,7 @@ export function App() {
 
           <button
             onClick={() => setOnboardingOpen(true)}
-            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors"
+            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors shadow-sm"
           >
             <Plus className="w-4 h-4" />
             Connect Repository
@@ -556,12 +551,12 @@ export function App() {
 
       {/* Scrollable Main Content */}
       <div className="flex-1 flex flex-col min-w-0 lg:h-screen lg:overflow-y-auto">
-        <header className="h-14 border-b border-slate-800 px-6 flex items-center justify-between bg-slate-950/80 backdrop-blur sticky top-0 z-30">
-          <div className="text-xs text-slate-400 flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-emerald-400" />
-            <span>Read-Only Git Guardrails Active</span>
-            <span className="hidden sm:inline text-slate-600">•</span>
-            <span className="hidden sm:inline">
+        <header className="h-14 border-b border-slate-800 px-4 sm:px-6 flex items-center justify-between gap-3 cg-header backdrop-blur sticky top-0 z-30">
+          <div className="text-xs text-slate-400 flex items-center gap-2 min-w-0">
+            <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+            <span className="truncate">Read-Only Git Guardrails Active</span>
+            <span className="hidden md:inline text-slate-600">•</span>
+            <span className="hidden md:inline truncate">
               Slack Target:{' '}
               <strong className="text-slate-200">
                 {settings?.slackChannelName || '#prod-code-alerts'}
@@ -569,7 +564,7 @@ export function App() {
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={handleCopyUserCode}
@@ -595,10 +590,11 @@ export function App() {
             </button>
             <button
               onClick={loadAll}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs text-slate-300"
+              title="Refresh workspace data"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 transition-colors"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              Refresh
+              <span className="hidden sm:inline">Refresh</span>
             </button>
             <button
               type="button"

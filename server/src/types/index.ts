@@ -81,6 +81,17 @@ export interface BranchCommitSummary {
 }
 
 export interface RiskScoringPolicy {
+  blockCriticalCount?: number;
+  blockHighCount?: number;
+  blockMediumCount?: number;
+  blockLowCount?: number;
+  reviewCriticalCount?: number;
+  reviewHighCount?: number;
+  reviewMediumCount?: number;
+  reviewLowCount?: number;
+  blockOnCriticalAreaChanges?: boolean;
+  reviewOnMajorChanges?: boolean;
+  maxDeletedFilesBeforeBlock?: number;
   criticalWeight: number;
   highWeight: number;
   mediumWeight: number;

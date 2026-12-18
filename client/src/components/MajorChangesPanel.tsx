@@ -86,7 +86,7 @@ export function MajorChangesPanel({
                   {meta.icon}
                   {meta.label}
                 </span>
-                <h4 className="text-sm font-bold text-white">{mc.title}</h4>
+                <h4 className="text-sm font-bold text-slate-100">{mc.title}</h4>
               </div>
               {mc.metrics && (
                 <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300">

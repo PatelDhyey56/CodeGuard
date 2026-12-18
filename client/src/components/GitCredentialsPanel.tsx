@@ -250,7 +250,7 @@ export function GitCredentialsPanel({
         <div>
           <div className="flex items-center gap-2">
             <KeyRound className="w-4 h-4 text-indigo-400" />
-            <h2 className="text-sm font-semibold text-white">
+            <h2 className="text-sm font-semibold text-slate-100">
               Saved GitHub &amp; GitLab Accounts &amp; Keys
             </h2>
             <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
@@ -276,7 +276,7 @@ export function GitCredentialsPanel({
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
           <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
             <div className="text-[11px] text-slate-400">Total Accounts</div>
-            <div className="text-lg font-bold text-white mt-0.5">{credentials.length}</div>
+            <div className="text-lg font-bold text-slate-100 mt-0.5">{credentials.length}</div>
           </div>
           <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
             <div className="text-[11px] text-slate-400">GitHub Accounts</div>
@@ -305,7 +305,7 @@ export function GitCredentialsPanel({
           className="p-4 rounded-xl bg-slate-950/80 border border-indigo-500/30 space-y-4"
         >
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-xs font-semibold text-white">
+            <h3 className="text-xs font-semibold text-slate-100">
               {editingId ? 'Edit Saved Git Account & Key' : 'Save New GitHub / GitLab Username & Key'}
             </h3>
             <span className="inline-flex items-center gap-1 text-[11px] text-emerald-300">
@@ -328,7 +328,7 @@ export function GitCredentialsPanel({
                     className={`py-2 px-2.5 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-60 ${
                       provider === p
                         ? 'bg-indigo-600/20 border-indigo-500 text-indigo-300'
-                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-100'
                     }`}
                   >
                     {p === 'github' ? 'GitHub' : 'GitLab'}
@@ -346,7 +346,7 @@ export function GitCredentialsPanel({
                 value={label}
                 onChange={(e) => setLabel(e.target.value)}
                 placeholder={provider === 'github' ? 'e.g. Work GitHub' : 'e.g. Company GitLab'}
-                className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
               />
             </div>
 
@@ -359,7 +359,7 @@ export function GitCredentialsPanel({
                 value={gitUsername}
                 onChange={(e) => setGitUsername(e.target.value)}
                 placeholder="Auto-detected from key or @handle"
-                className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
               />
             </div>
 
@@ -373,7 +373,7 @@ export function GitCredentialsPanel({
                   value={hostUrl}
                   onChange={(e) => setHostUrl(e.target.value)}
                   placeholder="https://gitlab.com"
-                  className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                  className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
                 />
               </div>
             ) : (
@@ -411,13 +411,13 @@ export function GitCredentialsPanel({
                       ? 'github_pat_... or ghp_...'
                       : 'glpat-...'
                   }
-                  className="w-full pl-3 pr-9 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                  className="w-full pl-3 pr-9 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
                 />
                 <button
                   type="button"
                   onClick={() => setShowToken((v) => !v)}
                   title={showToken ? 'Hide key' : 'Show key'}
-                  className="absolute right-2.5 top-2 text-slate-400 hover:text-white"
+                  className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-100"
                 >
                   {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
@@ -483,7 +483,7 @@ export function GitCredentialsPanel({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search by username, label, host, masked key, or repository..."
-              className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+              className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
             />
           </div>
           <div className="inline-flex p-0.5 rounded-lg bg-slate-950 border border-slate-800 self-start sm:self-auto">
@@ -495,7 +495,7 @@ export function GitCredentialsPanel({
                 className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
                   providerFilter === f
                     ? 'bg-indigo-600 text-white'
-                    : 'text-slate-400 hover:text-white'
+                    : 'text-slate-400 hover:text-slate-100'
                 }`}
               >
                 {f === 'all' ? `All (${credentials.length})` : f === 'github' ? `GitHub (${githubCount})` : `GitLab (${gitlabCount})`}
@@ -534,7 +534,7 @@ export function GitCredentialsPanel({
                       <span
                         className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold border ${
                           cred.provider === 'github'
-                            ? 'bg-slate-800 text-white border-slate-700'
+                            ? 'bg-slate-800 text-slate-100 border-slate-700'
                             : 'bg-orange-500/15 text-orange-300 border-orange-500/30'
                         }`}
                       >
@@ -542,7 +542,7 @@ export function GitCredentialsPanel({
                         {cred.provider === 'github' ? 'GitHub' : 'GitLab'}
                       </span>
 
-                      <span className="text-sm font-semibold text-white">{cred.label}</span>
+                      <span className="text-sm font-semibold text-slate-100">{cred.label}</span>
 
                       {cred.gitUsername && (
                         <button

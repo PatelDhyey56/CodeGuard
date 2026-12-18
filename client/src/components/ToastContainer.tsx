@@ -71,12 +71,12 @@ export function ToastContainer({ toasts, onDismiss }: ToastContainerProps) {
 
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex items-start justify-between gap-2">
-                  <div className="font-bold text-white leading-snug">{toast.title}</div>
+                  <div className="font-bold text-slate-100 leading-snug">{toast.title}</div>
                   <button
                     type="button"
                     onClick={() => onDismiss(toast.id)}
                     aria-label="Dismiss notification"
-                    className="p-0.5 rounded text-slate-400 hover:text-white hover:bg-slate-800 shrink-0"
+                    className="p-0.5 rounded text-slate-400 hover:text-slate-100 hover:bg-slate-800 shrink-0"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>

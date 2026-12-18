@@ -19,6 +19,7 @@ import {
   testAiProviderConnection,
 } from '../services/codeAnalyzer.js';
 import { parseUnifiedPatch } from '../services/gitProvider.js';
+import { recalculateAllReviewScores } from '../services/reviewOrchestrator.js';
 import { buildSlackReviewPayload } from '../services/slackService.js';
 import { startAutoReviewScheduler } from '../services/scheduler.js';
 import {
@@ -80,12 +81,14 @@ router.put('/', (req: Request, res: Response) => {
     }
 
     const updated = updateSettings(body, userId);
+    const policySync = recalculateAllReviewScores(userId);
     startAutoReviewScheduler();
     res.json({
       settings: {
         ...updated,
         modelCatalog: PROVIDER_MODEL_CATALOG,
       },
+      policySync,
     });
   } catch (err) {
     res.status(400).json({

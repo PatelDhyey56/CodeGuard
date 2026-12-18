@@ -1,28 +1,92 @@
 @import "tailwindcss";
 
 @theme {
-  /* Comfortable Obsidian-Navy Dark Surface Hierarchy (High Contrast & Low Eye Strain) */
+  /* Dynamic Surface & Typography Scale (Updated at runtime by global manageTheme) */
   --color-slate-950: #0b1220;
   --color-slate-900: #131d33;
   --color-slate-800: #1f2d47;
   --color-slate-700: #334666;
   --color-slate-600: #556987;
 
-  /* Crisp WCAG-Friendly Typography Contrast on Dark Surfaces */
   --color-slate-500: #9baac2;
   --color-slate-400: #bcc8dc;
   --color-slate-300: #d6e0f0;
   --color-slate-200: #e9eff8;
   --color-slate-100: #f4f7fc;
+
+  /* Dynamic Primary Brand Accent (Remapped globally by manageTheme.setAccent) */
+  --color-indigo-50: #eef2ff;
+  --color-indigo-100: #e0e7ff;
+  --color-indigo-200: #c7d2fe;
+  --color-indigo-300: #a5b4fc;
+  --color-indigo-400: #818cf8;
+  --color-indigo-500: #6366f1;
+  --color-indigo-600: #4f46e5;
+  --color-indigo-700: #4338ca;
+  --color-indigo-800: #3730a3;
+  --color-indigo-900: #312e81;
+  --color-indigo-950: #1e1b4b;
+}
+
+:root {
+  --cg-accent-primary: #6366f1;
+  --cg-accent-secondary: #06b6d4;
+  --cg-scrollbar-track: #0b1220;
+  --cg-scrollbar-thumb: #2b3d5c;
+  --cg-scrollbar-thumb-hover: #3f567d;
+  --cg-card-shadow: 0 8px 24px -12px rgba(2, 6, 23, 0.55);
+  --cg-header-bg: rgba(11, 18, 32, 0.84);
+  --cg-chart-grid: #1f2d47;
+  --cg-chart-axis: #9baac2;
+}
+
+/* Light theme semantic color contrast tuning so status pills, banners, and KPIs stay crisp */
+[data-theme-mode="light"] {
+  --color-emerald-950: #d1fae5;
+  --color-emerald-200: #064e3b;
+  --color-emerald-300: #047857;
+  --color-emerald-400: #059669;
+
+  --color-rose-950: #ffe4e6;
+  --color-rose-200: #881337;
+  --color-rose-300: #be123c;
+  --color-rose-400: #e11d48;
+
+  --color-amber-950: #fef3c7;
+  --color-amber-100: #78350f;
+  --color-amber-200: #92400e;
+  --color-amber-300: #b45309;
+  --color-amber-400: #d97706;
+
+  --color-orange-950: #ffedd5;
+  --color-orange-200: #7c2d12;
+  --color-orange-300: #c2410c;
+  --color-orange-400: #ea580c;
+
+  --color-sky-950: #e0f2fe;
+  --color-sky-200: #0c4a6e;
+  --color-sky-300: #0369a1;
+  --color-sky-400: #0284c7;
+
+  --color-cyan-950: #cffafe;
+  --color-cyan-200: #164e63;
+  --color-cyan-300: #0e7490;
+  --color-cyan-400: #0891b2;
+
+  --color-violet-950: #ede9fe;
+  --color-violet-200: #4c1d95;
+  --color-violet-300: #6d28d9;
+  --color-violet-400: #7c3aed;
 }
 
 @layer base {
   html,
   body {
-    background-color: #0b1220;
-    color: #e9eff8;
+    background-color: var(--color-slate-950);
+    color: var(--color-slate-200);
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
+    transition: background-color 180ms ease, color 180ms ease;
   }
 
   body {
@@ -30,14 +94,14 @@
   }
 
   ::placeholder {
-    color: #9baac2;
+    color: var(--color-slate-500);
     opacity: 0.9;
   }
 
   input,
   select,
   textarea {
-    color-scheme: dark;
+    color-scheme: inherit;
   }
 
   input:focus-visible,
@@ -45,7 +109,7 @@
   textarea:focus-visible,
   button:focus-visible,
   a:focus-visible {
-    outline: 2px solid rgba(129, 140, 248, 0.7);
+    outline: 2px solid color-mix(in oklab, var(--color-indigo-400) 75%, transparent);
     outline-offset: 2px;
   }
 
@@ -62,15 +126,31 @@
     height: 8px;
   }
   ::-webkit-scrollbar-track {
-    background: #0b1220;
+    background: var(--cg-scrollbar-track);
   }
   ::-webkit-scrollbar-thumb {
-    background: #2b3d5c;
+    background: var(--cg-scrollbar-thumb);
     border-radius: 4px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: #3f567d;
+    background: var(--cg-scrollbar-thumb-hover);
   }
+}
+
+.cg-card {
+  box-shadow: var(--cg-card-shadow);
+}
+
+.cg-header {
+  background-color: var(--cg-header-bg);
+}
+
+[data-theme-mode="light"] .cg-modal-backdrop {
+  background-color: rgba(15, 23, 42, 0.45);
+}
+
+[data-theme-mode="dark"] .cg-modal-backdrop {
+  background-color: rgba(2, 6, 23, 0.78);
 }
 
 .vscode-workbench ::-webkit-scrollbar {

@@ -21,6 +21,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { GitCredential, Repository } from '../types';
+import { GitProviderAppIcon } from './AppIcons';
 import { ProviderBadge, ReviewStatusBadge, formatRelativeTime } from './Badges';
 
 interface RepositoryCardProps {
@@ -73,7 +74,7 @@ export function RepositoryCard({
   const isNonGitLocal = isLocalFolder && !repo.localHasGit;
 
   return (
-    <div className="bg-slate-900/75 border border-slate-800 hover:border-slate-700 rounded-2xl p-5 flex flex-col justify-between gap-4 transition-colors shadow-sm">
+    <div className="bg-slate-900/75 border border-slate-800 hover:border-slate-700 rounded-2xl p-5 flex flex-col justify-between gap-4 transition-colors cg-card">
       {/* Header: Icon, Name, Badges, URL & Edit/Share Controls */}
       <div className="flex items-start justify-between gap-3 min-w-0">
         <div className="flex items-start gap-3 min-w-0 flex-1">
@@ -84,12 +85,12 @@ export function RepositoryCard({
                 : 'bg-indigo-500/15 border-indigo-500/30 text-indigo-300'
             }`}
           >
-            {isLocalFolder ? <FolderOpen className="w-5 h-5" /> : <GitBranch className="w-5 h-5" />}
+            <GitProviderAppIcon provider={repo.provider} className="w-5 h-5" />
           </div>
 
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <h3 className="text-base font-bold text-white break-words">{repo.name}</h3>
+              <h3 className="text-base font-bold text-slate-100 break-words">{repo.name}</h3>
               <ProviderBadge provider={repo.provider} />
               {repo.lastReviewStatus !== 'never' && (
                 <ReviewStatusBadge status={repo.lastReviewStatus} />

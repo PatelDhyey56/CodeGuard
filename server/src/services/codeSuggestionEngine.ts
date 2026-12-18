@@ -29,19 +29,33 @@ export interface GeneratedSuggestionInput {
   explanation: string;
 }
 
+function normalizeRepoPath(p: string): string {
+  return p.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function findDiffFile(diffFiles: DiffFile[], filePath: string): DiffFile | undefined {
+  const norm = normalizeRepoPath(filePath);
+  return (
+    diffFiles.find((f) => normalizeRepoPath(f.filename) === norm) ||
+    diffFiles.find((f) => normalizeRepoPath(f.filename).toLowerCase() === norm.toLowerCase())
+  );
+}
+
 function getExactDiffLine(
   diffFiles: DiffFile[],
   filePath: string,
   lineNumber: number | null,
   codeSnippet: string | null
 ): { content: string; lineNumber: number | null } | null {
-  const file = diffFiles.find((f) => f.filename === filePath);
+  const file = findDiffFile(diffFiles, filePath);
   if (!file) return null;
   const currentLines = file.hunks.flatMap((hunk) =>
     hunk.lines.filter((line) => line.type !== 'del')
   );
   const rawSnippet = codeSnippet ? codeSnippet.replace(/\r\n/g, '\n') : '';
   const snippet = rawSnippet.trim();
+  const collapseWs = (s: string) => s.replace(/\s+/g, ' ').trim();
+
   if (snippet) {
     if (snippet.includes('\n')) {
       const snippetLines = rawSnippet.split('\n').map((line) => line.trim());
@@ -53,7 +67,13 @@ function getExactDiffLine(
           const hunkCurrent = hunk.lines.filter((line) => line.type !== 'del');
           for (let i = 0; i <= hunkCurrent.length - snippetLines.length; i++) {
             const slice = hunkCurrent.slice(i, i + snippetLines.length);
-            if (slice.every((line, offset) => line.content.trim() === snippetLines[offset])) {
+            const exact = slice.every((line, offset) => line.content.trim() === snippetLines[offset]);
+            const wsEq =
+              !exact &&
+              slice.every(
+                (line, offset) => collapseWs(line.content) === collapseWs(snippetLines[offset])
+              );
+            if (exact || wsEq) {
               blockMatches.push({
                 content: slice.map((line) => line.content).join('\n'),
                 lineNumber: slice[0].newLineNumber,
@@ -70,6 +90,17 @@ function getExactDiffLine(
           );
           return sorted[0];
         }
+        if (lineNumber !== null) {
+          const firstNonEmpty = snippetLines[0];
+          const atAnchor = currentLines.find((l) => l.newLineNumber === lineNumber);
+          if (
+            atAnchor &&
+            (atAnchor.content.trim().includes(firstNonEmpty) ||
+              firstNonEmpty.includes(atAnchor.content.trim()))
+          ) {
+            return { content: atAnchor.content, lineNumber: atAnchor.newLineNumber };
+          }
+        }
         return null;
       }
     }
@@ -79,14 +110,96 @@ function getExactDiffLine(
       return { content: matches[0].content, lineNumber: matches[0].newLineNumber };
     }
     if (lineNumber !== null) {
-      const match = matches.find((line) => line.newLineNumber === lineNumber);
-      return match ? { content: match.content, lineNumber: match.newLineNumber } : null;
+      const exactNum = matches.find((line) => line.newLineNumber === lineNumber);
+      if (exactNum) {
+        return { content: exactNum.content, lineNumber: exactNum.newLineNumber };
+      }
+      const lineAtNum = currentLines.find((line) => line.newLineNumber === lineNumber);
+      if (lineAtNum) {
+        const lineTrim = lineAtNum.content.trim();
+        if (
+          lineTrim.includes(snippet) ||
+          snippet.includes(lineTrim) ||
+          collapseWs(lineTrim) === collapseWs(snippet)
+        ) {
+          return { content: lineAtNum.content, lineNumber: lineAtNum.newLineNumber };
+        }
+      }
+      return null;
+    }
+    const partialMatches = currentLines.filter((line) => {
+      const lt = line.content.trim();
+      return lt.includes(snippet) || (snippet.length >= 12 && lt.includes(snippet.slice(0, 60)));
+    });
+    if (partialMatches.length === 1) {
+      return { content: partialMatches[0].content, lineNumber: partialMatches[0].newLineNumber };
     }
     return null;
   }
   if (lineNumber !== null) {
     const match = currentLines.find((line) => line.newLineNumber === lineNumber);
     return match ? { content: match.content, lineNumber: match.newLineNumber } : null;
+  }
+  return null;
+}
+
+function getDeletedGuardRestoration(
+  diffFiles: DiffFile[],
+  filePath: string,
+  lineNumber: number | null,
+  codeSnippet: string | null
+): { anchorLineNumber: number | null; originalCode: string; suggestedCode: string } | null {
+  const file = findDiffFile(diffFiles, filePath);
+  if (!file) return null;
+  const snippetTrim = (codeSnippet || '').trim();
+
+  for (const hunk of file.hunks) {
+    for (let i = 0; i < hunk.lines.length; i += 1) {
+      const line = hunk.lines[i];
+      if (line.type !== 'del') continue;
+      const matchesLine = lineNumber !== null && line.oldLineNumber === lineNumber;
+      const matchesSnippet =
+        Boolean(snippetTrim) &&
+        (line.content.trim() === snippetTrim || line.content.trim().includes(snippetTrim));
+      if (!matchesLine && !matchesSnippet) continue;
+
+      let nextKept: typeof line | undefined;
+      for (let j = i + 1; j < hunk.lines.length; j += 1) {
+        if (hunk.lines[j].type !== 'del' && hunk.lines[j].content.trim()) {
+          nextKept = hunk.lines[j];
+          break;
+        }
+      }
+      let prevKept: typeof line | undefined;
+      for (let j = i - 1; j >= 0; j -= 1) {
+        if (hunk.lines[j].type !== 'del' && hunk.lines[j].content.trim()) {
+          prevKept = hunk.lines[j];
+          break;
+        }
+      }
+
+      if (nextKept && nextKept.type === 'context') {
+        return {
+          anchorLineNumber: nextKept.newLineNumber,
+          originalCode: nextKept.content,
+          suggestedCode: `${line.content}\n${nextKept.content}`,
+        };
+      }
+      if (prevKept) {
+        return {
+          anchorLineNumber: prevKept.newLineNumber,
+          originalCode: prevKept.content,
+          suggestedCode: `${prevKept.content}\n${line.content}`,
+        };
+      }
+      if (nextKept) {
+        return {
+          anchorLineNumber: nextKept.newLineNumber,
+          originalCode: nextKept.content,
+          suggestedCode: `${line.content}\n${nextKept.content}`,
+        };
+      }
+    }
   }
   return null;
 }
@@ -311,6 +424,27 @@ export function getSafeBuiltInReplacement(ruleId: string, originalLine: string):
       .replace(/shell\s*:\s*true\b/g, 'shell: false')
       .replace(/\bshell\s*=\s*True\b/g, 'shell=False')
       .replace(/\byaml\.load\s*\(/g, 'yaml.safe_load(');
+    if (replaced !== originalLine) return replaced;
+  }
+
+  if (ruleId === 'SEC-SENSITIVE-LOG') {
+    const templateRedacted = originalLine.replace(
+      /\$\{\s*(?:token|jwt|authToken|accessToken|refreshToken|password|secret|apiKey|privateKey)\s*\}/gi,
+      '[REDACTED]'
+    );
+    if (templateRedacted !== originalLine) return templateRedacted;
+    const argRedacted = originalLine.replace(
+      /,\s*(?:token|jwt|authToken|accessToken|refreshToken|password|secret|apiKey|privateKey)\b/gi,
+      ", '[REDACTED]'"
+    );
+    if (argRedacted !== originalLine) return argRedacted;
+  }
+
+  if (ruleId === 'BUG-LOGICAL-AND-OR-CRASH') {
+    const replaced = originalLine.replace(
+      /(\bif\s*\(\s*!([A-Za-z_$][A-Za-z0-9_$]*)\s*)&&(\s*!\2\s*(?:\[\s*\d+\s*\]|\.(?:length|size)\b))/g,
+      '$1||$3'
+    );
     if (replaced !== originalLine) return replaced;
   }
 
@@ -773,31 +907,6 @@ function createTsCandidateVerifier(projectRoot?: string): TsCandidateVerifier | 
                 inferred = str;
               }
             }
-          } else if (
-            ts.isPropertyAccessExpression(checkParent) &&
-            checkParent.name.text === 'map' &&
-            ts.isCallExpression(checkParent.parent)
-          ) {
-            const callExpr = checkParent.parent;
-            let elemFields = '';
-            const cbArg = callExpr.arguments[0];
-            if (cbArg && isConcreteFunction(cbArg) && cbArg.parameters[0] && ts.isIdentifier(cbArg.parameters[0].name)) {
-              const cbParam = cbArg.parameters[0].name.text;
-              const subProps = new Set<string>();
-              const scanCb = (n: ts.Node) => {
-                if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === cbParam) {
-                  subProps.add(n.name.text);
-                }
-                ts.forEachChild(n, scanCb);
-              };
-              if (cbArg.body) scanCb(cbArg.body);
-              if (subProps.size > 0) {
-                elemFields = `{ ${Array.from(subProps).map((sp) => `${sp}: number`).join('; ')} }`;
-              }
-            }
-            if (elemFields) {
-              inferred = `Array<${elemFields}>`;
-            }
           }
 
           const prev = propTypes.get(propName);
@@ -824,15 +933,322 @@ function createTsCandidateVerifier(projectRoot?: string): TsCandidateVerifier | 
   };
 }
 
+function inferEffectiveRuleId(ruleId: string, originalLine: string): string {
+  if (!ruleId.startsWith('AI-') && !ruleId.startsWith('MD-')) {
+    return ruleId;
+  }
+  if (/(rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]0['"]|verify\s*=\s*False|InsecureSkipVerify\s*:\s*true)/i.test(originalLine)) {
+    return 'SEC-TLS-DISABLED';
+  }
+  if (/(origin\s*:\s*['"]\*['"]|ignoreExpiration\s*:\s*true|ALLOW_ALL_ORIGINS\s*=\s*True)/.test(originalLine)) {
+    return 'SEC-CORS-WILDCARD';
+  }
+  if (/(\beval\s*\(|shell\s*:\s*true|shell\s*=\s*True|yaml\.load\s*\([^)]*\)(?!.*SafeLoader))/.test(originalLine)) {
+    return 'SEC-RCE-EVAL';
+  }
+  if (/\b(?:console\.(?:log|info|warn|debug|error)|logHelper\.[A-Za-z0-9_]+|logger\.[A-Za-z0-9_]+)\s*\([^)]*(?:token|jwt|authToken|accessToken|refreshToken|password|secret|apiKey|privateKey|authorization)/i.test(originalLine)) {
+    return 'SEC-SENSITIVE-LOG';
+  }
+  if (/(?:AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9\-_]{16,}|sk_live_[A-Za-z0-9]{16,}|(?:api_?key|secret_?key|jwt_?secret|db_?password|auth_?token)\s*[:=]\s*['"`][A-Za-z0-9_\-/+=]{12,}['"`])/i.test(originalLine)) {
+    return 'SEC-SECRET-KEY';
+  }
+  if (/\bJSON\.parse\s*\(/.test(originalLine)) {
+    return 'BUG-UNSAFE-JSON-PARSE';
+  }
+  if (/\bif\s*\(\s*!([A-Za-z_$][A-Za-z0-9_$]*)\s*&&\s*!\1\s*(?:\[\s*\d+\s*\]|\.(?:length|size)\b)/.test(originalLine)) {
+    return 'BUG-LOGICAL-AND-OR-CRASH';
+  }
+  if (/(process\.exit\s*\(|sys\.exit\s*\()/.test(originalLine)) {
+    return 'PROD-PROCESS-EXIT';
+  }
+  if (/catch\s*(\([^)]*\))?\s*\{\s*(\/\/.*)?\}|except(\s+Exception)?(\s+as\s+\w+)?:\s*pass\b/.test(originalLine)) {
+    return 'REL-ERROR-SWALLOWED';
+  }
+  if (/(@ts-ignore|@ts-nocheck|:\s*any\b|\bas\s+any\b)/.test(originalLine)) {
+    return 'QUAL-TS-ANY-BYPASS';
+  }
+  if (/(SELECT\s+\*\s+FROM\s+(?!.*LIMIT)|\.(?:findAll|findMany)\s*\(\s*\))/i.test(originalLine)) {
+    return 'DB-UNBOUNDED-QUERY';
+  }
+  return ruleId;
+}
+
+function buildRuleCandidateList(
+  rawRuleId: string,
+  originalLine: string,
+  filePath: string
+): string[] {
+  const ruleId = inferEffectiveRuleId(rawRuleId, originalLine);
+  const candidates: string[] = [];
+  const pushUnique = (val: string | null | undefined) => {
+    if (typeof val === 'string' && val !== originalLine && !candidates.includes(val)) {
+      candidates.push(val);
+    }
+  };
+
+  const ext = path.extname(filePath).toLowerCase();
+  const isFrontendClient = /\.(?:tsx|jsx)$/i.test(ext) || /(?:^|\/)client\//i.test(filePath);
+  const isPython = ext === '.py';
+  const indent = originalLine.match(/^(\s*)/)?.[1] || '';
+  const trimmed = originalLine.trim();
+
+  switch (ruleId) {
+    case 'SEC-SECRET-KEY': {
+      const assignMatch = originalLine.match(
+        /^(\s*(?:(?:export|const|let|var|private|public|readonly)\s+)*[A-Za-z0-9_.]+\s*[:=]\s*)(['"`][^'"`]+['"`])(.*)$/
+      );
+      if (assignMatch) {
+        const keyName =
+          assignMatch[1]
+            .replace(/^\s*(?:export|const|let|var|private|public|readonly)\s+/g, '')
+            .replace(/[:=\s]+$/, '')
+            .replace(/[^A-Za-z0-9_]/g, '_')
+            .toUpperCase() || 'APP_SECRET';
+        if (isPython) {
+          pushUnique(`${assignMatch[1]}os.environ.get('${keyName}', '')${assignMatch[3]}`);
+        } else if (isFrontendClient) {
+          pushUnique(`${assignMatch[1]}import.meta.env.VITE_${keyName} || ''${assignMatch[3]}`);
+          pushUnique(`${assignMatch[1]}process.env.${keyName} || ''${assignMatch[3]}`);
+        } else {
+          pushUnique(`${assignMatch[1]}process.env.${keyName} || ''${assignMatch[3]}`);
+        }
+      }
+      break;
+    }
+
+    case 'SEC-SQL-INJECTION': {
+      const templateSql = originalLine.match(/`([^`]*\$\{([^}]+)\}[^`]*)`/);
+      if (templateSql) {
+        let paramIdx = 0;
+        const sqlParams: string[] = [];
+        const parameterized = templateSql[1].replace(/\$\{([^}]+)\}/g, (_m, expr) => {
+          paramIdx += 1;
+          sqlParams.push(String(expr).trim());
+          return `$${paramIdx}`;
+        });
+        pushUnique(
+          originalLine.replace(
+            templateSql[0],
+            `'${parameterized}', [${sqlParams.join(', ')}]`
+          )
+        );
+      }
+      const concatSql = originalLine.match(
+        /(['"])([^'"]*(?:SELECT|INSERT|UPDATE|DELETE)[^'"]*)\1\s*\+\s*([A-Za-z_$][A-Za-z0-9_$.]*)/i
+      );
+      if (concatSql) {
+        pushUnique(
+          originalLine.replace(
+            concatSql[0],
+            `${concatSql[1]}${concatSql[2]}$1${concatSql[1]}, [${concatSql[3]}]`
+          )
+        );
+      }
+      break;
+    }
+
+    case 'SEC-RCE-EVAL': {
+      if (/\beval\s*\(/.test(originalLine)) {
+        const evalMatch = /\beval\s*\(/.exec(originalLine);
+        if (evalMatch) {
+          const openIdx = evalMatch.index + evalMatch[0].length - 1;
+          const closeIdx = findMatchingParenEnd(originalLine, openIdx);
+          if (closeIdx !== -1) {
+            const innerExpr = originalLine.slice(openIdx + 1, closeIdx).trim();
+            if (innerExpr) {
+              pushUnique(
+                `${originalLine.slice(0, evalMatch.index)}JSON.parse(${innerExpr})${originalLine.slice(closeIdx + 1)}`
+              );
+            }
+          }
+        }
+      }
+      if (/shell\s*:\s*true\b/i.test(originalLine)) {
+        pushUnique(originalLine.replace(/shell\s*:\s*true\b/gi, 'shell: false'));
+      }
+      if (/shell\s*=\s*True\b/.test(originalLine)) {
+        pushUnique(originalLine.replace(/shell\s*=\s*True\b/g, 'shell=False'));
+      }
+      if (/yaml\.load\s*\(/.test(originalLine)) {
+        pushUnique(originalLine.replace(/yaml\.load\s*\(/g, 'yaml.safe_load('));
+      }
+      break;
+    }
+
+    case 'SEC-CORS-WILDCARD': {
+      if (/origin\s*:\s*['"]\*['"]/.test(originalLine)) {
+        pushUnique(
+          originalLine.replace(
+            /origin\s*:\s*['"]\*['"]/g,
+            "origin: process.env.ALLOWED_ORIGIN ? process.env.ALLOWED_ORIGIN.split(',') : false"
+          )
+        );
+        pushUnique(
+          originalLine.replace(/origin\s*:\s*['"]\*['"]/g, "origin: process.env.ALLOWED_ORIGIN || ''")
+        );
+      }
+      if (/ignoreExpiration\s*:\s*true/.test(originalLine)) {
+        pushUnique(originalLine.replace(/ignoreExpiration\s*:\s*true/g, 'ignoreExpiration: false'));
+      }
+      if (/ALLOW_ALL_ORIGINS\s*=\s*True/.test(originalLine)) {
+        pushUnique(originalLine.replace(/ALLOW_ALL_ORIGINS\s*=\s*True/g, 'ALLOW_ALL_ORIGINS = False'));
+      }
+      break;
+    }
+
+    case 'SEC-XSS-HTML': {
+      if (/\.innerHTML\s*=/.test(originalLine)) {
+        pushUnique(originalLine.replace(/\.innerHTML\s*=/g, '.textContent ='));
+      }
+      const jsxMatch = originalLine.match(
+        /<([A-Za-z][A-Za-z0-9]*)\s+dangerouslySetInnerHTML=\{\{\s*__html\s*:\s*([^}]+)\}\}\s*\/>/
+      );
+      if (jsxMatch) {
+        pushUnique(
+          originalLine.replace(
+            jsxMatch[0],
+            `<${jsxMatch[1]}>{String(${jsxMatch[2].trim()} ?? '')}</${jsxMatch[1]}>`
+          )
+        );
+      }
+      break;
+    }
+
+    case 'SEC-SENSITIVE-LOG': {
+      const redactedTemplate = originalLine.replace(
+        /\$\{\s*[^}]*(?:token|jwt|authToken|accessToken|refreshToken|password|secret|apiKey|privateKey|authorization)[^}]*\}/gi,
+        '[REDACTED]'
+      );
+      pushUnique(redactedTemplate);
+      const redactedArg = originalLine.replace(
+        /(,\s*|\+\s*)(?:[A-Za-z_$][A-Za-z0-9_$]*\.)*(?:token|jwt|authToken|accessToken|refreshToken|password|secret|apiKey|privateKey|authorization)\b(?:\s*\?\.headers)?/gi,
+        (_m, sep) => `${sep}'[REDACTED]'`
+      );
+      pushUnique(redactedArg);
+      break;
+    }
+
+    case 'PROD-PROCESS-EXIT': {
+      if (/process\.exit\s*\([^)]*\)/.test(trimmed)) {
+        pushUnique(
+          originalLine.replace(
+            /process\.exit\s*\([^)]*\)\s*;?/g,
+            "throw new Error('Graceful abort: avoid process.exit()');"
+          )
+        );
+      } else if (/sys\.exit\s*\([^)]*\)/.test(trimmed)) {
+        pushUnique(
+          originalLine.replace(
+            /sys\.exit\s*\([^)]*\)/g,
+            "raise RuntimeError('Graceful abort: avoid sys.exit()')"
+          )
+        );
+      }
+      break;
+    }
+
+    case 'PROD-LOCALHOST-HARDCODED': {
+      if (isFrontendClient) {
+        pushUnique(
+          originalLine.replace(
+            /(['"`])(https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?[^'"`]*)\1/gi,
+            (_m, _q, url) => `import.meta.env.VITE_API_BASE_URL || '${url}'`
+          )
+        );
+      }
+      pushUnique(
+        originalLine.replace(
+          /(['"`])(https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?[^'"`]*)\1/gi,
+          (_m, _q, url) => `process.env.SERVICE_BASE_URL || '${url}'`
+        )
+      );
+      break;
+    }
+
+    case 'PERF-SYNC-IO': {
+      pushUnique(
+        originalLine
+          .replace(/\bfs\.readFileSync\s*\(/g, 'await fs.promises.readFile(')
+          .replace(/\bfs\.writeFileSync\s*\(/g, 'await fs.promises.writeFile(')
+          .replace(/\bfs\.appendFileSync\s*\(/g, 'await fs.promises.appendFile(')
+      );
+      break;
+    }
+
+    case 'REL-ERROR-SWALLOWED': {
+      if (/except(\s+Exception)?(\s+as\s+[A-Za-z0-9_]+)?:\s*pass\b/.test(trimmed)) {
+        pushUnique(originalLine.replace(/:\s*pass\b/, `:\n${indent}    raise`));
+      } else if (/catch\s*(\([^)]*\))?\s*\{\s*(\/\/.*)?\}/.test(originalLine)) {
+        pushUnique(
+          originalLine.replace(
+            /catch\s*(\([^)]*\))?\s*\{\s*(\/\/.*)?\}/,
+            'catch (err) { throw err instanceof Error ? err : new Error(String(err)); }'
+          )
+        );
+      }
+      break;
+    }
+
+    case 'DB-UNBOUNDED-QUERY': {
+      if (/SELECT\s+\*\s+FROM/i.test(trimmed) && !/\bLIMIT\b/i.test(trimmed)) {
+        pushUnique(originalLine.replace(/;?\s*$/, ' LIMIT 100;'));
+      } else if (/\.findMany\s*\(\s*\)/.test(trimmed)) {
+        pushUnique(originalLine.replace(/\.findMany\s*\(\s*\)/g, '.findMany({ take: 100 })'));
+      } else if (/\.findAll\s*\(\s*\)/.test(trimmed)) {
+        pushUnique(originalLine.replace(/\.findAll\s*\(\s*\)/g, '.findAll({ limit: 100 })'));
+      }
+      break;
+    }
+
+    case 'PROD-DOCKER-LATEST': {
+      if (/^FROM\s+node(?::latest)?\s*$/i.test(trimmed)) {
+        pushUnique(originalLine.replace(/^(FROM\s+node)(?::latest)?\s*$/i, '$1:20-alpine'));
+      } else if (/^FROM\s+([^\s:]+)(?::latest)?\s*$/i.test(trimmed)) {
+        pushUnique(originalLine.replace(/^(FROM\s+[^\s:]+)(?::latest)?\s*$/i, '$1:lts'));
+      }
+      break;
+    }
+
+    default:
+      break;
+  }
+
+  return candidates;
+}
+
 export function generateCodeSuggestionsForFindings(params: {
   findings: FindingRecord[];
   diffFiles: DiffFile[];
   aiSuggestedCodeByFindingKey?: Map<string, string>;
+  aiOriginalCodeByFindingKey?: Map<string, string>;
   projectRoot?: string;
 }): GeneratedSuggestionInput[] {
   const results: GeneratedSuggestionInput[] = [];
   const seen = new Set<string>();
   const tsVerifier = createTsCandidateVerifier(params.projectRoot);
+
+  const acceptCandidate = (
+    targetFilePath: string,
+    lineNumber: number | null,
+    origCode: string,
+    cand: string
+  ): boolean => {
+    if (cand.trim() === origCode.trim()) return false;
+    if (tsVerifier) {
+      return tsVerifier.verifyAndCommitCandidate({
+        filePath: targetFilePath,
+        lineNumber,
+        originalCode: origCode,
+        candidateCode: cand,
+      });
+    }
+    try {
+      validateGeneratedFileSyntax(targetFilePath, cand);
+      return true;
+    } catch {
+      return false;
+    }
+  };
 
   for (const f of params.findings) {
     const isGenericPath = !f.filePath || f.filePath === 'repository' || f.filePath === 'general';
@@ -844,26 +1260,74 @@ export function generateCodeSuggestionsForFindings(params: {
       continue;
     }
 
+    const normTarget = normalizeRepoPath(targetFilePath);
+    const normOrigFile = normalizeRepoPath(f.filePath || targetFilePath);
+
+    // Handle deleted guard findings (e.g. PROD-AUTH-REMOVED / REL-ERROR-HANDLER-REMOVED)
+    if (f.ruleId === 'PROD-AUTH-REMOVED' || f.ruleId === 'REL-ERROR-HANDLER-REMOVED') {
+      const restoration = getDeletedGuardRestoration(
+        params.diffFiles,
+        targetFilePath,
+        f.lineNumber,
+        f.codeSnippet
+      );
+      if (restoration) {
+        const restoreKey =
+          restoration.anchorLineNumber !== null
+            ? `${normTarget}:line:${restoration.anchorLineNumber}`
+            : `${normTarget}:del:${f.lineNumber ?? restoration.originalCode.trim()}`;
+        if (!seen.has(restoreKey)) {
+          if (
+            acceptCandidate(
+              targetFilePath,
+              restoration.anchorLineNumber,
+              restoration.originalCode,
+              restoration.suggestedCode
+            )
+          ) {
+            seen.add(restoreKey);
+            results.push({
+              findingId: f.id,
+              ruleId: f.ruleId,
+              severity: f.severity,
+              title: f.title,
+              filePath: targetFilePath,
+              lineNumber: restoration.anchorLineNumber,
+              originalCode: restoration.originalCode,
+              suggestedCode: restoration.suggestedCode,
+              explanation: f.recommendation || f.description,
+            });
+            continue;
+          }
+        }
+      }
+    }
+
+    const aiOverrideOrig = f.id ? params.aiOriginalCodeByFindingKey?.get(f.id) : undefined;
     const matchedLine = getExactDiffLine(
       params.diffFiles,
       targetFilePath,
       f.lineNumber,
-      f.codeSnippet
+      aiOverrideOrig || f.codeSnippet
     );
     if (!matchedLine || !matchedLine.content.trim()) continue;
     const rawSnippet = matchedLine.content;
 
     const key =
       matchedLine.lineNumber !== null
-        ? `${targetFilePath}:line:${matchedLine.lineNumber}`
-        : `${targetFilePath}:snip:${rawSnippet.trim()}`;
+        ? `${normTarget}:line:${matchedLine.lineNumber}`
+        : `${normTarget}:snip:${rawSnippet.trim()}`;
     if (seen.has(key)) continue;
 
-    const lookupKey = `${f.filePath}:${f.lineNumber ?? 0}:${f.category}`;
-    const fallbackLookupKey = `${targetFilePath}:${matchedLine.lineNumber ?? 0}:${f.category}`;
+    const snipKey = (f.codeSnippet || rawSnippet).trim();
     const rawAiCode =
-      params.aiSuggestedCodeByFindingKey?.get(lookupKey) ||
-      params.aiSuggestedCodeByFindingKey?.get(fallbackLookupKey);
+      (f.id && params.aiSuggestedCodeByFindingKey?.get(`id:${f.id}`)) ||
+      params.aiSuggestedCodeByFindingKey?.get(`${normOrigFile}:${f.lineNumber ?? 0}:${f.category}`) ||
+      params.aiSuggestedCodeByFindingKey?.get(`${normTarget}:${matchedLine.lineNumber ?? 0}:${f.category}`) ||
+      params.aiSuggestedCodeByFindingKey?.get(`${normTarget}:${matchedLine.lineNumber ?? 0}`) ||
+      params.aiSuggestedCodeByFindingKey?.get(`${normOrigFile}:0:${f.category}`) ||
+      params.aiSuggestedCodeByFindingKey?.get(`${normTarget}:snip:${snipKey}`);
+
     const safeBuiltIn = getSafeBuiltInReplacement(f.ruleId, rawSnippet);
     const cleanedAiCode =
       rawAiCode?.trim() && !/\b(?:Fix|TODO)\s*\([A-Z0-9_-]+\)/i.test(rawAiCode)
@@ -887,6 +1351,41 @@ export function generateCodeSuggestionsForFindings(params: {
         : true;
       if (candidateOk) {
         aiCode = cleanedAiCode;
+      }
+    }
+
+    if (aiCode === null && f.ruleId === 'BUG-NULL-DEREF-AFTER-CHECK' && rawSnippet.includes('\n')) {
+      const lines = rawSnippet.replace(/\r\n/g, '\n').split('\n');
+      if (lines.length >= 2) {
+        const headerIndent = lines[0].match(/^([\t ]*)/)?.[1] || '';
+        const innerLines = lines.slice(1, -1);
+        const hasRealStatements = innerLines.some(
+          (l) => l.trim() && !/^(?:\/\/|\/\*|\*)/.test(l.trim())
+        );
+        const blockCandidates = hasRealStatements
+          ? [
+              [...lines.slice(0, -1), `${headerIndent}  return;`, lines[lines.length - 1]].join('\n'),
+              [lines[0], `${headerIndent}  return;`, lines[lines.length - 1]].join('\n'),
+              [...lines.slice(0, -1), `${headerIndent}  return null;`, lines[lines.length - 1]].join('\n'),
+            ]
+          : [
+              [lines[0], `${headerIndent}  return;`, lines[lines.length - 1]].join('\n'),
+              [lines[0], `${headerIndent}  return null;`, lines[lines.length - 1]].join('\n'),
+            ];
+        for (const guardCandidate of blockCandidates) {
+          const candidateOk = tsVerifier
+            ? tsVerifier.verifyAndCommitCandidate({
+                filePath: targetFilePath,
+                lineNumber: matchedLine.lineNumber,
+                originalCode: rawSnippet,
+                candidateCode: guardCandidate,
+              })
+            : true;
+          if (candidateOk) {
+            aiCode = guardCandidate;
+            break;
+          }
+        }
       }
     }
 
@@ -916,26 +1415,9 @@ export function generateCodeSuggestionsForFindings(params: {
     if (aiCode === null && f.ruleId === 'BUG-UNSAFE-JSON-PARSE') {
       const jsonCandidates = buildJsonParseCandidates(rawSnippet);
       for (const candidate of jsonCandidates) {
-        if (tsVerifier) {
-          if (
-            tsVerifier.verifyAndCommitCandidate({
-              filePath: targetFilePath,
-              lineNumber: matchedLine.lineNumber,
-              originalCode: rawSnippet,
-              candidateCode: candidate,
-            })
-          ) {
-            aiCode = candidate;
-            break;
-          }
-        } else {
-          try {
-            validateGeneratedFileSyntax(targetFilePath, candidate);
-            aiCode = candidate;
-            break;
-          } catch {
-            // Try next fallback
-          }
+        if (acceptCandidate(targetFilePath, matchedLine.lineNumber, rawSnippet, candidate)) {
+          aiCode = candidate;
+          break;
         }
       }
     }
@@ -973,6 +1455,16 @@ export function generateCodeSuggestionsForFindings(params: {
           } catch {
             // Try next candidate or skip
           }
+        }
+      }
+    }
+
+    if (aiCode === null) {
+      const ruleCandidates = buildRuleCandidateList(f.ruleId, rawSnippet, targetFilePath);
+      for (const candidate of ruleCandidates) {
+        if (acceptCandidate(targetFilePath, matchedLine.lineNumber, rawSnippet, candidate)) {
+          aiCode = candidate;
+          break;
         }
       }
     }

@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import envConfig from '../config/env.js';
@@ -17,30 +18,24 @@ import { createGitignoreMatcher } from './gitignoreHelper.js';
 
 const execFileAsync = promisify(execFile);
 
-const IGNORED_DIRS = new Set([
-  'node_modules',
-  '.git',
-  'dist',
-  'build',
-  '.next',
-  '.nuxt',
-  'coverage',
-  '.cache',
-  '__pycache__',
-  '.venv',
-  'venv',
-  'target',
-  'vendor',
-  '.turbo',
-  '.svelte-kit',
-]);
+const ALWAYS_IGNORED_GIT_DIR = '.git';
+
+function shouldSkipDefaultDir(
+  dirName: string,
+  hasGitignore: boolean
+): boolean {
+  const lower = dirName.toLowerCase();
+  if (lower === ALWAYS_IGNORED_GIT_DIR) return true;
+  if (!hasGitignore && lower === 'node_modules') return true;
+  return false;
+}
 
 const BINARY_EXT_PATTERN =
   /\.(png|jpe?g|gif|webp|bmp|ico|svgz|pdf|zip|tar|gz|bz2|7z|rar|woff2?|ttf|eot|otf|mp3|mp4|wav|avi|mov|exe|dll|so|dylib|bin|db|db-shm|db-wal|sqlite|pyc|class|jar)$/i;
 
-const MAX_SCAN_FILES = 350;
-const MAX_FILE_BYTES = 120 * 1024;
-const MAX_SNAPSHOT_TOTAL_BYTES = 2 * 1024 * 1024;
+const MAX_SCAN_FILES = 1500;
+const MAX_FILE_BYTES = 1024 * 1024;
+const MAX_SNAPSHOT_TOTAL_BYTES = 10 * 1024 * 1024;
 
 export interface LocalFolderInspection {
   ok: boolean;
@@ -90,10 +85,41 @@ export async function detectGitInFolder(folderPath: string): Promise<boolean> {
   }
 }
 
-export async function collectFolderTextFiles(
+export interface LocalFolderScanResult {
+  folderLabel: string;
+  resolvedPath: string;
+  files: Array<{ fileName: string; relativePath: string; content: string }>;
+  skippedCount: number;
+  gitignoreSkippedCount: number;
+  ignoredDirsSkippedCount: number;
+  binarySkippedCount: number;
+  totalBytes: number;
+}
+
+export interface LocalBrowseResult {
+  currentPath: string;
+  parentPath: string | null;
+  homePath: string;
+  hasGitignore: boolean;
+  hasGit: boolean;
+  directories: Array<{ name: string; path: string }>;
+}
+
+async function scanFolderWithGitignoreStats(
   rootDir: string
-): Promise<Record<string, string>> {
+): Promise<{
+  files: Record<string, string>;
+  skippedCount: number;
+  gitignoreSkippedCount: number;
+  ignoredDirsSkippedCount: number;
+  binarySkippedCount: number;
+  totalBytes: number;
+}> {
   const files: Record<string, string> = {};
+  let skippedCount = 0;
+  let gitignoreSkippedCount = 0;
+  let ignoredDirsSkippedCount = 0;
+  let binarySkippedCount = 0;
   let totalBytes = 0;
 
   async function walk(
@@ -109,22 +135,21 @@ export async function collectFolderTextFiles(
     if (gitignoreEntry) {
       try {
         const giContent = await fs.readFile(path.join(currentDir, '.gitignore'), 'utf8');
-        if (giContent.trim()) {
-          const relDir = path
-            .relative(rootDir, currentDir)
-            .split(path.sep)
-            .join('/');
-          activeSources = [
-            ...gitignoreSources,
-            { baseDir: relDir === '.' ? '' : relDir, content: giContent },
-          ];
-        }
+        const relDir = path
+          .relative(rootDir, currentDir)
+          .split(path.sep)
+          .join('/');
+        activeSources = [
+          ...gitignoreSources,
+          { baseDir: relDir === '.' ? '' : relDir, content: giContent },
+        ];
       } catch {
         // Ignore unreadable .gitignore
       }
     }
 
     const matcher = createGitignoreMatcher(activeSources);
+    const hasGitignore = activeSources.length > 0;
 
     for (const entry of entries) {
       if (Object.keys(files).length >= MAX_SCAN_FILES) break;
@@ -134,32 +159,135 @@ export async function collectFolderTextFiles(
       const rel = path.relative(rootDir, fullPath).split(path.sep).join('/');
 
       if (entry.isDirectory()) {
-        if (IGNORED_DIRS.has(entry.name)) continue;
-        if (!matcher.hasNegations && matcher.isIgnored(rel, true)) continue;
+        if (shouldSkipDefaultDir(entry.name, hasGitignore)) {
+          skippedCount += 1;
+          ignoredDirsSkippedCount += 1;
+          continue;
+        }
+        if (!matcher.hasNegations && matcher.isIgnored(rel, true)) {
+          skippedCount += 1;
+          gitignoreSkippedCount += 1;
+          ignoredDirsSkippedCount += 1;
+          continue;
+        }
         await walk(fullPath, activeSources);
       } else if (entry.isFile()) {
-        if (matcher.isIgnored(rel, false)) continue;
-        if (BINARY_EXT_PATTERN.test(entry.name)) continue;
+        if (matcher.isIgnored(rel, false)) {
+          skippedCount += 1;
+          gitignoreSkippedCount += 1;
+          continue;
+        }
+        if (BINARY_EXT_PATTERN.test(entry.name)) {
+          skippedCount += 1;
+          binarySkippedCount += 1;
+          continue;
+        }
         try {
           const st = await fs.stat(fullPath);
-          if (st.size > MAX_FILE_BYTES) continue;
-          if (totalBytes + st.size > MAX_SNAPSHOT_TOTAL_BYTES) continue;
+          if (st.size > MAX_FILE_BYTES || totalBytes + st.size > MAX_SNAPSHOT_TOTAL_BYTES) {
+            skippedCount += 1;
+            continue;
+          }
 
           const buf = await fs.readFile(fullPath);
-          // Skip binary files containing null bytes
-          if (buf.includes(0)) continue;
+          if (buf.includes(0)) {
+            skippedCount += 1;
+            binarySkippedCount += 1;
+            continue;
+          }
 
           files[rel] = buf.toString('utf8');
           totalBytes += buf.length;
         } catch {
-          // Ignore unreadable files
+          skippedCount += 1;
         }
       }
     }
   }
 
   await walk(rootDir, []);
-  return files;
+  return {
+    files,
+    skippedCount,
+    gitignoreSkippedCount,
+    ignoredDirsSkippedCount,
+    binarySkippedCount,
+    totalBytes,
+  };
+}
+
+export async function collectFolderTextFiles(
+  rootDir: string
+): Promise<Record<string, string>> {
+  const result = await scanFolderWithGitignoreStats(rootDir);
+  return result.files;
+}
+
+export async function browseLocalDirectory(
+  rawPath?: string
+): Promise<LocalBrowseResult> {
+  const homePath = os.homedir();
+  const resolved = await assertLocalDirectory(
+    rawPath && rawPath.trim() ? rawPath : homePath
+  );
+  const entries = await fs.readdir(resolved, { withFileTypes: true });
+  let hasGitignore = false;
+  let hasGit = false;
+  const directories: Array<{ name: string; path: string }> = [];
+
+  for (const entry of entries) {
+    if (entry.isFile() && entry.name === '.gitignore') {
+      hasGitignore = true;
+    } else if (entry.name === '.git') {
+      hasGit = true;
+    } else if (entry.isDirectory() && entry.name !== '.git') {
+      directories.push({
+        name: entry.name,
+        path: path.join(resolved, entry.name),
+      });
+    }
+  }
+
+  directories.sort((a, b) => {
+    const aDot = a.name.startsWith('.') ? 1 : 0;
+    const bDot = b.name.startsWith('.') ? 1 : 0;
+    if (aDot !== bDot) return aDot - bDot;
+    return a.name.localeCompare(b.name);
+  });
+
+  const parent = path.dirname(resolved);
+  return {
+    currentPath: resolved,
+    parentPath: parent !== resolved ? parent : null,
+    homePath,
+    hasGitignore,
+    hasGit,
+    directories,
+  };
+}
+
+export async function scanLocalFolderForUpload(
+  rawPath: string
+): Promise<LocalFolderScanResult> {
+  const resolvedPath = await assertLocalDirectory(rawPath);
+  const folderLabel = path.basename(resolvedPath) || 'local-project';
+  const scanned = await scanFolderWithGitignoreStats(resolvedPath);
+  const files = Object.entries(scanned.files).map(([rel, content]) => ({
+    fileName: path.posix.basename(rel),
+    relativePath: `${folderLabel}/${rel}`,
+    content,
+  }));
+
+  return {
+    folderLabel,
+    resolvedPath,
+    files,
+    skippedCount: scanned.skippedCount,
+    gitignoreSkippedCount: scanned.gitignoreSkippedCount,
+    ignoredDirsSkippedCount: scanned.ignoredDirsSkippedCount,
+    binarySkippedCount: scanned.binarySkippedCount,
+    totalBytes: scanned.totalBytes,
+  };
 }
 
 export function parseGitRawDiffToFiles(rawDiff: string): DiffFile[] {
@@ -1018,19 +1146,18 @@ export async function saveUploadedLocalWorkspace(
     rel = path.posix.normalize(rel);
     if (!rel || rel === '.' || rel.startsWith('..')) continue;
     const segments = rel.split('/');
-    if (segments.some((s) => IGNORED_DIRS.has(s))) continue;
+    if (segments.some((s) => s.toLowerCase() === ALWAYS_IGNORED_GIT_DIR)) continue;
     if (BINARY_EXT_PATTERN.test(rel)) continue;
 
     if (rel === '.gitignore' || rel.endsWith('/.gitignore')) {
       const slashIdx = rel.lastIndexOf('/');
       const baseDir = slashIdx > 0 ? rel.slice(0, slashIdx) : '';
-      if (item.content.trim()) {
-        gitignoreSources.push({ baseDir, content: item.content });
-      }
+      gitignoreSources.push({ baseDir, content: item.content });
     }
     candidates.push({ rel, content: item.content });
   }
 
+  const hasGitignore = gitignoreSources.length > 0;
   const gitignoreMatcher = createGitignoreMatcher(gitignoreSources);
 
   await fs.rm(workspaceDir, { recursive: true, force: true });
@@ -1041,13 +1168,14 @@ export async function saveUploadedLocalWorkspace(
 
   for (const item of candidates) {
     if (writtenCount >= MAX_SCAN_FILES) break;
+    const segments = item.rel.split('/');
+    if (segments.some((s) => shouldSkipDefaultDir(s, hasGitignore))) continue;
     if (gitignoreMatcher.isIgnored(item.rel, false)) continue;
 
     const byteLen = Buffer.byteLength(item.content, 'utf8');
     if (byteLen > MAX_FILE_BYTES) continue;
     if (totalBytes + byteLen > MAX_SNAPSHOT_TOTAL_BYTES) break;
 
-    const segments = item.rel.split('/');
     const targetPath = path.resolve(workspaceDir, ...segments);
     if (!targetPath.startsWith(workspaceDir + path.sep)) continue;
 

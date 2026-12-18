@@ -68,7 +68,7 @@ export function IssueLifecycleBanner({ lifecycle }: IssueLifecycleBannerProps) {
       )}
 
       {lifecycle.alreadyRaisedTopics.length > 0 && (
-        <div className="space-y-1.5 pt-2 border-t border-white/10">
+        <div className="space-y-1.5 pt-2 border-t border-slate-700/40">
           <div className="text-[11px] font-semibold text-amber-300">
             {isDedup
               ? `Created on Last Check (${lifecycle.alreadyRaisedTopics.length} unresolved):`
@@ -82,7 +82,7 @@ export function IssueLifecycleBanner({ lifecycle }: IssueLifecycleBannerProps) {
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <SeverityBadge severity={topic.severity} />
-                  <span className="font-semibold text-white truncate">{topic.title}</span>
+                  <span className="font-semibold text-slate-100 truncate">{topic.title}</span>
                   <span className="font-mono text-[11px] text-slate-400 truncate">
                     {topic.filePath}
                     {topic.lineNumber ? `:${topic.lineNumber}` : ''}

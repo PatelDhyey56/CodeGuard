@@ -13,7 +13,7 @@ export function RiskScoreBreakdownCard({
   return (
     <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs font-semibold text-white">
+        <div className="flex items-center gap-2 text-xs font-semibold text-slate-100">
           <Gauge className="w-4 h-4 text-indigo-400" />
           Production Risk Score Breakdown
         </div>
@@ -26,7 +26,7 @@ export function RiskScoreBreakdownCard({
             Block Cutoff:{' '}
             <strong className="text-rose-400">≥ {breakdown.blockThreshold}</strong>
           </span>
-          <span className="font-mono text-white font-bold">
+          <span className="font-mono text-slate-100 font-bold">
             Final: {riskScore}/100
           </span>
         </div>

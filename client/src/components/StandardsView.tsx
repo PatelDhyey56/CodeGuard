@@ -646,7 +646,7 @@ export function StandardsView({
       <div className="bg-slate-900/75 border border-slate-800 rounded-xl p-5 space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div>
-            <h1 className="text-xl font-bold text-white flex items-center gap-2">
+            <h1 className="text-xl font-bold text-slate-100 flex items-center gap-2">
               <BookOpenCheck className="w-5 h-5 text-indigo-400" />
               Add &amp; Manage .md Coding Standards
             </h1>
@@ -708,7 +708,7 @@ export function StandardsView({
                 <FolderUp className="w-4 h-4 text-indigo-400" />
               </div>
               <div className="space-y-0.5">
-                <div className="text-xs font-semibold text-white">
+                <div className="text-xs font-semibold text-slate-100">
                   Add New .md Files or .md Folder
                 </div>
                 <p className="text-[11px] text-slate-400">
@@ -776,7 +776,7 @@ export function StandardsView({
                 value={mdFolderPath}
                 onChange={(e) => setMdFolderPath(e.target.value)}
                 placeholder="/home/user/company-coding-standards"
-                className="flex-1 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                className="flex-1 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
               />
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
@@ -862,7 +862,7 @@ export function StandardsView({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search .md guidelines..."
-              className="pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+              className="pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
             />
           </div>
 
@@ -942,7 +942,7 @@ export function StandardsView({
                           Folder
                         </span>
                       )}
-                      <h3 className="text-sm font-bold text-white break-words min-w-0">
+                      <h3 className="text-sm font-bold text-slate-100 break-words min-w-0">
                         {std.title}
                       </h3>
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 shrink-0">
@@ -1099,7 +1099,7 @@ export function StandardsView({
                     <div className="space-y-1 min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2 min-w-0">
                         <SeverityBadge severity={rule.severity} />
-                        <span className="font-semibold text-white break-words">
+                        <span className="font-semibold text-slate-100 break-words">
                           {rule.title}
                         </span>
                         <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-900 text-indigo-300 border border-slate-800 break-all">
@@ -1158,7 +1158,7 @@ export function StandardsView({
                 <div className="flex items-center gap-2">
                   <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
                   <div>
-                    <h3 className="text-xs font-bold text-white">
+                    <h3 className="text-xs font-bold text-slate-100">
                       AI-Generated Suggested Language .md Files
                     </h3>
                     <p className="text-[11px] text-slate-400">
@@ -1181,7 +1181,7 @@ export function StandardsView({
                 <select
                   value={customGenLang}
                   onChange={(e) => setCustomGenLang(e.target.value)}
-                  className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white sm:w-40"
+                  className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-100 sm:w-40"
                 >
                   {languages.map((l) => (
                     <option key={l.value} value={l.value}>
@@ -1194,7 +1194,7 @@ export function StandardsView({
                   value={customGenFocus}
                   onChange={(e) => setCustomGenFocus(e.target.value)}
                   placeholder="Optional AI focus (e.g., JWT auth, N+1 queries, container security)..."
-                  className="flex-1 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white"
+                  className="flex-1 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-100"
                 />
                 <button
                   type="button"
@@ -1233,7 +1233,7 @@ export function StandardsView({
                           {profile.language}
                         </span>
                         <div className="min-w-0 flex-1">
-                          <div className="text-xs font-semibold text-white truncate">
+                          <div className="text-xs font-semibold text-slate-100 truncate">
                             {profile.title}
                           </div>
                           <div className="text-[11px] font-mono text-slate-400 truncate">
@@ -1284,7 +1284,7 @@ export function StandardsView({
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                   placeholder="e.g. TypeScript Backend Standards"
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100"
                 />
               </div>
 
@@ -1298,7 +1298,7 @@ export function StandardsView({
                   value={fileName}
                   onChange={(e) => setFileName(e.target.value)}
                   placeholder="e.g. AGENT.md or python-rules.md"
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white"
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-slate-100"
                 />
               </div>
 
@@ -1309,7 +1309,7 @@ export function StandardsView({
                 <select
                   value={language}
                   onChange={(e) => setLanguage(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100"
                 >
                   {languages.map((l) => (
                     <option key={l.value} value={l.value}>
@@ -1331,7 +1331,7 @@ export function StandardsView({
                     value={customLanguage}
                     onChange={(e) => setCustomLanguage(e.target.value)}
                     placeholder="e.g. kotlin, swift, dart"
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100"
                   />
                 </div>
               ) : (
@@ -1344,7 +1344,7 @@ export function StandardsView({
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
                     placeholder="What does this guideline enforce?"
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100"
                   />
                 </div>
               )}

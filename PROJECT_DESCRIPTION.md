@@ -46,11 +46,13 @@ code-checker/
 │       │   ├── gitignoreHelper.ts        # `.gitignore` parser & matcher (globs, dir-only, negations, nested rules)
 │       │   ├── gitProvider.ts            # GitHub & GitLab connection tests, OAuth, commit & branch-diff fetching
 │       │   ├── issueLifecycle.ts         # Deduplication, commit-by-commit topic lifecycle, & log metric syncing
-│       │   ├── localFolderProvider.ts    # Local Git/non-Git folder scanning, upload persistence & .gitignore filtering
+│       │   ├── localFolderProvider.ts    # Local Git/non-Git folder browse/scan, upload persistence & .gitignore filtering
+│       │   ├── localLintService.ts       # Local repository linter runner scoped to changed diff lines
 │       │   ├── markdownStandardParser.ts # Extracts & enforces coding rules from uploaded .md files/folders
 │       │   ├── mdGenerator.ts            # Dynamic AI/template coding standard .md generator
+│       │   ├── repositoryContextService.ts # Builds & syncs per-project `.md` context (`repositoryContextMarkdown`)
 │       │   ├── reviewMemoryService.ts    # Personal `review-activity-memory.md` tracking across checks & fixes
-│       │   ├── reviewOrchestrator.ts     # Commit & branch-diff orchestration, unfixed-log guards & polling
+│       │   ├── reviewOrchestrator.ts     # Commit & branch-diff orchestration, owner-scoped recalculation & polling
 │       │   ├── scheduler.ts              # Configurable background commit polling worker
 │       │   └── slackService.ts           # Slack Block Kit formatter, webhook/bot delivery, and retry handler
 │       └── routes/
@@ -89,7 +91,7 @@ code-checker/
             ├── DashboardView.tsx         # KPI cards, 6 Recharts visualizations, spotlight & recent findings
             ├── DiffFilesViewer.tsx       # Collapsible unified hunk diff viewer
             ├── FindingsList.tsx          # Line-level findings list with production impact & fixes
-            ├── FolderDropzone.tsx        # Drag & drop + folder/multi-file upload dropzone
+            ├── FolderDropzone.tsx        # Drag & drop + website-native folder picker, multi-file upload & file confirmation modal
             ├── FullScreenVsCodePage.tsx  # Full-screen standalone Web VS Code workbench tab
             ├── GitCredentialsPanel.tsx   # Manage saved GitHub/GitLab usernames & access keys
             ├── IssueLifecycleBanner.tsx  # Deduplication & issue-topic resolution notice banner
@@ -104,8 +106,9 @@ code-checker/
             ├── ReviewDetailModal.tsx     # Full review inspector modal
             ├── ReviewsAndSlackView.tsx   # Unified Code Reviews & Slack Alerts module
             ├── ReviewsView.tsx           # Review history table, filters, bulk/single Slack send, recalculate scores
+            ├── RiskPolicyPanel.tsx       # Count-based Release & Risk Policy presets, steppers, guardrails & live tester
             ├── RiskScoreBreakdownCard.tsx# Transparent 0–100 risk score factor breakdown & progress bar
-            ├── SettingsView.tsx          # Settings hub (AI, Risk Policy, `.md` Coding Standards, Git Accounts & Polling)
+            ├── SettingsView.tsx          # 4-tab Settings hub (AI, Release & Risk Policy, `.md` Coding Standards, Git Accounts & Polling)
             ├── ShareRepoModal.tsx        # Share repositories & view users with access / private verification
             ├── ShareStandardModal.tsx    # Share `.md` coding standards by 10-character User ID
             ├── SlackView.tsx             # Slack webhook/bot config, test alert, delivery logs & payload viewer
@@ -147,14 +150,13 @@ code-checker/
   - `Always Send Report to Slack`
   - `Manual Only`
 
-### 3.4 Production Risk Score Engine (`calculateProductionRiskScore` + `RiskScoreBreakdownCard`)
-- Produces a `0–100` score and verdict (`SAFE_TO_DEPLOY`, `NEEDS_REVIEW`, `BLOCK_PRODUCTION`) backed by an itemized `RiskScoreBreakdown`:
-  - **Line-Level Risk Findings** using configurable weights (default: Critical `45`, High `20`, Medium `8`, Low `2`)
-  - **Major Production Areas** (`critical` `+20`, `high` `+10`, `medium` `+4`)
-  - **Change Blast Radius** (up to `+15` for high file counts, large line churn, and deleted non-test files)
-  - **AI Contextual Adjustment** (`-10` to `+20` when external LLM analysis is active)
-  - **Verdict-Score Consistency Floor**: Ensures `BLOCK_PRODUCTION` reviews (any critical finding) score at least `max(blockThreshold, 75)` and `NEEDS_REVIEW` reviews score at least `reviewThreshold` (`25`).
-- Existing historical reviews can be re-scored in place via `POST /api/reviews/recalculate-scores` (**Recalculate Risk Scores** button in Reviews).
+### 3.4 Production Risk Score & Count-Based Release Policy (`calculateProductionRiskScore` + `RiskPolicyPanel`)
+- Produces a verdict (`SAFE_TO_DEPLOY`, `NEEDS_REVIEW`, `BLOCK_PRODUCTION`) and calibrated `0–100` `RiskScoreBreakdown`:
+  - **Configurable Issue Count Rules (Recommended):** Set exact finding counts (`0 = Off`) for `Block Production` (`blockCriticalCount`, `blockHighCount`, `blockMediumCount`, `blockLowCount`) and `Needs Review` (`reviewCriticalCount`, `reviewHighCount`, `reviewMediumCount`, `reviewLowCount`).
+  - **Additional Blockages:** `blockOnCriticalAreaChanges`, `reviewOnMajorChanges`, and `maxDeletedFilesBeforeBlock` (non-test deleted files limit).
+  - **Score Breakdown Factors:** Line-level findings, Major Production Areas (`critical` `+20`, `high` `+10`, `medium` `+4`), Change Blast Radius (up to `+15`), AI Contextual Adjustment (`-10` to `+20`), and verdict-consistent score alignment.
+- **Owner-Scoped Sync:** Policies always apply per repository owner (`repo.ownerUserId`). Saving settings via `PUT /api/settings` automatically calls `recalculateAllReviewScores(userId)` to refresh verdicts/scores across all owned projects and updates each owned project's `.md` context (`syncProjectPolicyAndStatusMarkdown`), without altering shared projects owned by other users.
+- Manual re-scoring is also available via `POST /api/reviews/recalculate-scores`.
 
 ### 3.5 Unified Reviews & Slack Alerts Module (`ReviewsAndSlackView`)
 - Combines **Code Reviews & Risk Alerts** and **Slack Alerts & Delivery Logs** into one connected workspace:
@@ -162,17 +164,16 @@ code-checker/
   - Unsent high-risk alert banner with one-click **Send High-Risk Alerts to Slack** bulk dispatch and per-row **Slack / Resend** buttons.
   - Slack configuration (Incoming Webhook URL or Bot OAuth Token, target channel, minimum severity threshold, global toggle), **Send Test Message**, payload preview modal, and one-click retry on failed deliveries.
 
-### 3.6 Settings, Risk Policy & `.md` Coding Standards Hub (Bottom-Pinned Sidebar)
-- Pinned at the bottom of the sidebar (`Settings & .md Standards`), split into two sub-tabs:
-  1. **AI, Risk Policy & OAuth**:
-     - Select Built-in Engine or external AI (`OpenAI`, `Google Gemini`, `Anthropic Claude`, `Custom OpenAI-Compatible`).
-     - Tune **Production Risk Score Weights & Verdict Thresholds** (`Critical`, `High`, `Medium`, `Low`, `Needs Review >=`, `Block Prod >=`).
-     - Configure GitHub/GitLab OAuth App credentials and background auto-review polling interval.
-  2. **`.md` Standards & Suggestions (`MdSuggestionsSection` + `StandardsView`)**:
-     - **Suggested Language `.md` Templates**: One-click preset templates for TypeScript/Node.js, React, Python, SQL, and Docker/DevOps.
-     - **Add New Custom Recommendation**: Create custom rules (title, language, severity, forbidden pattern, fix guidance) saved in Settings (`customRecommendations`) and automatically written into `.md` standard files.
-     - **Language `.md` Standards Manager**: Upload `.md` files or author guidelines in-app, assign programming language, toggle **Default Mode** (`isDefault`), and preview extracted deterministic rules (`extractMarkdownRules`).
-     - Used in Branch Compare & Commit Analysis via 4 selectable modes: `Default Mode`, `Select Specific .md File` (dropdown), `Auto-Match by Language`, or `None`.
+### 3.6 Settings, Release & Risk Policy & `.md` Coding Standards Hub (Bottom-Pinned Sidebar)
+- Pinned at the bottom of the sidebar (`Settings & .md Standards`), organized into four focused tabs:
+  1. **AI Engine**: Configure external AI agent API keys (`OpenAI`, `Google Gemini`, `Anthropic Claude`, `Custom OpenAI-Compatible`), test key connectivity, and manage encrypted per-user provider keys.
+  2. **Release & Risk Policy (`RiskPolicyPanel`)**:
+     - Choose 1-click presets (**Strict Production**, **Balanced**, **Relaxed / Advisory**) or customize exact issue counts via `− / +` steppers and `Off` toggles for **Ask for Review when ≥** and **Block Production when ≥** across `Critical`, `High`, `Medium`, and `Low` severities.
+     - Configure extra guardrails (**Block Critical Area Changes**, **Review Major Area Changes**, **Deleted Source Files Limit**) and verify verdicts immediately in the interactive **Try Your Policy (Live Test)** bar.
+     - Displays an explicit owner-scope notice and reports updated owned projects, review statuses, and project `.md` context files on save.
+  3. **Coding Standards (`.md`) (`StandardsView` + `MdSuggestionsSection`)**:
+     - **Suggested Language `.md` Templates** & AI generator (`mdGenerator.ts`), **Add New Custom Recommendation**, and **Language `.md` Standards Manager** with **Default Mode** (`isDefault`) and folder bundling.
+  4. **Git Accounts & Polling**: Saved encrypted GitHub/GitLab credentials (`GitCredentialsPanel`) and automatic commit polling interval (`pollIntervalSeconds`).
 
 ---
 
@@ -196,7 +197,8 @@ code-checker/
 - `GET /api/dashboard/analytics` — KPI & chart analytics by date range
 - `GET / POST / PATCH / DELETE /api/git-credentials`, `POST /api/git-credentials/:id/verify`, `POST /api/git-credentials/:id/default` — Saved GitHub/GitLab usernames & keys
 - `GET / POST / PATCH / DELETE /api/repositories` — Repository CRUD (with credential auto-save/sync)
-- `POST /api/repositories/upload-local`, `POST /api/repositories/:id/upload-local` — Local folder upload (respecting `.gitignore`)
+- `GET /api/repositories/local-browse`, `POST /api/repositories/local-scan` — Website-native local directory browsing and `.gitignore`-first upload preview scan
+- `POST /api/repositories/upload-local`, `POST /api/repositories/:id/upload-local` — Local folder upload (respecting `.gitignore` and preserving non-`.gitignore` files)
 - `POST /api/repositories/:id/share`, `DELETE /api/repositories/:id/share/:targetUserId`, `POST /api/repositories/:id/verify-share-access`, `POST /api/repositories/:id/grant-share-access` — Permission-gated sharing
 - `GET /api/repositories/:id/issue-topics`, `GET /api/repositories/:id/issues-overview`, `POST /api/repositories/:id/issue-topics/:topicId/resolve` — Open/fixed topic ledger & manual solve
 - `POST /api/repositories/test-connection` & `POST /api/repositories/:id/test` — Connectivity & read-only scope check
@@ -207,7 +209,7 @@ code-checker/
 - `GET /api/reviews/:id/suggestions`, `PATCH /api/reviews/:id/suggestions/:sugId`, `POST /api/reviews/:id/suggestions/bulk-status`, `POST /api/reviews/:id/suggestions/commit`, `POST /api/reviews/:id/suggestions/download`, `GET /api/reviews/:id/suggestions/file-content` — Web VS Code suggestions & resolution workflow
 - `GET / POST / PATCH / DELETE /api/standards`, `POST /api/standards/upload-files`, `POST /api/standards/review-all-repos`, `POST /api/standards/:id/share` — Manage language `.md` coding standards & batch checks
 - `GET /api/slack/logs`, `POST /api/slack/test`, `POST /api/slack/logs/:id/retry`
-- `GET / PUT /api/settings`, `POST /api/settings/seed-sample`
+- `GET / PUT /api/settings`, `POST /api/settings/seed-sample` — Load/update user settings (with `policySync` recalculation for all owned projects & project `.md` files)
 - `GET /api/oauth/:provider/start`, `GET /api/oauth/:provider/callback`, `GET /api/oauth/session/:key`
 - `POST /api/webhooks/github/:repoId`, `POST /api/webhooks/gitlab/:repoId`
 
@@ -293,3 +295,9 @@ npm start             # Run compiled production backend
   - Fixed Web VS Code **Approve All / Reject All** enablement across `pending`/`approved`/`rejected` states, preserved inner/outer scroll positions on approve/reject clicks, and added cross-tab sync (`vscodeLauncher.ts`) so changes finished in a new VS Code tab reflect live in Logs and Repo pages.
   - Added `ToastContainer.tsx` and upgraded `PopupContext` (`showToast` / `notifyPopup`) so informational alerts display non-blocking toasts instead of blocking modals.
   - Added root and nested `.gitignore` parsing (`client/src/utils/gitignore.ts`, `mdUpload.ts`, `server/src/services/gitignoreHelper.ts`, `localFolderProvider.ts`) so gitignored files are automatically excluded during local folder upload and directory scanning.
+- **2026-12-16 — Website-Native Folder Upload, Strict `.gitignore` Preservation & Count-Based Owner Policy Sync:**
+  - Replaced native browser folder confirmation popups (`webkitdirectory` / `showDirectoryPicker` on project uploads) in `FolderDropzone.tsx` with CodeGuard's in-app **Choose Project Folder** modal (`GET /api/repositories/local-browse`, `POST /api/repositories/local-scan`) and **Confirm Selected Files Upload** preview popup showing file count, total size, skipped counts, and full file list.
+  - Updated `mdUpload.ts` and `localFolderProvider.ts` (`scanFolderWithGitignoreStats`, `saveUploadedLocalWorkspace`) so `.gitignore` rules are evaluated first while keeping all non-`.gitignore` folders and files (including `dist/`, `build/`, `vendor/`, and empty files) up to `1500` files / `1 MB` per file / `10 MB` total payload.
+  - Upgraded `RiskScoringPolicy` (`server/src/types/index.ts`, `client/src/types.ts`, `database.ts`, `codeAnalyzer.ts`) with user-friendly configurable count rules (`blockCriticalCount`, `blockHighCount`, `blockMediumCount`, `blockLowCount`, `reviewCriticalCount`, `reviewHighCount`, `reviewMediumCount`, `reviewLowCount`, `blockOnCriticalAreaChanges`, `reviewOnMajorChanges`, `maxDeletedFilesBeforeBlock`) and redesigned Settings via `RiskPolicyPanel.tsx` (presets, severity `− / +` steppers, area/deletion switches, live verdict tester, and owner-scope banner).
+  - Enforced project-owner policy scoping across `analyzeCommitComparison` (`policyUserId`), `reviewOrchestrator.ts`, and `issueLifecycle.ts` (`syncReviewAfterTopicResolution`), and wired `PUT /api/settings` (`settings.ts`) to automatically call `recalculateAllReviewScores(userId)` and `syncProjectPolicyAndStatusMarkdown` (`repositoryContextService.ts`) so owned project statuses and project `.md` context files update immediately on save.
+  - Closed suggestion-coverage gaps between raised findings and generated code changes (`codeSuggestionEngine.ts`, `codeAnalyzer.ts`, `reviewOrchestrator.ts`): added verified candidate rules across `SEC-SECRET-KEY`, `SEC-SQL-INJECTION`, `SEC-RCE-EVAL`, `SEC-CORS-WILDCARD`, `SEC-XSS-HTML`, `SEC-SENSITIVE-LOG`, `PROD-PROCESS-EXIT`, `PROD-LOCALHOST-HARDCODED`, `PERF-SYNC-IO`, `REL-ERROR-SWALLOWED`, `DB-UNBOUNDED-QUERY`, and `PROD-DOCKER-LATEST`; added deleted-guard restoration (`PROD-AUTH-REMOVED`, `REL-ERROR-HANDLER-REMOVED`); broadened diff/AI lookup matching; preserved open `alreadyRaisedTopics` suggestion coverage; and added focused `synthesizeMissingAiSuggestions` pass for remaining unfixed findings.

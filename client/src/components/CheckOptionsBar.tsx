@@ -216,7 +216,7 @@ export function CheckOptionsBar({
             className={
               compact
                 ? 'w-full sm:w-auto sm:max-w-[235px] min-w-0 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100 truncate'
-                : 'w-full min-w-0 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-indigo-500'
+                : 'w-full min-w-0 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-indigo-500'
             }
           >
             <optgroup label="Standard Modes">
@@ -268,7 +268,7 @@ export function CheckOptionsBar({
                   }`
                 : `w-full min-w-0 px-3 py-2 rounded-lg bg-slate-900 border text-xs focus:outline-none focus:border-indigo-500 ${
                     hasAiKey
-                      ? 'border-slate-700 text-white'
+                      ? 'border-slate-700 text-slate-100'
                       : 'border-amber-500/40 text-amber-300 opacity-85'
                   }`
             }

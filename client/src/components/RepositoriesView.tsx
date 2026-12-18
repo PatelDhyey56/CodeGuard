@@ -419,7 +419,7 @@ export function RepositoriesView({
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-900/75 border border-slate-800 rounded-2xl p-5">
         <div>
-          <h1 className="text-xl font-bold text-white">My Repositories &amp; Folders</h1>
+          <h1 className="text-xl font-bold text-slate-100">My Repositories &amp; Folders</h1>
           <p className="text-sm text-slate-400 mt-0.5">
             Scan projects for issues, review logs &amp; fixes, compare branches or folders, and update settings in one place.
           </p>
@@ -488,7 +488,7 @@ export function RepositoriesView({
                 onClick={() => setShowAgentOptions((v) => !v)}
                 aria-expanded={showAgentOptions}
                 aria-controls="repository-scan-settings"
-                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-semibold text-white transition-colors"
+                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-semibold text-slate-100 transition-colors"
               >
                 <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-400" />
                 <span>Scan settings:</span>
@@ -559,7 +559,7 @@ export function RepositoriesView({
                 value={repoSearch}
                 onChange={(e) => setRepoSearch(e.target.value)}
                 placeholder="Search by repository, folder, branch, or owner..."
-                className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
               />
             </div>
             <div
@@ -603,7 +603,7 @@ export function RepositoriesView({
                       ? f.id === 'needs_fix'
                         ? 'bg-amber-600 text-white'
                         : 'bg-indigo-600 text-white'
-                      : 'text-slate-400 hover:text-white'
+                      : 'text-slate-400 hover:text-slate-100'
                   }`}
                 >
                   {f.label}
@@ -643,7 +643,7 @@ export function RepositoriesView({
                 >
                   <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-semibold text-white">
+                      <span className="text-sm font-semibold text-slate-100">
                         {invite.repositoryName}
                       </span>
                       <ProviderBadge provider={invite.provider} />
@@ -668,7 +668,7 @@ export function RepositoriesView({
                             [invite.repositoryId]: e.target.value,
                           }))
                         }
-                        className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white"
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-100"
                       >
                         <option value="">Auto-check my saved {invite.provider} keys</option>
                         {matchingCreds.map((c) => (
@@ -689,7 +689,7 @@ export function RepositoriesView({
                         }))
                       }
                       placeholder={`Or paste ${invite.provider} read PAT`}
-                      className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white placeholder-slate-500 w-48"
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-100 placeholder-slate-500 w-48"
                     />
                     <button
                       type="button"

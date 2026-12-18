@@ -13,6 +13,7 @@ import {
   filterAiFindingsToComparisonDiff,
   normalizeCategory,
   normalizeSeverity,
+  partitionDiffFilesForLlmBatches,
   PROVIDER_MODEL_CATALOG,
   resolveModelCandidates,
 } from './codeAnalyzer.js';
@@ -28,10 +29,12 @@ import {
   scanMarkdownFolder,
 } from './markdownStandardParser.js';
 import {
+  browseLocalDirectory,
   buildFilesystemSnapshotComparison,
   collectFolderTextFiles,
   parseGitRawDiffToFiles,
   saveUploadedLocalWorkspace,
+  scanLocalFolderForUpload,
   testLocalFolderConnection,
 } from './localFolderProvider.js';
 import { createGitignoreMatcher } from './gitignoreHelper.js';
@@ -417,6 +420,101 @@ test('calculateProductionRiskScore enforces critical floor and supports custom p
 
   assert.equal(customPolicy.riskScore, 65);
   assert.equal(customPolicy.productionVerdict, 'BLOCK_PRODUCTION');
+});
+
+test('calculateProductionRiskScore supports user-friendly configurable count rules for critical, review, block, and extra blockages', () => {
+  const basePolicy = {
+    blockCriticalCount: 2,
+    blockHighCount: 3,
+    blockMediumCount: 6,
+    blockLowCount: 0,
+    reviewCriticalCount: 1,
+    reviewHighCount: 1,
+    reviewMediumCount: 4,
+    reviewLowCount: 10,
+    blockOnCriticalAreaChanges: true,
+    reviewOnMajorChanges: true,
+    maxDeletedFilesBeforeBlock: 2,
+    criticalWeight: 45,
+    highWeight: 20,
+    mediumWeight: 8,
+    lowWeight: 2,
+    blockThreshold: 70,
+    reviewThreshold: 25,
+  };
+
+  // 1 critical when blockCriticalCount is 2 -> NEEDS_REVIEW (not blocked)
+  const oneCrit = calculateProductionRiskScore({
+    criticalCount: 1,
+    highCount: 0,
+    mediumCount: 0,
+    lowCount: 0,
+    majorChanges: [],
+    files: [],
+    totalAdditions: 5,
+    totalDeletions: 0,
+    policy: basePolicy,
+  });
+  assert.equal(oneCrit.productionVerdict, 'NEEDS_REVIEW');
+
+  // 2 criticals -> BLOCK_PRODUCTION
+  const twoCrit = calculateProductionRiskScore({
+    criticalCount: 2,
+    highCount: 0,
+    mediumCount: 0,
+    lowCount: 0,
+    majorChanges: [],
+    files: [],
+    totalAdditions: 5,
+    totalDeletions: 0,
+    policy: basePolicy,
+  });
+  assert.equal(twoCrit.productionVerdict, 'BLOCK_PRODUCTION');
+
+  // Below all review counts (3 medium, 5 low) -> SAFE_TO_DEPLOY
+  const belowCounts = calculateProductionRiskScore({
+    criticalCount: 0,
+    highCount: 0,
+    mediumCount: 3,
+    lowCount: 5,
+    majorChanges: [],
+    files: [],
+    totalAdditions: 10,
+    totalDeletions: 0,
+    policy: basePolicy,
+  });
+  assert.equal(belowCounts.productionVerdict, 'SAFE_TO_DEPLOY');
+
+  // 3 high findings -> BLOCK_PRODUCTION via blockHighCount
+  const threeHigh = calculateProductionRiskScore({
+    criticalCount: 0,
+    highCount: 3,
+    mediumCount: 0,
+    lowCount: 0,
+    majorChanges: [],
+    files: [],
+    totalAdditions: 10,
+    totalDeletions: 0,
+    policy: basePolicy,
+  });
+  assert.equal(threeHigh.productionVerdict, 'BLOCK_PRODUCTION');
+
+  // 2 deleted non-test files -> BLOCK_PRODUCTION via maxDeletedFilesBeforeBlock
+  const deletedFilesBlock = calculateProductionRiskScore({
+    criticalCount: 0,
+    highCount: 0,
+    mediumCount: 0,
+    lowCount: 0,
+    majorChanges: [],
+    files: [
+      { filename: 'src/a.ts', status: 'removed', additions: 0, deletions: 10, patch: '', hunks: [] },
+      { filename: 'src/b.ts', status: 'removed', additions: 0, deletions: 12, patch: '', hunks: [] },
+    ],
+    totalAdditions: 0,
+    totalDeletions: 22,
+    policy: basePolicy,
+  });
+  assert.equal(deletedFilesBlock.productionVerdict, 'BLOCK_PRODUCTION');
 });
 
 test('markdown standard parser extracts rules and enforces them by language on branch diff', async () => {
@@ -1670,6 +1768,184 @@ test('md files and folders share via 10-char user ID with creator-only edits, is
   }
 });
 
+test('owner policy update recalculates only owned project statuses and updates each owned project .md file', () => {
+  const suffix = `pol${Date.now().toString().slice(-6)}`;
+  const alice = registerUserProfile({
+    username: `policy_alice_${suffix}`,
+    displayName: 'Policy Alice',
+    password: 'password123',
+  });
+  const bob = registerUserProfile({
+    username: `policy_bob_${suffix}`,
+    displayName: 'Policy Bob',
+    password: 'password456',
+  });
+
+  const aliceRepo = createRepository({
+    name: `alice-app-${suffix}`,
+    provider: 'github',
+    url: `https://github.com/acme/alice-app-${suffix}`,
+    owner: 'acme',
+    repoName: `alice-app-${suffix}`,
+    visibility: 'public',
+    defaultBranch: 'main',
+    selectedBranch: 'main',
+    authMethod: 'none',
+    autoReviewEnabled: false,
+    slackEnabled: false,
+    ownerUserId: alice.user.id,
+  });
+
+  const bobRepo = createRepository({
+    name: `bob-app-${suffix}`,
+    provider: 'github',
+    url: `https://github.com/acme/bob-app-${suffix}`,
+    owner: 'acme',
+    repoName: `bob-app-${suffix}`,
+    visibility: 'public',
+    defaultBranch: 'main',
+    selectedBranch: 'main',
+    authMethod: 'none',
+    autoReviewEnabled: false,
+    slackEnabled: false,
+    ownerUserId: bob.user.id,
+  });
+
+  try {
+    // Share Bob's repo with Alice so Alice can view it, but does NOT own it
+    shareRepositoryByUserCode({
+      repositoryId: bobRepo.id,
+      ownerUserId: bob.user.id,
+      targetUserCode: alice.user.userCode,
+    });
+
+    const aliceReview = createCodeReview({
+      repositoryId: aliceRepo.id,
+      branch: 'main',
+      commitSha: 'aaaa111122223333',
+      parentCommitSha: '0000111122223333',
+      commitMessage: 'feat: alice test commit',
+      commitAuthor: 'Alice',
+      commitAuthorEmail: null,
+      committedAt: new Date().toISOString(),
+      compareUrl: null,
+      status: 'running',
+      triggerType: 'manual',
+      analyzerEngine: 'openai',
+    });
+    completeCodeReview(aliceReview.id, {
+      status: 'completed',
+      analyzerEngine: 'openai',
+      riskScore: 40,
+      productionVerdict: 'NEEDS_REVIEW',
+      summary: 'Found 2 high issue(s). Risk Score: 40/100. Verdict: NEEDS REVIEW.',
+      filesChangedCount: 1,
+      additions: 5,
+      deletions: 0,
+      criticalCount: 0,
+      highCount: 2,
+      mediumCount: 0,
+      lowCount: 0,
+      diffFiles: [],
+      durationMs: 12,
+    });
+
+    const bobReview = createCodeReview({
+      repositoryId: bobRepo.id,
+      branch: 'main',
+      commitSha: 'bbbb111122223333',
+      parentCommitSha: '0000111122223333',
+      commitMessage: 'feat: bob test commit',
+      commitAuthor: 'Bob',
+      commitAuthorEmail: null,
+      committedAt: new Date().toISOString(),
+      compareUrl: null,
+      status: 'running',
+      triggerType: 'manual',
+      analyzerEngine: 'openai',
+    });
+    completeCodeReview(bobReview.id, {
+      status: 'completed',
+      analyzerEngine: 'openai',
+      riskScore: 40,
+      productionVerdict: 'NEEDS_REVIEW',
+      summary: 'Found 2 high issue(s). Risk Score: 40/100. Verdict: NEEDS REVIEW.',
+      filesChangedCount: 1,
+      additions: 5,
+      deletions: 0,
+      criticalCount: 0,
+      highCount: 2,
+      mediumCount: 0,
+      lowCount: 0,
+      diffFiles: [],
+      durationMs: 12,
+    });
+
+    // 1. Alice tightens her blockHighCount to 2 -> only Alice's repo flips to BLOCK_PRODUCTION & updates its .md
+    updateSettings(
+      {
+        riskScoringPolicy: {
+          blockCriticalCount: 1,
+          blockHighCount: 2,
+          reviewHighCount: 1,
+        },
+      },
+      alice.user.id
+    );
+    const syncTight = recalculateAllReviewScores(alice.user.id);
+    assert.equal(syncTight.updatedProjectsCount, 1);
+    assert.equal(syncTight.updatedCount, 1);
+    assert.equal(syncTight.updatedMarkdownCount, 1);
+
+    const aliceReviewAfterTight = getCodeReviewDetail(aliceReview.id);
+    assert.equal(aliceReviewAfterTight?.productionVerdict, 'BLOCK_PRODUCTION');
+    assert.ok(aliceReviewAfterTight?.summary.includes('Verdict: BLOCK PRODUCTION'));
+
+    const aliceRepoAfterTight = getRepositoryById(aliceRepo.id);
+    assert.ok(
+      aliceRepoAfterTight?.repositoryContextMarkdown.includes(
+        '## Release & Risk Policy (Owner Rules)'
+      )
+    );
+    assert.ok(
+      aliceRepoAfterTight?.repositoryContextMarkdown.includes('BLOCK_PRODUCTION')
+    );
+
+    // Bob's shared repo must remain untouched
+    const bobReviewAfterAliceTight = getCodeReviewDetail(bobReview.id);
+    assert.equal(bobReviewAfterAliceTight?.productionVerdict, 'NEEDS_REVIEW');
+    const bobRepoAfterAliceTight = getRepositoryById(bobRepo.id);
+    assert.equal(bobRepoAfterAliceTight?.repositoryContextMarkdown, '');
+
+    // 2. Alice relaxes thresholds above 2 high issues -> Alice's repo updates to SAFE_TO_DEPLOY & syncs .md
+    updateSettings(
+      {
+        riskScoringPolicy: {
+          blockCriticalCount: 1,
+          blockHighCount: 5,
+          reviewHighCount: 3,
+          reviewOnMajorChanges: false,
+        },
+      },
+      alice.user.id
+    );
+    const syncRelaxed = recalculateAllReviewScores(alice.user.id);
+    assert.equal(syncRelaxed.updatedProjectsCount, 1);
+
+    const aliceReviewAfterRelax = getCodeReviewDetail(aliceReview.id);
+    assert.equal(aliceReviewAfterRelax?.productionVerdict, 'SAFE_TO_DEPLOY');
+    const aliceRepoAfterRelax = getRepositoryById(aliceRepo.id);
+    assert.ok(
+      aliceRepoAfterRelax?.repositoryContextMarkdown.includes('SAFE_TO_DEPLOY')
+    );
+  } finally {
+    deleteRepository(aliceRepo.id);
+    deleteRepository(bobRepo.id);
+    const db = getDb();
+    db.prepare('DELETE FROM users WHERE id IN (?, ?)').run(alice.user.id, bob.user.id);
+  }
+});
+
 test('personal review-activity-memory.md auto-updates on review & fix and Web VS Code suggestions support edit/approve/download/1-commit', async () => {
   const execFileAsync = promisify(execFile);
   const suffix = `v${Date.now().toString().slice(-6)}`;
@@ -2681,6 +2957,67 @@ test('local folder upload and filesystem scanner respect root and nested .gitign
   }
 });
 
+test('saveUploadedLocalWorkspace and collectFolderTextFiles keep non-gitignore folders like dist, build, vendor, and empty files', async () => {
+  const workspaceKey = `keep-non-gi-${Date.now().toString(36)}`;
+  const { workspaceDir, writtenCount } = await saveUploadedLocalWorkspace(workspaceKey, [
+    { relativePath: 'proj/.gitignore', content: '*.log\nsecret/\n' },
+    { relativePath: 'proj/src/app.ts', content: 'export const ok = true;\n' },
+    { relativePath: 'proj/dist/bundle.js', content: 'console.log("tracked dist");\n' },
+    { relativePath: 'proj/build/output.txt', content: 'build artifact kept\n' },
+    { relativePath: 'proj/vendor/lib.js', content: 'export const lib = 1;\n' },
+    { relativePath: 'proj/empty-keep.txt', content: '' },
+    { relativePath: 'proj/app.log', content: 'ignored log\n' },
+    { relativePath: 'proj/secret/key.txt', content: 'ignored secret\n' },
+    { relativePath: 'proj/.git/HEAD', content: 'ref: refs/heads/main\n' },
+  ]);
+
+  try {
+    assert.equal(writtenCount, 6);
+    const keptFiles = await collectFolderTextFiles(workspaceDir);
+    assert.ok('src/app.ts' in keptFiles);
+    assert.ok('dist/bundle.js' in keptFiles);
+    assert.ok('build/output.txt' in keptFiles);
+    assert.ok('vendor/lib.js' in keptFiles);
+    assert.equal(keptFiles['empty-keep.txt'], '');
+    assert.equal('app.log' in keptFiles, false);
+    assert.equal('secret/key.txt' in keptFiles, false);
+    assert.equal('.git/HEAD' in keptFiles, false);
+  } finally {
+    await fs.rm(workspaceDir, { recursive: true, force: true });
+  }
+});
+
+test('browseLocalDirectory and scanLocalFolderForUpload list subfolders and scan respecting .gitignore', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cc-browse-scan-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'dist'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'ignored-cache'), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, '.gitignore'), 'ignored-cache/\n*.tmp\n', 'utf-8');
+    await fs.writeFile(path.join(tmpDir, 'src', 'index.ts'), 'export const a = 1;\n', 'utf-8');
+    await fs.writeFile(path.join(tmpDir, 'dist', 'out.js'), 'console.log(1);\n', 'utf-8');
+    await fs.writeFile(path.join(tmpDir, 'ignored-cache', 'junk.ts'), 'junk();\n', 'utf-8');
+    await fs.writeFile(path.join(tmpDir, 'notes.tmp'), 'skip\n', 'utf-8');
+
+    const browseRes = await browseLocalDirectory(tmpDir);
+    assert.equal(browseRes.hasGitignore, true);
+    assert.deepEqual(
+      browseRes.directories.map((d) => d.name),
+      ['dist', 'ignored-cache', 'src']
+    );
+
+    const scanRes = await scanLocalFolderForUpload(tmpDir);
+    const rels = scanRes.files.map((f) => f.relativePath);
+    assert.ok(rels.some((p) => p.endsWith('/src/index.ts')));
+    assert.ok(rels.some((p) => p.endsWith('/dist/out.js')));
+    assert.equal(rels.some((p) => p.includes('ignored-cache')), false);
+    assert.equal(rels.some((p) => p.endsWith('notes.tmp')), false);
+    assert.ok(scanRes.gitignoreSkippedCount >= 2);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('snapshot diffing isolates sparse 2-line edits without marking unchanged middle lines as changed', async () => {
   const baseLines = Array.from({ length: 120 }, (_, i) => {
     if (i === 50) return "const legacyDebug = console.log('unchanged middle line');";
@@ -3390,4 +3727,277 @@ test('multi-line code blocks are supported in user AI agent memory, AI diff scop
   );
   assert.equal(applied.appliedCount, 1);
   assert.match(applied.updatedContent, /try \{[\s\S]*catch \{[\s\S]*return "localhost";/);
+});
+
+test('analyzeCommitComparison prioritizes real production bugs over noisy logger/:any churn and generates working fixes', async () => {
+  const diffFiles = [
+    {
+      filename: 'src/lib/log-helper.ts',
+      status: 'added' as const,
+      additions: 3,
+      deletions: 0,
+      changes: 3,
+      hunks: [
+        {
+          header: '@@ -0,0 +1,3 @@',
+          oldStart: 0,
+          oldLines: 0,
+          newStart: 1,
+          newLines: 3,
+          lines: [
+            { type: 'add' as const, oldLineNumber: null, newLineNumber: 1, content: 'export class LogHelper {' },
+            { type: 'add' as const, oldLineNumber: null, newLineNumber: 2, content: '  log(msg: string) { console.log(msg); }' },
+            { type: 'add' as const, oldLineNumber: null, newLineNumber: 3, content: '}' },
+          ],
+        },
+      ],
+    },
+    {
+      filename: 'src/validators/auth.ts',
+      status: 'added' as const,
+      additions: 2,
+      deletions: 0,
+      changes: 2,
+      hunks: [
+        {
+          header: '@@ -0,0 +1,2 @@',
+          oldStart: 0,
+          oldLines: 0,
+          newStart: 1,
+          newLines: 2,
+          lines: [
+            { type: 'add' as const, oldLineNumber: null, newLineNumber: 1, content: 'const token = getToken();' },
+            { type: 'add' as const, oldLineNumber: null, newLineNumber: 2, content: 'logHelper.log("PROD", `Token - ${token}`);' },
+          ],
+        },
+      ],
+    },
+    {
+      filename: 'src/lib/socket.ts',
+      status: 'added' as const,
+      additions: 5,
+      deletions: 0,
+      changes: 5,
+      hunks: [
+        {
+          header: '@@ -0,0 +1,5 @@',
+          oldStart: 0,
+          oldLines: 0,
+          newStart: 1,
+          newLines: 5,
+          lines: [
+            { type: 'add' as const, oldLineNumber: null, newLineNumber: 1, content: 'const battleData = await getRoom();' },
+            { type: 'add' as const, oldLineNumber: null, newLineNumber: 2, content: 'if (!battleData) {' },
+            { type: 'add' as const, oldLineNumber: null, newLineNumber: 3, content: '  /** @todo handle missing */' },
+            { type: 'add' as const, oldLineNumber: null, newLineNumber: 4, content: '}' },
+            { type: 'add' as const, oldLineNumber: null, newLineNumber: 5, content: 'if (battleData.status === 1) startGame();' },
+          ],
+        },
+      ],
+    },
+  ];
+
+  const analysis = await analyzeCommitComparison({
+    comparisonType: 'commit',
+    branch: 'main',
+    commitSha: 'prod-signal-test',
+    parentCommitSha: 'root',
+    commitMessage: 'init',
+    commitAuthor: 'Dev',
+    commitAuthorEmail: 'dev@example.com',
+    committedAt: new Date().toISOString(),
+    compareUrl: null,
+    files: diffFiles,
+    totalAdditions: 10,
+    totalDeletions: 0,
+  });
+
+  // Dedicated logger implementation should not be flagged for using console.log
+  assert.equal(
+    analysis.findings.some((f) => f.filePath === 'src/lib/log-helper.ts' && f.ruleId === 'QUAL-DEBUG-LEFTOVER'),
+    false
+  );
+  // Real bugs must be flagged
+  assert.ok(analysis.findings.some((f) => f.ruleId === 'SEC-SENSITIVE-LOG' && f.filePath === 'src/validators/auth.ts'));
+  assert.ok(analysis.findings.some((f) => f.ruleId === 'BUG-NULL-DEREF-AFTER-CHECK' && f.filePath === 'src/lib/socket.ts'));
+
+  const suggestions = generateCodeSuggestionsForFindings({
+    findings: analysis.findings.map((f, i) => ({
+      ...f,
+      id: `f-real-${i}`,
+      reviewId: 'r-real',
+      repositoryId: 'repo-real',
+      createdAt: new Date().toISOString(),
+    })),
+    diffFiles,
+  });
+
+  assert.equal(
+    suggestions.find((s) => s.ruleId === 'SEC-SENSITIVE-LOG')?.suggestedCode,
+    'logHelper.log("PROD", `Token - [REDACTED]`);'
+  );
+  assert.equal(
+    suggestions.find((s) => s.ruleId === 'BUG-NULL-DEREF-AFTER-CHECK')?.suggestedCode,
+    'if (!battleData) {\n  return;\n}'
+  );
+});
+
+test('partitionDiffFilesForLlmBatches prioritizes multi-file repo checks and BUG-LOGICAL-AND-OR-CRASH fixes null-check crashes', async () => {
+  const makeFile = (filename: string, patchSize = 2000) => ({
+    filename,
+    status: 'modified' as const,
+    additions: 10,
+    deletions: 0,
+    changes: 10,
+    patch: 'x'.repeat(patchSize),
+    hunks: [],
+  });
+  const manyFiles = [
+    makeFile('.gitignore', 500),
+    makeFile('package-lock.json', 20000),
+    makeFile('src/lib/constants.ts', 18000),
+    makeFile('src/lib/redis.ts', 5000),
+    makeFile('src/validators/auth.ts', 4000),
+    makeFile('src/lib/socket.ts', 6000),
+    makeFile('src/index.ts', 3000),
+    makeFile('src/process/worker.ts', 3000),
+  ];
+  const batches = partitionDiffFilesForLlmBatches(manyFiles, 3, 12000, 6);
+  assert.ok(batches.length >= 3);
+  // Priority runtime files (redis, auth, socket) must appear before constants/.gitignore
+  const orderedNames = batches.flat().map((f) => f.filename);
+  assert.ok(orderedNames.indexOf('src/lib/socket.ts') < orderedNames.indexOf('src/lib/constants.ts'));
+  assert.equal(orderedNames.includes('.gitignore'), false);
+  assert.equal(orderedNames.includes('package-lock.json'), false);
+
+  const crashDiff = [
+    {
+      filename: 'src/lib/redis.ts',
+      status: 'modified' as const,
+      additions: 1,
+      deletions: 0,
+      changes: 1,
+      hunks: [
+        {
+          header: '@@ -330,0 +332,1 @@',
+          oldStart: 330,
+          oldLines: 0,
+          newStart: 332,
+          newLines: 1,
+          lines: [
+            {
+              type: 'add' as const,
+              oldLineNumber: null,
+              newLineNumber: 332,
+              content: 'if (!totalProgressScore && !totalProgressScore[0]) return -1;',
+            },
+          ],
+        },
+      ],
+    },
+  ];
+  const res = await analyzeCommitComparison({
+    comparisonType: 'commit',
+    branch: 'main',
+    commitSha: 'andor123',
+    parentCommitSha: 'root',
+    commitMessage: 'redis',
+    commitAuthor: 'Dev',
+    commitAuthorEmail: 'dev@example.com',
+    committedAt: new Date().toISOString(),
+    compareUrl: null,
+    files: crashDiff,
+    totalAdditions: 1,
+    totalDeletions: 0,
+  });
+  assert.ok(res.findings.some((f) => f.ruleId === 'BUG-LOGICAL-AND-OR-CRASH'));
+  const fixed = generateCodeSuggestionsForFindings({
+    findings: res.findings.map((f, idx) => ({
+      ...f,
+      id: `f-andor-${idx}`,
+      reviewId: 'r-andor',
+      repositoryId: 'repo-andor',
+      createdAt: new Date().toISOString(),
+    })),
+    diffFiles: crashDiff,
+  });
+  assert.equal(
+    fixed.find((s) => s.ruleId === 'BUG-LOGICAL-AND-OR-CRASH')?.suggestedCode,
+    'if (!totalProgressScore || !totalProgressScore[0]) return -1;'
+  );
+});
+
+test('generateCodeSuggestionsForFindings generates fixes for all 10 critical and high findings instead of dropping most', async () => {
+  const patchText = [
+    '@@ -1,14 +1,22 @@',
+    ' import pool from "./db";',
+    '-requireAuth(req, res, next);',
+    '+const apiSecret = "sk_live_99998888777766665555";',
+    '+const httpsAgent = { rejectUnauthorized: false };',
+    '+const rows = pool.query(`SELECT * FROM users WHERE id = ${userId}`);',
+    '+const parsed = eval(userInput);',
+    '+if (!ok) { process.exit(1); }',
+    '+el.innerHTML = userHtml;',
+    "+const corsOpts = { origin: '*' };",
+    '+try { doWork(); } catch (err) {}',
+    "+console.log('JWT:', authToken);",
+    ' return true;',
+  ].join('\n');
+  const parsed = parseUnifiedPatch(patchText);
+
+  const comparison: CommitComparisonData = {
+    comparisonType: 'commit',
+    branch: 'main',
+    commitSha: 'tenissues123',
+    parentCommitSha: 'parent123',
+    commitMessage: 'feat: unsafe changes',
+    commitAuthor: 'Dev',
+    commitAuthorEmail: 'dev@example.com',
+    committedAt: new Date().toISOString(),
+    compareUrl: null,
+    files: [
+      {
+        filename: 'src/routes/admin.ts',
+        status: 'modified',
+        additions: parsed.additions,
+        deletions: parsed.deletions,
+        patch: patchText,
+        hunks: parsed.hunks,
+      },
+    ],
+    totalAdditions: parsed.additions,
+    totalDeletions: parsed.deletions,
+  };
+
+  const analysis = await analyzeCommitComparison(comparison);
+  assert.ok(analysis.findings.length >= 10);
+
+  const suggestions = generateCodeSuggestionsForFindings({
+    findings: analysis.findings.map((f, idx) => ({
+      ...f,
+      id: `f-ten-${idx}`,
+      reviewId: 'r-ten',
+      repositoryId: 'repo-ten',
+      createdAt: new Date().toISOString(),
+    })),
+    diffFiles: comparison.files,
+  });
+
+  // Every distinct vulnerable line + deleted auth guard must produce a verified code suggestion (10/10 fixable locations)
+  assert.equal(suggestions.length, 10);
+  const coveredRules = new Set(suggestions.map((s) => s.ruleId));
+  for (const expectedRule of [
+    'PROD-AUTH-REMOVED',
+    'SEC-SECRET-KEY',
+    'SEC-TLS-DISABLED',
+    'SEC-SQL-INJECTION',
+    'SEC-RCE-EVAL',
+    'PROD-PROCESS-EXIT',
+    'SEC-XSS-HTML',
+    'SEC-CORS-WILDCARD',
+    'REL-ERROR-SWALLOWED',
+    'SEC-SENSITIVE-LOG',
+  ]) {
+    assert.ok(coveredRules.has(expectedRule), `Missing suggestion for ${expectedRule}`);
+  }
 });

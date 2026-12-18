@@ -619,7 +619,7 @@ export function RepoIssuesView({
     return (
       <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-12 text-center space-y-4">
         <ShieldAlert className="w-11 h-11 text-indigo-400 mx-auto" />
-        <h1 className="text-xl font-bold text-white">Repository Checks &amp; Issues</h1>
+        <h1 className="text-xl font-bold text-slate-100">Repository Checks &amp; Issues</h1>
         <p className="text-sm text-slate-400 max-w-md mx-auto">
           Connect a GitHub, GitLab, or local project to inspect past raised logs, fixed issues, and branch comparisons.
         </p>
@@ -665,7 +665,7 @@ export function RepoIssuesView({
                   onSelectReview(null);
                 }}
                 aria-label="Select repository"
-                className="w-full sm:w-auto max-w-full sm:max-w-sm px-3.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-white focus:outline-none focus:border-indigo-500"
+                className="w-full sm:w-auto max-w-full sm:max-w-sm px-3.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-sm font-bold text-slate-100 focus:outline-none focus:border-indigo-500"
               >
                 {repositories.map((repo) => (
                   <option key={repo.id} value={repo.id}>
@@ -780,7 +780,7 @@ export function RepoIssuesView({
               <span>Currently Open Issues</span>
               <AlertOctagon className="w-3.5 h-3.5 text-amber-400" />
             </div>
-            <div className="text-2xl font-bold text-white mt-1">
+            <div className="text-2xl font-bold text-slate-100 mt-1">
               {overview?.summary.openTopics ?? 0}
             </div>
             <div className="text-[11px] text-slate-400 mt-1 flex items-center gap-2">
@@ -824,7 +824,7 @@ export function RepoIssuesView({
               <span>Past Review Logs</span>
               <History className="w-3.5 h-3.5 text-indigo-400" />
             </div>
-            <div className="text-2xl font-bold text-white mt-1">
+            <div className="text-2xl font-bold text-slate-100 mt-1">
               {overview?.summary.totalReviews ?? 0}
             </div>
             <div className="text-[11px] text-slate-500 mt-1">
@@ -850,7 +850,7 @@ export function RepoIssuesView({
             {latestReview ? (
               <>
                 <div className="flex items-center gap-2 mt-1">
-                  <span className="text-2xl font-bold text-white">
+                  <span className="text-2xl font-bold text-slate-100">
                     {latestReview.riskScore}
                     <span className="text-xs font-normal text-slate-500">/100</span>
                   </span>
@@ -918,7 +918,7 @@ export function RepoIssuesView({
             </div>
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-bold text-white">
+                <span className="text-sm font-bold text-slate-100">
                   Past Raised Logs &amp; Fixed Issues
                 </span>
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-900 border border-slate-700 text-slate-200">
@@ -951,7 +951,7 @@ export function RepoIssuesView({
             </div>
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-bold text-white">
+                <span className="text-sm font-bold text-slate-100">
                   Check Other Branches &amp; Compare
                 </span>
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
@@ -1033,7 +1033,7 @@ export function RepoIssuesView({
               <div className="xl:col-span-4 bg-slate-900/75 border border-slate-800 rounded-xl overflow-hidden">
                 <div className="p-4 border-b border-slate-800 space-y-3">
                   <div className="flex items-center justify-between gap-2">
-                    <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                    <h2 className="text-sm font-bold text-slate-100 flex items-center gap-2">
                       <History className="w-4 h-4 text-indigo-400" />
                       Past Code Review Logs
                     </h2>
@@ -1076,7 +1076,7 @@ export function RepoIssuesView({
                         value={checksSearch}
                         onChange={(e) => setChecksSearch(e.target.value)}
                         placeholder="Search SHA, commit message, author..."
-                        className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                        className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
                       />
                     </div>
 
@@ -1161,7 +1161,7 @@ export function RepoIssuesView({
                             </div>
                           )}
 
-                          <div className="text-xs font-medium text-white truncate">
+                          <div className="text-xs font-medium text-slate-100 truncate">
                             {rev.commitMessage.split('\n')[0]}
                           </div>
 
@@ -1244,7 +1244,7 @@ export function RepoIssuesView({
                                 </span>
                               )}
                           </div>
-                          <h3 className="text-sm font-bold text-white break-words">
+                          <h3 className="text-sm font-bold text-slate-100 break-words">
                             {reviewDetail.commitMessage}
                           </h3>
                           <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-2">
@@ -1370,7 +1370,7 @@ export function RepoIssuesView({
                             ) : (
                               <CheckCircle2 className="w-4 h-4 text-emerald-400" />
                             )}
-                            <h4 className="text-xs font-bold text-white uppercase tracking-wide">
+                            <h4 className="text-xs font-bold text-slate-100 uppercase tracking-wide">
                               {hasPendingReviewFixes(reviewDetail)
                                 ? 'Raised & Unfixed Issues'
                                 : 'Review Complete — Clean / All Fixed'}
@@ -1417,7 +1417,7 @@ export function RepoIssuesView({
                                 >
                                   <div className="flex items-center gap-2 flex-wrap">
                                     <SeverityBadge severity={f.severity} />
-                                    <span className="font-semibold text-white">{f.title}</span>
+                                    <span className="font-semibold text-slate-100">{f.title}</span>
                                   </div>
                                   <div className="font-mono text-[11px] text-sky-300 break-all">
                                     {f.filePath}
@@ -1456,7 +1456,7 @@ export function RepoIssuesView({
                                     </span>
                                   )}
                                 </div>
-                                <div className="font-semibold text-white">{topic.title}</div>
+                                <div className="font-semibold text-slate-100">{topic.title}</div>
                                 <div className="font-mono text-[11px] text-sky-300 break-all">
                                   {topic.filePath}
                                   {topic.lineNumber ? `:${topic.lineNumber}` : ''}
@@ -1507,7 +1507,7 @@ export function RepoIssuesView({
                                     {topic.firstCommitSha.slice(0, 7)}
                                   </span>
                                 </div>
-                                <div className="font-semibold text-white">{topic.title}</div>
+                                <div className="font-semibold text-slate-100">{topic.title}</div>
                                 <div className="font-mono text-[11px] text-sky-300 break-all">
                                   {topic.filePath}
                                   {topic.lineNumber ? `:${topic.lineNumber}` : ''}
@@ -1537,7 +1537,7 @@ export function RepoIssuesView({
                                     raised at {topic.firstCommitSha.slice(0, 7)}
                                   </span>
                                 </div>
-                                <div className="font-semibold text-white">{topic.title}</div>
+                                <div className="font-semibold text-slate-100">{topic.title}</div>
                                 <div className="font-mono text-[11px] text-sky-300 break-all">
                                   {topic.filePath}
                                   {topic.lineNumber ? `:${topic.lineNumber}` : ''}
@@ -1658,7 +1658,7 @@ export function RepoIssuesView({
                                   onClick={() => setReportSeverityFilter(sev)}
                                   className={`px-2.5 py-1 rounded text-[11px] font-medium capitalize ${
                                     reportSeverityFilter === sev
-                                      ? 'bg-slate-700 text-white'
+                                      ? 'bg-indigo-600 text-white'
                                       : 'text-slate-400 hover:text-slate-200'
                                   }`}
                                 >
@@ -1739,7 +1739,7 @@ export function RepoIssuesView({
                                   <span className="font-mono text-indigo-300 shrink-0">
                                     {c.sha.slice(0, 7)}
                                   </span>
-                                  <span className="text-white font-medium truncate">
+                                  <span className="text-slate-100 font-medium truncate">
                                     {c.message.split('\n')[0]}
                                   </span>
                                 </div>
@@ -1804,7 +1804,7 @@ export function RepoIssuesView({
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Search file, rule, title, SHA..."
-                    className="pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 w-56"
+                    className="pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 w-56"
                   />
                 </div>
 
@@ -1869,7 +1869,7 @@ export function RepoIssuesView({
               {filteredTopics.length === 0 ? (
                 <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-12 text-center space-y-2">
                   <CheckCircle2 className="w-10 h-10 text-emerald-400/80 mx-auto" />
-                  <div className="text-sm font-semibold text-white">
+                  <div className="text-sm font-semibold text-slate-100">
                     No tracked issue topics match your filter
                   </div>
                   <p className="text-xs text-slate-400">
@@ -1910,7 +1910,7 @@ export function RepoIssuesView({
                           </span>
                         </div>
 
-                        <h3 className="text-sm font-bold text-white">{topic.title}</h3>
+                        <h3 className="text-sm font-bold text-slate-100">{topic.title}</h3>
 
                         <div className="text-xs font-mono text-sky-300 break-all">
                           {topic.filePath}
@@ -2014,7 +2014,7 @@ export function RepoIssuesView({
                             {finding.ruleId}
                           </span>
                         </div>
-                        <h3 className="text-sm font-bold text-white">{finding.title}</h3>
+                        <h3 className="text-sm font-bold text-slate-100">{finding.title}</h3>
                         <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
                           <span className="font-mono text-sky-300 break-all">
                             {finding.filePath}
@@ -2110,7 +2110,7 @@ export function RepoIssuesView({
             <div className="bg-slate-900/75 border border-emerald-500/30 rounded-xl p-5 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-base font-bold text-white flex items-center gap-2">
+                  <h2 className="text-base font-bold text-slate-100 flex items-center gap-2">
                     <GitBranch className="w-4 h-4 text-emerald-400" />
                     Check Latest Commit on a Single Branch
                   </h2>
@@ -2194,7 +2194,7 @@ export function RepoIssuesView({
                     <select
                       value={targetSingleBranch}
                       onChange={(e) => setTargetSingleBranch(e.target.value)}
-                      className="w-full px-3 py-2.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-emerald-500"
+                      className="w-full px-3 py-2.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-emerald-500"
                     >
                       {repoBranches.map((b) => (
                         <option key={b} value={b}>
@@ -2211,7 +2211,7 @@ export function RepoIssuesView({
                       value={targetSingleBranch}
                       onChange={(e) => setTargetSingleBranch(e.target.value)}
                       placeholder="Enter branch name (e.g. develop)"
-                      className="w-full px-3 py-2.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-emerald-500"
+                      className="w-full px-3 py-2.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-emerald-500"
                     />
                   )}
                 </div>

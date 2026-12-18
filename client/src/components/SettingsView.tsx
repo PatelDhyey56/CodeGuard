@@ -19,6 +19,7 @@ import {
 } from '../types';
 import { GitCredentialsPanel } from './GitCredentialsPanel';
 import { MdSuggestionsSection } from './MdSuggestionsSection';
+import { DEFAULT_RISK_POLICY, RiskPolicyPanel } from './RiskPolicyPanel';
 import { StandardsView } from './StandardsView';
 
 export type SettingsSectionTab = 'ai' | 'risk' | 'standards' | 'oauth';
@@ -32,15 +33,6 @@ interface SettingsViewProps {
   onOpenRepoIssues?: (repositoryId: string) => void;
   onRefresh: () => void;
 }
-
-const DEFAULT_POLICY: RiskScoringPolicy = {
-  criticalWeight: 45,
-  highWeight: 20,
-  mediumWeight: 8,
-  lowWeight: 2,
-  blockThreshold: 70,
-  reviewThreshold: 25,
-};
 
 type ExternalAiProvider = Exclude<AiProviderType, 'builtin'>;
 
@@ -117,12 +109,12 @@ export function SettingsView({
     settings?.pollIntervalSeconds ?? 120
   );
   const [riskPolicy, setRiskPolicy] = useState<RiskScoringPolicy>(
-    settings?.riskScoringPolicy || DEFAULT_POLICY
+    settings?.riskScoringPolicy || DEFAULT_RISK_POLICY
   );
 
   useEffect(() => {
     if (settings?.riskScoringPolicy) {
-      setRiskPolicy(settings.riskScoringPolicy);
+      setRiskPolicy({ ...DEFAULT_RISK_POLICY, ...settings.riskScoringPolicy });
     }
   }, [settings]);
 
@@ -175,7 +167,7 @@ export function SettingsView({
 
     setSaving(true);
     try {
-      await api.updateSettings({
+      const res = await api.updateSettings({
         aiProvider,
         aiModel: 'default',
         aiBaseUrl: aiBaseUrl.trim(),
@@ -184,7 +176,14 @@ export function SettingsView({
         riskScoringPolicy: riskPolicy,
       });
       setAiApiKey('');
-      setMsg('Settings updated and scheduler refreshed.');
+      const sync = res.policySync;
+      if (sync && sync.updatedProjectsCount > 0) {
+        setMsg(
+          `Settings saved! Updated ${sync.updatedProjectsCount} owned project(s), refreshed ${sync.updatedCount} review status(es), and synced ${sync.updatedMarkdownCount} project .md file(s).`
+        );
+      } else {
+        setMsg('Settings updated and scheduler refreshed.');
+      }
       onRefresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save settings.');
@@ -210,8 +209,16 @@ export function SettingsView({
     },
     {
       id: 'risk',
-      label: 'Risk Score Policy',
-      subtitle: `Review ≥${riskPolicy.reviewThreshold} • Block ≥${riskPolicy.blockThreshold}`,
+      label: 'Release & Risk Policy',
+      subtitle: `${
+        (riskPolicy.blockCriticalCount ?? 1) > 0
+          ? `${riskPolicy.blockCriticalCount ?? 1}+ Critical`
+          : 'No Critical block'
+      }${
+        (riskPolicy.blockHighCount ?? 4) > 0
+          ? ` / ${riskPolicy.blockHighCount ?? 4}+ High blocks`
+          : ' • Custom rules'
+      }`,
       icon: <Gauge className="w-4 h-4" />,
     },
     {
@@ -232,16 +239,20 @@ export function SettingsView({
     },
   ];
 
-  const reviewPct = Math.max(0, Math.min(100, riskPolicy.reviewThreshold));
-  const blockPct = Math.max(reviewPct, Math.min(100, riskPolicy.blockThreshold));
+  const savedPolicyJson = JSON.stringify({
+    ...DEFAULT_RISK_POLICY,
+    ...(settings?.riskScoringPolicy || {}),
+  });
+  const hasUnsavedRiskChanges =
+    JSON.stringify({ ...DEFAULT_RISK_POLICY, ...riskPolicy }) !== savedPolicyJson;
 
   return (
     <div className="space-y-6">
       {/* Header + 4-Section Sub-Navigation */}
-      <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-4">
+      <div className="bg-slate-900/75 border border-slate-800 rounded-2xl p-5 space-y-4 cg-card">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
           <div>
-            <h1 className="text-xl font-bold text-white">Settings, AI &amp; Coding Standards</h1>
+            <h1 className="text-xl font-bold text-slate-100">Settings, AI &amp; Coding Standards</h1>
             <p className="text-xs text-slate-400 mt-0.5">
               Organized into four clear areas so you can configure AI analysis, production risk scoring, language `.md` rules, and Git accounts &amp; polling independently.
             </p>
@@ -266,8 +277,8 @@ export function SettingsView({
                 onClick={() => setSubTab(tab.id)}
                 className={`text-left px-3.5 py-3 rounded-xl border transition-all flex items-start gap-2.5 ${
                   active
-                    ? 'bg-indigo-600/20 border-indigo-500/60 text-white shadow-sm'
-                    : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
+                    ? 'bg-indigo-600/20 border-indigo-500/60 text-slate-100 shadow-sm'
+                    : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700 hover:text-slate-100'
                 }`}
               >
                 <span
@@ -333,7 +344,7 @@ export function SettingsView({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Cpu className="w-4 h-4 text-indigo-400" />
-                    <h2 className="text-sm font-semibold text-white">
+                    <h2 className="text-sm font-semibold text-slate-100">
                       AI Code Analysis &amp; `.md` Generation Engine
                     </h2>
                   </div>
@@ -353,7 +364,7 @@ export function SettingsView({
                     <select
                       value={aiProvider}
                       onChange={(e) => setAiProvider(e.target.value as ExternalAiProvider)}
-                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white"
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-slate-100"
                     >
                       {SELECTABLE_AI_PROVIDERS.map((item) => (
                         <option key={item.id} value={item.id}>
@@ -376,7 +387,7 @@ export function SettingsView({
                           ? 'Leave blank to keep saved key'
                           : 'Paste your sk-... / AIza... API key'
                       }
-                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white"
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-slate-100"
                     />
                     <div className="mt-2 flex items-center justify-between gap-2">
                       <span className="text-[11px] text-slate-400">
@@ -404,7 +415,7 @@ export function SettingsView({
                         value={aiBaseUrl}
                         onChange={(e) => setAiBaseUrl(e.target.value)}
                         placeholder="https://api.your-llm.com/v1"
-                        className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white"
+                        className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-slate-100"
                       />
                     </div>
                   )}
@@ -413,7 +424,7 @@ export function SettingsView({
                 <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-4 space-y-3">
                   <div className="flex items-center justify-between gap-3">
                     <div>
-                      <h3 className="text-xs font-semibold text-white">
+                      <h3 className="text-xs font-semibold text-slate-100">
                         Saved AI Provider Keys
                       </h3>
                       <p className="text-[11px] text-slate-400 mt-1">
@@ -453,157 +464,11 @@ export function SettingsView({
             )}
 
             {subTab === 'risk' && (
-              <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Gauge className="w-4 h-4 text-rose-400" />
-                    <h2 className="text-sm font-semibold text-white">
-                      Production Risk Score Weights &amp; Verdict Thresholds
-                    </h2>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setRiskPolicy(DEFAULT_POLICY)}
-                    className="px-2.5 py-1 rounded bg-slate-950 border border-slate-800 hover:border-slate-700 text-[11px] text-slate-300"
-                  >
-                    Reset Defaults
-                  </button>
-                </div>
-
-                <p className="text-xs text-slate-400">
-                  Tune how finding severities add points toward the 0–100 Production Risk Score and set score cutoffs for <span className="text-amber-300">NEEDS REVIEW</span> and <span className="text-rose-300">BLOCK PRODUCTION</span>.
-                </p>
-
-                {/* Live Visual Threshold Scale */}
-                <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2">
-                  <div className="flex items-center justify-between text-[11px] text-slate-400">
-                    <span>Verdict Zones (0 – 100 Risk Score)</span>
-                    <span>
-                      Safe: 0–{Math.max(0, reviewPct - 1)} • Needs Review: {reviewPct}–
-                      {Math.max(reviewPct, blockPct - 1)} • Block: {blockPct}–100
-                    </span>
-                  </div>
-                  <div className="h-3 w-full rounded-full overflow-hidden flex bg-slate-900 border border-slate-800">
-                    <div
-                      style={{ width: `${reviewPct}%` }}
-                      className="bg-emerald-500/80 transition-all"
-                      title={`Safe to Deploy (0 - ${Math.max(0, reviewPct - 1)})`}
-                    />
-                    <div
-                      style={{ width: `${Math.max(0, blockPct - reviewPct)}%` }}
-                      className="bg-amber-500/80 transition-all"
-                      title={`Needs Review (${reviewPct} - ${Math.max(reviewPct, blockPct - 1)})`}
-                    />
-                    <div
-                      style={{ width: `${Math.max(0, 100 - blockPct)}%` }}
-                      className="bg-rose-500/80 transition-all"
-                      title={`Block Production (${blockPct} - 100)`}
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-                  <div>
-                    <label className="block text-[11px] font-medium text-rose-300 mb-1">
-                      Critical Weight
-                    </label>
-                    <input
-                      type="number"
-                      min={10}
-                      max={100}
-                      value={riskPolicy.criticalWeight}
-                      onChange={(e) =>
-                        setRiskPolicy((p) => ({
-                          ...p,
-                          criticalWeight: Number(e.target.value),
-                        }))
-                      }
-                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-orange-300 mb-1">
-                      High Weight
-                    </label>
-                    <input
-                      type="number"
-                      min={5}
-                      max={60}
-                      value={riskPolicy.highWeight}
-                      onChange={(e) =>
-                        setRiskPolicy((p) => ({ ...p, highWeight: Number(e.target.value) }))
-                      }
-                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-amber-300 mb-1">
-                      Medium Weight
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={30}
-                      value={riskPolicy.mediumWeight}
-                      onChange={(e) =>
-                        setRiskPolicy((p) => ({ ...p, mediumWeight: Number(e.target.value) }))
-                      }
-                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-sky-300 mb-1">
-                      Low Weight
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={15}
-                      value={riskPolicy.lowWeight}
-                      onChange={(e) =>
-                        setRiskPolicy((p) => ({ ...p, lowWeight: Number(e.target.value) }))
-                      }
-                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-amber-200 mb-1">
-                      Needs Review ≥
-                    </label>
-                    <input
-                      type="number"
-                      min={5}
-                      max={90}
-                      value={riskPolicy.reviewThreshold}
-                      onChange={(e) =>
-                        setRiskPolicy((p) => ({
-                          ...p,
-                          reviewThreshold: Number(e.target.value),
-                        }))
-                      }
-                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-rose-200 mb-1">
-                      Block Prod ≥
-                    </label>
-                    <input
-                      type="number"
-                      min={15}
-                      max={100}
-                      value={riskPolicy.blockThreshold}
-                      onChange={(e) =>
-                        setRiskPolicy((p) => ({
-                          ...p,
-                          blockThreshold: Number(e.target.value),
-                        }))
-                      }
-                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white"
-                    />
-                  </div>
-                </div>
-              </div>
+              <RiskPolicyPanel
+                policy={riskPolicy}
+                onChange={setRiskPolicy}
+                onReset={() => setRiskPolicy(DEFAULT_RISK_POLICY)}
+              />
             )}
 
             {subTab === 'oauth' && (
@@ -612,7 +477,7 @@ export function SettingsView({
                   <div className="space-y-1">
                     <div className="flex items-center gap-2">
                       <RefreshCw className="w-4 h-4 text-cyan-400" />
-                      <h2 className="text-sm font-semibold text-white">
+                      <h2 className="text-sm font-semibold text-slate-100">
                         Automatic Commit Polling Interval
                       </h2>
                     </div>
@@ -627,7 +492,7 @@ export function SettingsView({
                       max={86400}
                       value={pollIntervalSeconds}
                       onChange={(e) => setPollIntervalSeconds(Number(e.target.value))}
-                      className="w-28 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white"
+                      className="w-28 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-slate-100"
                     />
                     <span className="text-xs text-slate-400">seconds</span>
                   </div>
@@ -635,10 +500,17 @@ export function SettingsView({
               </div>
             )}
 
-            <div className="flex items-center justify-between pt-2 border-t border-slate-800/80">
-              <span className="text-xs text-slate-400">
-                Changes across AI Engine, Risk Score Policy, and Polling Interval are saved together.
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-slate-900/80 border border-slate-800">
+              <div className="flex items-center gap-2 text-xs text-slate-400">
+                {hasUnsavedRiskChanges && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[11px] font-medium">
+                    Unsaved Policy Changes
+                  </span>
+                )}
+                <span>
+                  Changes across AI Engine, Release &amp; Risk Policy, and Polling Interval are saved together.
+                </span>
+              </div>
               <button
                 type="submit"
                 disabled={saving}
